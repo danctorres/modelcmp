@@ -70,6 +70,8 @@ Install the [skill](skills/modelcmp/SKILL.md) for your agents:
 npx skills add https://github.com/danctorres/modelcmp/releases/latest/download/SKILL.md -g
 ```
 
+`UU` updates it too. After an upgrade outside the TUI, run `npx skills update modelcmp -g`.
+
 ## Usage
 
 ### TUI

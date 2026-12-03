@@ -194,6 +194,7 @@ fn upgrade(cmds: &[Vec<String>]) -> Result<(), String> {
         )
         .into());
     }
+    update_skill();
     let mut new = Command::new(name);
     new.args(args);
     #[cfg(unix)]
@@ -203,6 +204,23 @@ fn upgrade(cmds: &[Vec<String>]) -> Result<(), String> {
     ));
     #[cfg(not(unix))]
     new.status().map(|_| ()).map_err(|e| format!("upgraded, but could not start the new version: {e}"))
+}
+
+/// Update the skill installed with `npx skills add -g`, as it names the tasks and flags of a
+/// release. A failure keeps no upgrade from starting: it is said on the terminal's own screen,
+/// which the new version's leaves as it is.
+fn update_skill() {
+    if !dirs::home_dir().is_some_and(|h| h.join(".agents/skills/modelcmp").exists()) {
+        return;
+    }
+    let line = "npx skills update modelcmp -g";
+    eprintln!("$ {line}");
+    // `-y` installs the skills CLI where npx no longer has it, in place of asking.
+    match Command::new("npx").args(["-y", "skills", "update", "modelcmp", "-g"]).status() {
+        Ok(s) if s.success() => {}
+        Ok(s) => eprintln!("modelcmp: {line}: {s}, the skill stays as it was"),
+        Err(e) => eprintln!("modelcmp: {line}: {e}, the skill stays as it was"),
+    }
 }
 
 /// The terminal's background colour, for a marked row's faint fill with the terminal's own
