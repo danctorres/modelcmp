@@ -68,7 +68,7 @@ Selected models (`✓`) are your shortlist, kept until you deselect them, across
 | `XX` | unexclude every model and show the ones the filters hide. It takes back the entries left out and picked in the Dev, Price and Via dropdowns, and the bounds. The first `X` asks, and any other key cancels. The status bar hints it in `E`, and outside `E` while the filters hide models |
 | `S` | selected models only. `S` again or `esc`: every model |
 | `F` | favorite models only: the rows with a `★` (with a task picked, that task's favorites), including the ones you have no access to, from `mine` as from `all`. `F` again or `esc`: every model |
-| `E` | excluded models only: the rows with a red `✗`, including the ones you have no access to, from `mine` as from `all`. It also shows the models the filters hide, with a grey `✗`: those hidden by an entry left out or picked in the Dev, Price or Via dropdown, or by a bound. The status bar names the filter that hides the model under the cursor, as `hidden: OpenAI left out in Dev`. `E` again or `esc`: every model |
+| `E` | excluded models only: the rows with a red `✗`, including the ones you have no access to, from `mine` as from `all`. It also shows the models you have access to or selected that the filters hide, with a grey `✗`, from `mine` as from `all`: those hidden by an entry left out or picked in the Dev, Price or Via dropdown, or by a bound. The status bar names the filter that hides the model under the cursor, as `hidden: OpenAI left out in Dev`. `E` again or `esc`: every model |
 
 ## Model under the cursor
 

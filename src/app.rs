@@ -2914,12 +2914,16 @@ impl App {
         }
     }
 
-    /// Whether `E` shows model `i`: excluded with `e`, or one you could use that the filters
-    /// exclude, a pick or a bound as an entry left out of a dropdown.
+    /// Whether `E` shows model `i`: excluded with `e`, or one you have access to or selected that
+    /// the filters exclude, a pick or a bound as an entry left out of a dropdown. Not `in_reach`, so
+    /// `E` is the same from `mine` as from `all`.
     fn in_excluded(&self, i: usize, m: &Model) -> bool {
-        self.store.is_excluded(&m.key)
-            || (self.in_reach(m) || self.store.is_marked(&m.key))
-                && (self.excluded(m, false) || self.failing(i, m, usize::MAX).is_some())
+        self.store.is_excluded(&m.key) || (self.accessible(m) || self.store.is_marked(&m.key)) && self.hidden(i, m)
+    }
+
+    /// Whether model `i` is excluded, with `e` or by a filter, a pick or a bound too, in reach or not.
+    fn hidden(&self, i: usize, m: &Model) -> bool {
+        self.excluded(m, false) || self.failing(i, m, usize::MAX).is_some()
     }
 
     /// Why `E` shows the model under the cursor with a grey `✗`: the filter that hides it, as
@@ -4822,8 +4826,12 @@ impl App {
                 self.refuse("no favorites: f favorites the one under the cursor");
             }
             KeyCode::Char('D') if table => self.input = Input::Unfavorite,
-            // `E`'s models, and keys excluded that are no longer listed.
-            KeyCode::Char('X') if table && self.store.excluded.is_empty() && !self.excluded_shown => {
+            // `E`'s models, the ones a filter hides out of reach too, and keys excluded no longer listed.
+            KeyCode::Char('X')
+                if table
+                    && self.store.excluded.is_empty()
+                    && !self.data.models.iter().enumerate().any(|(i, m)| self.hidden(i, m)) =>
+            {
                 self.refuse("no excluded models: e excludes the one under the cursor");
             }
             KeyCode::Char('X') if table => self.input = Input::Unexclude,
@@ -6856,7 +6864,9 @@ mod tests {
             a.hidden_by()
         };
         assert_eq!(on(&mut a, "mini").as_deref(), Some("anthropic picked in Dev"), "the status bar says why");
-        press(&mut a, "E");
+        press(&mut a, "aE");
+        assert_eq!(sorted(&a), ["gpt55", "mini"], "the same from all, llama4 out of reach");
+        press(&mut a, "m");
         a.store.dev_pick.clear();
         // A pick of `↓ downloadable`, which only the TUI knows, says so too.
         a.store.via_pick = vec![DOWNLOAD.into()];
@@ -9847,6 +9857,11 @@ mod tests {
         a.store.price_not = Some(0);
         a.rebuild();
         assert_eq!((press(&mut a, "X"), &a.input), (None, &Input::None), "no model free: E and X have none");
+        (a.store.price_not, a.store.dev_not) = (None, vec!["meta".into()]);
+        a.rebuild();
+        let asked = (a.tab_has(EXCLUDED), press(&mut a, "X"), &a.input);
+        assert_eq!(asked, (false, None, &Input::Unexclude), "X asks for one out of reach, which E leaves out");
+        press(&mut a, "q");
         (a.store.dev_not, a.store.via_not, a.store.price_not) =
             (vec!["anthropic".into()], vec!["codex".into(), "opencode".into()], Some(2));
         a.rebuild();
