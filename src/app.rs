@@ -2180,12 +2180,14 @@ impl App {
     }
 
     /// The next tab with something to show, past the last back to the first; `back` the one
-    /// before. It leaves the theme list, a tab as the panels are.
+    /// before. It leaves the theme list, a tab as the panels are. Recommend steps past mine, all
+    /// and ✓ selected, which only pick its `from` line there.
     fn step_tab(&mut self, back: bool) -> Option<Effect> {
         let len = TABS.len();
         let cur = (0..len).rev().find(|&i| self.tab_on(i)).unwrap_or(0);
         let step = if back { len - 1 } else { 1 };
-        let i = (1..len).map(|k| (cur + k * step) % len).find(|&i| self.tab_has(i))?;
+        let from = self.view == View::Recommend;
+        let i = (1..len).map(|k| (cur + k * step) % len).find(|&i| self.tab_has(i) && !(from && i < FAV))?;
         self.input = Input::None;
         self.set_tab(i)
     }
@@ -2195,6 +2197,16 @@ impl App {
     fn set_tab(&mut self, i: usize) -> Option<Effect> {
         if self.tab_on(i) && i >= RECOMMEND {
             return None;
+        }
+        // With access to none mine has nothing, and all shows every model already.
+        if i < MARKED && self.no_access() && (i == MINE || self.only.is_none()) {
+            self.refuse(NO_ACCESS);
+            return None;
+        }
+        // Mine, all and ✓ selected are recommend's `from` line too, so there they pick it and
+        // the panel stays open.
+        if self.view == View::Recommend && i < FAV {
+            return self.pick_among(i);
         }
         let view = std::mem::replace(&mut self.view, View::Table);
         let key = KeyCode::Char(TABS[i].1);
@@ -2989,10 +3001,12 @@ impl App {
 
     /// Recommend ranks the models of tab `i`, picked on its `from` line: the table's tab too,
     /// and an empty one says why, as its key does there, the cursor staying off it as `h` `l` do.
+    /// The cursor follows only along the from line, staying on a task or your preferred harness.
     fn pick_among(&mut self, i: usize) -> Option<Effect> {
-        if self.tab_has(i) {
+        if self.tab_has(i) && self.among.is_some_and(|a| a < FAV) {
             self.among = Some(i);
         }
+        self.view = View::Table;
         let effect = self.set_tab(i);
         self.view = View::Recommend;
         effect
@@ -4233,7 +4247,10 @@ impl App {
                     // model, so a double click there opens it.
                     self.rec_col = if i == 0 { NAME_CELL } else { MODEL_CELL };
                 }
-                (Stop::Among(i), View::Recommend) => return self.pick_among(i),
+                (Stop::Among(i), View::Recommend) => {
+                    self.among = Some(self.among_on());
+                    return self.pick_among(i);
+                }
                 (Stop::Preferred, View::Recommend) => {
                     self.among = Some(PREFERRED);
                     self.ask_harness();
@@ -4276,11 +4293,6 @@ impl App {
             && (self.view != View::Table || !(MARKED..RECOMMEND).contains(&i))
             && i < TABS.len()
         {
-            // With access to none a click on mine or all in recommend says so and stays, as `a`.
-            if self.view == View::Recommend && i < MARKED && self.no_access() {
-                self.refuse(NO_ACCESS);
-                return None;
-            }
             return self.set_tab(i);
         }
         if self.view != View::Table || self.input != Input::None {
@@ -4658,12 +4670,8 @@ impl App {
         // Recommend, compare and a model's details: a tab's key leaves each for the tab.
         let panel = matches!(self.view, View::Recommend | View::Compare | View::Detail(_));
         match (code, among) {
-            // With access to none `a` and `m` say so and stay, as in the table.
-            (KeyCode::Char('a' | 'm'), _) if panel && self.no_access() => {
-                self.refuse(NO_ACCESS);
-                return None;
-            }
-            // A tab's key leaves a panel for it, as a click on it does, theme's too.
+            // A tab's key leaves a panel for it, as a click on it does, theme's too, but for
+            // recommend's `from` line (`set_tab`).
             (KeyCode::Char(c), _) if panel && TABS[..RECOMMEND].iter().chain([&TABS[THEME]]).any(|t| t.1 == c) => {
                 return self.set_tab(TABS.iter().position(|t| t.1 == c).unwrap_or(MINE));
             }
@@ -5185,8 +5193,6 @@ impl App {
                     self.rebuild();
                 }
             }
-            // With access to none every model shows already.
-            KeyCode::Char('a' | 'm') if table && self.no_access() => self.refuse(NO_ACCESS),
             // To the all tab, and `m` to mine, out of `S` `F` `E` too.
             KeyCode::Char('a') if table => return self.set_tab(ALL),
             KeyCode::Char('m') if table => return self.set_tab(MINE),
@@ -6080,7 +6086,12 @@ mod tests {
         a.mouse(Mouse::Tab(5));
         assert_eq!(a.view, View::Recommend, "a click on recommend opens it, and again leaves it open");
         a.mouse(Mouse::Tab(1));
-        assert_eq!((on(&a), &a.view), (vec![1], &View::Table), "a click on a tab leaves recommend for it");
+        assert_eq!(
+            (on(&a), &a.view, a.all),
+            (vec![5], &View::Recommend, true),
+            "a click on all picks recommend's from"
+        );
+        code(&mut a, KeyCode::Esc);
         press(&mut a, "A ");
         a.mouse(Mouse::Tab(6));
         assert_eq!((on(&a), &a.view), (vec![6], &View::Compare), "compare's tab opens it, as C does");
@@ -6090,11 +6101,9 @@ mod tests {
         code(&mut a, KeyCode::BackTab);
         assert_eq!(on(&a), [5], "with one model selected, shift+tab goes past compare");
         code(&mut a, KeyCode::BackTab);
-        assert_eq!(
-            (on(&a), a.rows.len()),
-            (vec![2], 1),
-            "shift+tab goes back, past the empty ones to the selected only"
-        );
+        assert_eq!(on(&a), [7], "and from recommend past the empty ones and its from line's, back round to theme");
+        code(&mut a, KeyCode::Esc);
+        press(&mut a, "S");
         a.mouse(Mouse::Tab(3));
         assert_eq!((on(&a), a.status.contains("no favorites")), (vec![2], true), "an empty tab says why");
         press(&mut a, "R");
@@ -6113,6 +6122,16 @@ mod tests {
         assert_eq!((on(&a), a.rows.len()), (vec![3], 1), "a click on ★ leaves ✓ for the favorites, as F does");
         a.mouse(Mouse::Tab(3));
         assert_eq!(on(&a), [0], "and one on a tab that is on takes it off");
+        a.store.toggle_excluded("gpt55");
+        a.rebuild();
+        for i in [FAV, EXCLUDED] {
+            press(&mut a, "R");
+            a.mouse(Mouse::Tab(i));
+            assert_eq!((on(&a), &a.view), (vec![i], &View::Table), "a click on ★ or ✗ with models leaves recommend");
+            a.mouse(Mouse::Tab(i));
+        }
+        a.store.toggle_excluded("gpt55");
+        a.rebuild();
         press(&mut a, "Fa");
         assert_eq!((on(&a), a.rows.len()), (vec![1], 4), "a goes to all, out of ★");
         press(&mut a, "a");
@@ -8050,11 +8069,21 @@ mod tests {
         assert_eq!(a.among, Some(MINE), "gg is the top, the from line");
         press(&mut a, "1gg");
         assert_eq!((a.among, a.task_cur), (None, 0), "1gg is the first task");
-        // A tab's key leaves recommend for it, as a click on the tab does.
+        // Mine, all and ✓ selected are the from line's, so their key picks there, the panel
+        // staying open and the cursor on its line, as a click on their tab does.
         press(&mut a, "a");
-        assert_eq!((&a.view, a.all), (&View::Table, true));
-        press(&mut a, "RS");
-        assert_eq!((&a.view, a.status.as_str()), (&View::Recommend, NO_SELECTED), "an empty one keeps the panel");
+        assert_eq!((&a.view, a.all, a.among, a.task_cur), (&View::Recommend, true, None, 0), "a picks all");
+        press(&mut a, "gg");
+        press(&mut a, "m");
+        assert_eq!((&a.view, a.all, a.among), (&View::Recommend, false, Some(MINE)), "the from line's cursor follows");
+        a.mouse(Mouse::Tab(ALL));
+        assert_eq!((&a.view, a.all, a.among), (&View::Recommend, true, Some(ALL)), "a click on all's tab picks it");
+        press(&mut a, "S");
+        assert_eq!((&a.view, a.status.as_str()), (&View::Recommend, NO_SELECTED), "an empty one says why");
+        code(&mut a, KeyCode::Esc);
+        assert_eq!((&a.view, a.all), (&View::Table, true), "esc leaves for the table on the one picked");
+        press(&mut a, "R");
+        // The other tabs' keys leave recommend for them.
         press(&mut a, "t");
         assert!(a.view == View::Table && a.theme_preview().is_some(), "theme's key opens its list over the table");
         code(&mut a, KeyCode::Esc);
@@ -9250,6 +9279,11 @@ mod tests {
         a.status.clear();
         a.mouse(Mouse::Tab(ALL));
         assert_eq!((&a.view, a.status.as_str()), (&View::Recommend, NO_ACCESS), "a click on the tab too");
+        a.store.toggle_marked("gpt55");
+        a.rebuild();
+        press(&mut a, "Sa");
+        assert_eq!((&a.view, a.only), (&View::Recommend, None), "from ✓ selected a picks all, as enter on it does");
+        a.store.toggle_marked("gpt55");
         press(&mut a, "R");
         // A refresh's early data, a harness yet to list its models: too soon to say so.
         a.data.listing = true;
