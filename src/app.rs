@@ -5,8 +5,8 @@ use crate::data::{Data, Model};
 use crate::fit::{TASKS, Task};
 use crate::store::{Bound, Store};
 use crate::view::{
-    self, LEVELS, NO_ACCESS, NO_SELECTED, OUT_OF_REACH, THEMES, TIERS, by_value, ctx, hits, in_reach, level_label,
-    money, score, shown_via, signed, task_score, within,
+    self, LEVELS, NO_ACCESS, NO_SELECTED, OUT_OF_REACH, THEMES, TIERS, ctx, hits, in_reach, level_label, money, ranked,
+    score, shown_via, signed, task_score, within,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
@@ -238,9 +238,9 @@ pub const PRICE: usize = TEXT + 1;
 pub fn default_sort() -> (usize, bool) {
     (AGENTIC, true)
 }
-/// `default_sort`, or ECI while Agentic is left out with `|`, or names A-Z with both out.
-fn shown_sort() -> (usize, bool) {
-    [default_sort(), (ECI, true)].into_iter().find(|&(c, _)| !hidden(c)).unwrap_or((0, false))
+/// `default_sort`, or ECI while Agentic is left out with `|` (`hide`), or names A-Z with both out.
+pub fn shown_sort(hide: &BTreeSet<String>) -> (usize, bool) {
+    [default_sort(), (ECI, true)].into_iter().find(|&(c, _)| bound_applies(c, hide)).unwrap_or((0, false))
 }
 /// Column index of ECI.
 pub const ECI: usize = TEXT + 6;
@@ -2548,12 +2548,13 @@ impl App {
         let keep = key_of(self.selected());
         let ms = &self.data.models;
         if numeric(self.sort_col).is_some() {
-            // ECI then names breaking ties, so the models with no score keep the index's order.
-            rows.sort_by(|&a, &b| {
-                by_value(self.val(a, self.sort_col), self.val(b, self.sort_col), self.descending)
-                    .then_with(|| by_value(ms[a].eci, ms[b].eci, true))
-                    .then_with(|| ms[a].name.cmp(&ms[b].name))
-            });
+            // ECI then names breaking ties, so the models with no score keep the index's order. On
+            // a task's line its score, so the rows keep the line's order: each cheaper scores lower.
+            let line: std::collections::HashMap<usize, f64> =
+                self.task.and_then(|t| self.cached(t.name)).map(|f| f.0.iter().copied().collect()).unwrap_or_default();
+            let tie = |r: usize| if self.task.is_some() { line.get(&r).copied() } else { ms[r].eci };
+            let key = |r: usize| (self.val(r, self.sort_col), tie(r), ms[r].name.as_str());
+            rows.sort_by(|&a, &b| ranked(key(a), key(b), self.descending));
         } else {
             // By name, or by developer or access with names breaking ties.
             let by_size = self.by_size();
@@ -2745,10 +2746,10 @@ impl App {
     /// again when it is back (`bound_applies`).
     fn off_hidden(&mut self) {
         if hidden(self.col) {
-            self.col = shown_sort().0;
+            self.col = shown_sort(&self.store.hide).0;
         }
         if hidden(self.sort_col) {
-            (self.sort_col, self.descending) = shown_sort();
+            (self.sort_col, self.descending) = shown_sort(&self.store.hide);
         }
     }
 
@@ -3742,7 +3743,7 @@ impl App {
     fn drop_task(&mut self) -> bool {
         let had = self.task.take().is_some();
         if had {
-            (self.sort_col, self.descending) = shown_sort();
+            (self.sort_col, self.descending) = shown_sort(&self.store.hide);
         }
         had
     }
@@ -8700,8 +8701,13 @@ mod tests {
         let front: Vec<_> = a.task_frontier(fit::task("coding").unwrap()).iter().map(|(m, _)| m.key.clone()).collect();
         assert_eq!(front, ["llama4", "mini", "gpt55"], "cheapest first, the favorite one among them");
         // enter shows the task in the table, where f acts on the picked task and ★ marks its model.
+        a.data.models.iter_mut().find(|m| m.key == "llama4").unwrap().eci = Some(300.0);
         code(&mut a, KeyCode::Enter);
-        assert_eq!(keys(&a), ["gpt55", "mini", "llama4"], "priciest first, then by ECI: llama4 and mini both cost 1");
+        assert_eq!(
+            keys(&a),
+            ["gpt55", "mini", "llama4"],
+            "priciest first, then by the task's score: llama4 and mini both cost 1, llama4 has the higher ECI"
+        );
         assert!(a.starred("llama4") && !a.starred("gpt55"));
         press(&mut a, "ggf");
         assert_eq!(code(&mut a, KeyCode::Enter), Some(Effect::Save), "f starts on the picked task");

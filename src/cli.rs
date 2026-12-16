@@ -1,15 +1,15 @@
 //! Non-interactive commands. Text for humans, `--json` for agents.
 
 use crate::app::{
-    COLS, Col, TEXT, col_value, default_sort, harness_cmd, harness_id, launch_cmd, meets, on_price, runs_on, shown,
+    COLS, Col, TEXT, col_value, harness_cmd, harness_id, launch_cmd, meets, on_price, runs_on, shown, shown_sort,
     stored_bench,
 };
 use crate::data::{Data, Model, Offer, vias};
 use crate::fit::{self, TASKS, Task};
 use crate::store::{Store, slot, task_slots};
 use crate::view::{
-    CUSTOM_WHEN, Picks, RECOMMEND_LEGEND, TIERS, by_value, can_fav, compare_rows, custom_when, detail_lines, excluded,
-    fits, left_out, left_out_by, line, local_best, or_local, over_cap, priced, ranking, reach, shown_via, tier_pick,
+    CUSTOM_WHEN, Picks, RECOMMEND_LEGEND, TIERS, can_fav, compare_rows, custom_when, detail_lines, excluded, fits,
+    left_out, left_out_by, line, local_best, or_local, over_cap, priced, ranked, ranking, reach, shown_via, tier_pick,
     tier_picks, truncate, verdict, via, visible, with_local, within,
 };
 use serde::Serialize;
@@ -404,11 +404,15 @@ fn matched<'a>(
     } else {
         let mut models: Vec<&Model> = filtered().collect();
         // Best first, ECI then names breaking ties, by what the column shows, as the bounds go.
-        let i = o.sort.unwrap_or(default_sort().0 - TEXT);
-        let (v, desc) = (|m: &Model| col_value(m, i, store), !COLS[i].lower_better);
-        models.sort_by(|a, b| {
-            by_value(v(a), v(b), desc).then_with(|| by_value(a.eci, b.eci, true)).then_with(|| a.name.cmp(&b.name))
-        });
+        // With no --sort the table's: Agentic, or ECI while it is left out with `|`.
+        match o.sort.or_else(|| shown_sort(&store.hide).0.checked_sub(TEXT)) {
+            Some(i) => {
+                let (v, desc) = (|m: &Model| col_value(m, i, store), !COLS[i].lower_better);
+                models.sort_by(|a, b| ranked((v(a), a.eci, &a.name), (v(b), b.eci, &b.name), desc));
+            }
+            // Both left out: names A-Z, as the table.
+            None => models.sort_by(|a, b| a.name.cmp(&b.name)),
+        }
         models
     };
     let total = models.len();
@@ -1451,6 +1455,24 @@ mod tests {
         assert_eq!(line(&store), ["mini"]);
         (store.dev_not, store.price_not) = (vec![], Some(2));
         assert_eq!(line(&store), ["gpt55"], "mini costs no more than $2");
+    }
+
+    /// With no --sort `list` goes by the table's column: Agentic, or ECI while it is hidden.
+    #[test]
+    fn list_sorts_as_the_table_starts() {
+        let mut data = Data { models: vec![model("b", 0.0, 1.0), model("a", 0.0, 1.0)], ..Default::default() };
+        (data.models[0].arena, data.models[0].eci, data.models[0].tool_call) = (Some(50.0), Some(100.0), true);
+        (data.models[1].arena, data.models[1].eci) = (None, Some(200.0));
+        let listed = |s: &Store| {
+            let o = ListOpts { all: true, ..Default::default() };
+            matched(&data, s, &o, None).ok().unwrap().0.iter().map(|m| m.key.clone()).collect::<Vec<_>>()
+        };
+        let mut store = Store::default();
+        assert_eq!(listed(&store), ["b", "a"]);
+        store.hide.insert("agentic".into());
+        assert_eq!(listed(&store), ["a", "b"]);
+        store.hide.insert("eci".into());
+        assert_eq!(listed(&store), ["a", "b"], "names A-Z");
     }
 
     /// The entries picked in the TUI's dropdowns and its bounds exclude the other models, from

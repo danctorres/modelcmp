@@ -638,6 +638,16 @@ pub fn by_value(x: Option<f64>, y: Option<f64>, desc: bool) -> std::cmp::Orderin
     }
 }
 
+/// Two rows as `list` and the table sort them: by their values, the highest first with `desc`,
+/// the ties and blanks by `tie` (ECI, or a task's score), the highest first, then by name.
+pub fn ranked(
+    a: (Option<f64>, Option<f64>, &str),
+    b: (Option<f64>, Option<f64>, &str),
+    desc: bool,
+) -> std::cmp::Ordering {
+    by_value(a.0, b.0, desc).then_with(|| by_value(a.1, b.1, true)).then_with(|| a.2.cmp(b.2))
+}
+
 /// `--tier` names and the dearest each takes, in blended $/1M, edges of `LEVELS`: `free`, `low`
 /// up to Flash and Haiku, `mid` up to Sonnet and Pro, `high` any. A tier picks the best frontier
 /// entry at its price or under, so `high` the best, and two tiers the same model when none
