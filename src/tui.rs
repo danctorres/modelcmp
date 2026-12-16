@@ -76,9 +76,17 @@ pub fn run(mut store: Store, force: bool) -> Result<(), String> {
     let mut app = App::new(data::load_cache().unwrap_or_default(), store);
     app.dir = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     (app.term_bg, app.term_ansi) = (term_bg, term_ansi);
+    app.mine = data::load_mine();
     let mut rx = None;
     if (force || app.data.stale() || app.data.of_another_day()) && app.refresh().is_some() {
         rx = Some(spawn_refresh());
+    }
+    // With no refresh to say it, what changed in `mine` since the last time it was said: an
+    // agent's refresh of the cache may have found it.
+    if rx.is_none()
+        && let Some(news) = app.mine_news()
+    {
+        app.report(Ok(news));
     }
     // After the refresh starts, which clears the status: it is your marks and notes that are at
     // stake. What the last refresh said is the frame's `⚠` and `!`'s.
@@ -575,6 +583,9 @@ fn event_loop(app: &mut App, terminal: &mut Term, mut rx: Option<Refresh>) -> Re
         held = None;
         if std::mem::take(&mut sized) {
             data::save_sizes(&app.sizes());
+        }
+        if std::mem::take(&mut app.mine_changed) {
+            data::save_mine(&app.mine);
         }
         if !gone_now.is_empty() {
             data::save_gone(&mut gone, gone_now.drain(..));

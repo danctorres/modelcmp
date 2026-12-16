@@ -385,6 +385,11 @@ Under WSL the harnesses are asked in a new session, as `x` launches them, so a k
 hand in your shell does not count. A harness that fails to list its models keeps the ones from
 the last refresh, and the refresh says so.
 
+The TUI's status bar says which models you gained or lost access to since it last said so, as
+`mine: 2 new, 1 gone (+GPT-5.5, +Opus 5, −Gemini 3 Pro)`, three named at most. It says so after a
+refresh, or at start when no refresh runs and the cache changed since, as when an agent's command
+refreshed it.
+
 ## Models on your machine
 
 The models ollama and llama.cpp run here show as free, with `oll` or `llm` in Via. `ollama`, or

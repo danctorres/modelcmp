@@ -1470,6 +1470,10 @@ pub struct App {
     bounds_changed: bool,
     /// What is known of each model's download, by key (`Download`).
     downloads: std::collections::HashMap<String, Download>,
+    /// The models you have access to, name by key, as `mine_news` last told them: the shell's to
+    /// load, and to keep while `mine_changed`.
+    pub mine: std::collections::HashMap<String, String>,
+    pub mine_changed: bool,
     tools: Tools,
     /// The folder modelcmp runs in, where `x` offers to open a harness; the shell's to fill.
     pub dir: String,
@@ -1623,6 +1627,8 @@ impl App {
             bounds: vec![],
             bounds_changed: false,
             downloads: Default::default(),
+            mine: Default::default(),
+            mine_changed: false,
             tools: tools(),
             dir: String::new(),
             task: None,
@@ -2613,13 +2619,53 @@ impl App {
                 // replaced by the news that the refresh went well. Why a key did nothing is.
                 // The news replaces no other message either: what a switch of source said
                 // stays when its download ends. Its warnings are the frame's `⚠` and `!`'s.
-                if self.status.is_empty() || (self.failed && self.refused) {
-                    self.report(Ok("data refreshed".into()));
-                }
+                // What changed in `mine` is said in its place, and left for the next refresh
+                // to say when another message stands.
+                let say = self.status.is_empty() || (self.failed && self.refused);
                 self.set_data(d);
+                if say {
+                    let news = self.mine_news();
+                    self.report(Ok(news.unwrap_or_else(|| "data refreshed".into())));
+                }
             }
             Err(e) => self.report(Err(format!("refresh failed: {e}"))),
         }
+    }
+
+    /// The models you have access to that are new or gone since `mine`, which then has the data's,
+    /// as `mine: 2 new, 1 gone (+GPT-5.5, +Opus 5, −Gemini 3 Pro)`, three named at most. None when
+    /// none is, or with none known before, as at the first start.
+    pub fn mine_news(&mut self) -> Option<String> {
+        // A refresh with no models is no news that every one is gone.
+        if self.data.models.is_empty() {
+            return None;
+        }
+        let now: std::collections::HashMap<_, _> =
+            self.data.models.iter().filter(|m| m.available).map(|m| (m.key.clone(), m.name.clone())).collect();
+        if now == self.mine {
+            return None;
+        }
+        let before = std::mem::replace(&mut self.mine, now);
+        self.mine_changed = true;
+        let only = |a: &std::collections::HashMap<String, String>, b: &std::collections::HashMap<String, String>| {
+            let mut names: Vec<String> =
+                a.iter().filter(|(k, _)| !b.contains_key(*k)).map(|(_, n)| n.clone()).collect();
+            names.sort();
+            names
+        };
+        let (new, gone) = (only(&self.mine, &before), only(&before, &self.mine));
+        if before.is_empty() || new.len() + gone.len() == 0 {
+            return None;
+        }
+        let counts = [(new.len(), "new"), (gone.len(), "gone")].into_iter().filter(|c| c.0 > 0);
+        let counts: Vec<String> = counts.map(|(n, w)| format!("{n} {w}")).collect();
+        let signed: Vec<String> =
+            new.iter().map(|n| format!("+{n}")).chain(gone.iter().map(|n| format!("−{n}"))).collect();
+        let more = match signed.len().saturating_sub(3) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        Some(format!("mine: {} ({}{more})", counts.join(", "), signed[..signed.len().min(3)].join(", ")))
     }
 
     /// The outcome of an action in the status bar, an error in red.
@@ -9595,6 +9641,34 @@ mod tests {
         // A message set under an open list is no error, whatever stood before it.
         a.report(Ok("done".into()));
         assert!(!a.failed);
+    }
+
+    #[test]
+    fn a_refresh_says_what_changed_in_mine() {
+        let mut a = app();
+        let refresh = |a: &mut App, models: Vec<Model>| {
+            press(a, "r");
+            a.refreshed(Ok(Data { models, ..Data::default() }), tools());
+            (a.status.clone(), std::mem::take(&mut a.mine_changed))
+        };
+        let models = a.data.models.clone();
+        let said = refresh(&mut a, models.clone());
+        assert_eq!(said, ("data refreshed".into(), true), "the first time nothing is told, only kept");
+        assert_eq!(refresh(&mut a, models.clone()), ("data refreshed".into(), false), "none changed");
+        // llama4 new, opus5 out of reach and mini no longer listed at all.
+        let mut changed = models.clone();
+        (changed[2].available, changed[1].available) = (true, false);
+        changed.truncate(3);
+        let said = refresh(&mut a, changed.clone());
+        assert_eq!(said, ("mine: 1 new, 2 gone (+llama4, −mini, −opus5)".into(), true));
+        // Under another message it waits for the next refresh.
+        a.report(Err("user.json is not valid".into()));
+        a.refreshed(Ok(Data { models: models.clone(), ..Data::default() }), tools());
+        assert_eq!((a.status.as_str(), a.mine_changed), ("user.json is not valid", false));
+        let more = (1..=4).map(|i| model(&format!("new{i}"), true, None, 1.0));
+        let said = refresh(&mut a, models.iter().cloned().chain(more).collect());
+        assert_eq!(said, ("mine: 6 new, 1 gone (+mini, +new1, +new2 and 4 more)".into(), true), "three named");
+        assert_eq!(refresh(&mut a, vec![]), ("data refreshed".into(), false), "no models is no news");
     }
 
     #[test]

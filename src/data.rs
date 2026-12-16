@@ -514,6 +514,16 @@ pub fn clear_gone(gone: &mut HashMap<String, u64>) {
     keep("gone.json", gone);
 }
 
+/// The models you have access to, name by key, as the TUI last told them (`App::mine_news`).
+pub fn load_mine() -> HashMap<String, String> {
+    kept("mine.json")
+}
+
+/// Keeps `mine` for the next run.
+pub fn save_mine(mine: &HashMap<String, String>) {
+    keep("mine.json", mine);
+}
+
 /// Whether `harness` runs its models on this machine.
 pub fn runs_here(harness: &str) -> bool {
     LOCAL.iter().any(|l| l.0 == harness)
