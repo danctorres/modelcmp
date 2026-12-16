@@ -24,7 +24,7 @@ means. Green and red mark the best and worst value in a column, here and in comp
 | Via | the harnesses that have the model, by a [short name](#what-you-have). `↓` with the download's size when ollama or llama.cpp can download it, grey when it is too big for your machine's memory. A harness left out in the Via dropdown is grey, here and in `x`, the details and compare. The one the model runs on (`H`) is dark on its colour, here, in the details and compare |
 | Notes | your note on it |
 
-The table starts sorted by ECI. In the TUI, `|` picks the columns to show.
+The table starts sorted by Agentic, Arena's agent score. Ties and the models with no score go by ECI. In the TUI, `|` picks the columns to show.
 
 ### Price
 

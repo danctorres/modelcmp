@@ -1,7 +1,8 @@
 //! Non-interactive commands. Text for humans, `--json` for agents.
 
 use crate::app::{
-    COLS, Col, TEXT, col_value, harness_cmd, harness_id, launch_cmd, meets, on_price, runs_on, shown, stored_bench,
+    COLS, Col, TEXT, col_value, default_sort, harness_cmd, harness_id, launch_cmd, meets, on_price, runs_on, shown,
+    stored_bench,
 };
 use crate::data::{Data, Model, Offer, vias};
 use crate::fit::{self, TASKS, Task};
@@ -402,11 +403,12 @@ fn matched<'a>(
         }
     } else {
         let mut models: Vec<&Model> = filtered().collect();
-        if let Some(i) = o.sort {
-            // Best first, names breaking ties, by what the column shows, as the bounds go.
-            let (v, desc) = (|m: &Model| col_value(m, i, store), !COLS[i].lower_better);
-            models.sort_by(|a, b| by_value(v(a), v(b), desc).then_with(|| a.name.cmp(&b.name)));
-        }
+        // Best first, ECI then names breaking ties, by what the column shows, as the bounds go.
+        let i = o.sort.unwrap_or(default_sort().0 - TEXT);
+        let (v, desc) = (|m: &Model| col_value(m, i, store), !COLS[i].lower_better);
+        models.sort_by(|a, b| {
+            by_value(v(a), v(b), desc).then_with(|| by_value(a.eci, b.eci, true)).then_with(|| a.name.cmp(&b.name))
+        });
         models
     };
     let total = models.len();

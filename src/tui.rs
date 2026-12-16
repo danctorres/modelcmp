@@ -5566,7 +5566,12 @@ mod tests {
     fn app() -> App {
         let models = vec![model("opus", "anthropic", Some(150.0), 5.0), model("flash", "google", Some(120.0), 0.1)];
         let fetched = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        App::new(Data { models, fetched, ..Default::default() }, Store::default())
+        let mut a = App::new(Data { models, fetched, ..Default::default() }, Store::default());
+        // No Arena scores here, so by ECI.
+        (a.col, a.sort_col) = (ECI, ECI);
+        a.rebuild();
+        a.table.select(Some(0));
+        a
     }
 
     #[test]

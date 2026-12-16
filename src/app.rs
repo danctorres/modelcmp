@@ -233,10 +233,14 @@ pub fn shown(i: usize, v: f64, listed: bool, bench: Option<&str>) -> String {
 pub const TEXT: usize = 2;
 /// Column index of the blended price, the frontier's sort.
 pub const PRICE: usize = TEXT + 1;
-/// The sort the table starts with, and that `c` and leaving a task go back to: ECI, best first.
-/// The cursor starts on that column too.
-fn default_sort() -> (usize, bool) {
-    (ECI, true)
+/// The sort the table starts with, and that `c` and leaving a task go back to: Arena's agent
+/// score, best first. The cursor starts on that column too, and `list` sorts by it.
+pub fn default_sort() -> (usize, bool) {
+    (AGENTIC, true)
+}
+/// `default_sort`, or ECI while Agentic is left out with `|`, or names A-Z with both out.
+fn shown_sort() -> (usize, bool) {
+    [default_sort(), (ECI, true)].into_iter().find(|&(c, _)| !hidden(c)).unwrap_or((0, false))
 }
 /// Column index of ECI.
 pub const ECI: usize = TEXT + 6;
@@ -2544,9 +2548,10 @@ impl App {
         let keep = key_of(self.selected());
         let ms = &self.data.models;
         if numeric(self.sort_col).is_some() {
-            // Names breaking ties.
+            // ECI then names breaking ties, so the models with no score keep the index's order.
             rows.sort_by(|&a, &b| {
                 by_value(self.val(a, self.sort_col), self.val(b, self.sort_col), self.descending)
+                    .then_with(|| by_value(ms[a].eci, ms[b].eci, true))
                     .then_with(|| ms[a].name.cmp(&ms[b].name))
             });
         } else {
@@ -2737,10 +2742,10 @@ impl App {
     /// again when it is back (`bound_applies`).
     fn off_hidden(&mut self) {
         if hidden(self.col) {
-            self.col = Some(default_sort().0).filter(|&c| !hidden(c)).unwrap_or(0);
+            self.col = shown_sort().0;
         }
         if hidden(self.sort_col) {
-            (self.sort_col, self.descending) = default_sort();
+            (self.sort_col, self.descending) = shown_sort();
         }
     }
 
@@ -3734,7 +3739,7 @@ impl App {
     fn drop_task(&mut self) -> bool {
         let had = self.task.take().is_some();
         if had {
-            (self.sort_col, self.descending) = default_sort();
+            (self.sort_col, self.descending) = shown_sort();
         }
         had
     }
@@ -5960,7 +5965,7 @@ mod tests {
         press(&mut a, "|");
         assert_eq!(code(&mut a, KeyCode::Enter), Some(Effect::Save));
         assert!(hidden(price) && a.store.hide.contains("price") && a.choosing_cols(), "and the list stays open");
-        assert_eq!((a.col, a.bounds.len()), (ECI, 1), "a bound on it stays, for when it is back");
+        assert_eq!((a.col, a.bounds.len()), (AGENTIC, 1), "a bound on it stays, for when it is back");
         press(&mut a, "]");
         assert!(matches!(&a.input, Input::Choose { list, .. } if list.sel == 3), "] to the next ticked one");
         code(&mut a, KeyCode::Esc);
@@ -6021,7 +6026,12 @@ mod tests {
                 _ => vec![],
             };
         }
-        App::new(Data { fetched: 0, models, ..Default::default() }, Store::default())
+        let mut a = App::new(Data { fetched: 0, models, ..Default::default() }, Store::default());
+        // No Arena scores here, so by ECI.
+        (a.col, a.sort_col) = (ECI, ECI);
+        a.rebuild();
+        a.table.select(Some(0));
+        a
     }
 
     #[test]
@@ -7731,12 +7741,19 @@ mod tests {
     }
 
     #[test]
-    fn starts_by_the_index_best_first_and_blanks_sink_either_way() {
+    fn starts_by_the_agent_score_best_first_and_blanks_sink_either_way() {
         let mut a = app();
-        assert_eq!((a.col, a.sort_col, a.descending), (ECI, ECI, true));
+        let mut fresh = App::new(a.data.clone(), Store::default());
+        assert_eq!((fresh.col, fresh.sort_col, fresh.descending), (AGENTIC, AGENTIC, true));
+        press(&mut fresh, "a");
+        assert_eq!(keys(&fresh), ["gpt55", "mini", "llama4", "opus5"], "no Arena scores: by the index, not by name");
+        fresh.store.hide.insert("agentic".into());
+        fresh.set_cols();
+        assert_eq!((fresh.col, fresh.sort_col), (ECI, ECI), "Agentic left out: by the index");
+        // The fixture has no Arena scores, so it is by the index.
         assert_eq!(keys(&a), ["gpt55", "mini", "opus5"]);
         press(&mut a, "s");
-        assert!(!a.descending, "the cursor starts on the index, so s reverses");
+        assert!(!a.descending, "the cursor is on the sort's column, so s reverses");
         assert_eq!(keys(&a), ["mini", "gpt55", "opus5"]);
         a.col = PRICE;
         press(&mut a, "s");
@@ -8680,7 +8697,7 @@ mod tests {
         assert_eq!(front, ["llama4", "mini", "gpt55"], "cheapest first, the favorite one among them");
         // enter shows the task in the table, where f acts on the picked task and ★ marks its model.
         code(&mut a, KeyCode::Enter);
-        assert_eq!(keys(&a), ["gpt55", "llama4", "mini"], "priciest first, then names: llama4 and mini both cost 1");
+        assert_eq!(keys(&a), ["gpt55", "mini", "llama4"], "priciest first, then by ECI: llama4 and mini both cost 1");
         assert!(a.starred("llama4") && !a.starred("gpt55"));
         press(&mut a, "ggf");
         assert_eq!(code(&mut a, KeyCode::Enter), Some(Effect::Save), "f starts on the picked task");
