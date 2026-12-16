@@ -3232,7 +3232,7 @@ fn short_org(s: &str) -> String {
         "openai" => "OpenAI".into(),
         "google" | "google deepmind" => "Google".into(),
         "qwen" | "alibaba" => "Alibaba".into(),
-        "meta" | "meta-llama" | "meta ai" => "Meta".into(),
+        "meta" | "meta-llama" | "meta-models" | "meta ai" => "Meta".into(),
         "mistral" | "mistralai" | "mistral ai" => "Mistral".into(),
         "deepseek" => "DeepSeek".into(),
         "xai" | "x-ai" | "spacexai" => "xAI".into(),
@@ -3262,6 +3262,33 @@ fn dev_key(d: &str) -> String {
     }
     k
 }
+
+/// The countries of developers Epoch scores no model of, as `short_country` names them.
+const COUNTRIES: &[(&str, &str)] = &[
+    ("Baidu", "China"),
+    ("PaddlePaddle", "China"),
+    ("Meituan", "China"),
+    ("inclusionAI", "China"),
+    ("BAAI", "China"),
+    ("OpenDataLab", "China"),
+    ("Sakana", "Japan"),
+    ("Shisa AI", "Japan"),
+    ("KT", "South Korea"),
+    ("Motif Technologies", "South Korea"),
+    ("Sarvam", "India"),
+    ("Aleph Alpha", "Germany"),
+    ("Mixedbread", "Germany"),
+    ("LightOn AI", "France"),
+    ("Swiss AI", "Switzerland"),
+    ("Liquid", "USA"),
+    ("Writer", "USA"),
+    ("Voyage", "USA"),
+    ("Allen AI", "USA"),
+    ("Prism ML", "USA"),
+    ("Particle AI", "USA"),
+    ("Fireworks", "USA"),
+    ("Cloudflare", "USA"),
+];
 
 /// Epoch's country names, the long ones as they are said.
 fn short_country(c: &str) -> &str {
@@ -3819,8 +3846,11 @@ fn merge(models_json: &[u8], ep: &Scores) -> Result<Data, String> {
         }
     }
     unify_developers(&mut models);
+    let known: HashMap<String, &str> = COUNTRIES.iter().map(|(d, c)| (dev_key(d), *c)).collect();
     for m in &mut models {
-        m.country = ep.country.get(&dev_key(&m.developer)).cloned().unwrap_or_default();
+        let key = dev_key(&m.developer);
+        let known = || known.get(&key).map(|c| c.to_string());
+        m.country = ep.country.get(&key).cloned().or_else(known).unwrap_or_default();
     }
     models.sort_by(|a, b| {
         b.eci
@@ -5023,6 +5053,18 @@ mod tests {
         );
         assert_eq!(developer_from_name("Nemotron 3 Ultra Free"), "NVIDIA");
         assert_eq!(developer_from_name("Space Bunny Free"), "");
+        assert_eq!(short_org("meta-models"), "Meta", "Meta's Hugging Face org");
+    }
+
+    #[test]
+    fn country_of_a_developer_epoch_scores_nothing_of() {
+        let json = br#"{"openrouter": {"models": {
+            "baidu/ernie-9": {"name": "ERNIE 9"}, "space/bunny": {"name": "Bunny"}
+        }}}"#;
+        let d = merge(json, &Scores::default()).unwrap();
+        let mut got: Vec<_> = d.models.iter().map(|m| (m.name.as_str(), m.country.as_str())).collect();
+        got.sort();
+        assert_eq!(got, [("Bunny", ""), ("ERNIE 9", "China")]);
     }
 
     #[test]
