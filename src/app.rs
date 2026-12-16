@@ -2626,9 +2626,9 @@ impl App {
                 // stays when its download ends. Its warnings are the frame's `⚠` and `!`'s.
                 // What changed in `mine` is said in its place, and left for the next refresh
                 // to say when another message stands.
-                let say = self.status.is_empty() || (self.failed && self.refused);
+                // Asked after `set_data`, so what its rebuild reports stands too.
                 self.set_data(d);
-                if say {
+                if self.status.is_empty() || (self.failed && self.refused) {
                     let news = self.mine_news();
                     self.report(Ok(news.unwrap_or_else(|| "data refreshed".into())));
                 }
@@ -2641,8 +2641,9 @@ impl App {
     /// as `mine: 2 new, 1 gone (+GPT-5.5, +Opus 5, −Gemini 3 Pro)`, three named at most. None when
     /// none is, or with none known before, as at the first start.
     pub fn mine_news(&mut self) -> Option<String> {
-        // A refresh with no models is no news that every one is gone.
-        if self.data.models.is_empty() {
+        // A refresh with no models, or with no harness that answered, is no news that every one
+        // is gone, and is not kept: `mine` empty is the first start.
+        if !self.data.any_available() {
             return None;
         }
         let now: std::collections::HashMap<_, _> =
@@ -2658,7 +2659,9 @@ impl App {
             names.sort();
             names
         };
-        let (new, gone) = (only(&self.mine, &before), only(&before, &self.mine));
+        let (mut new, mut gone) = (only(&self.mine, &before), only(&before, &self.mine));
+        // A model whose key changed and name did not is neither, one of each name at a time.
+        gone.retain(|g| new.iter().position(|n| n == g).map(|i| new.remove(i)).is_none());
         if before.is_empty() || new.len() + gone.len() == 0 {
             return None;
         }
@@ -6708,9 +6711,10 @@ mod tests {
         assert_eq!(err(&a).as_deref(), Some("a task needs a name"));
         code(&mut a, KeyCode::Esc);
         // One an agent renames or deletes meanwhile ends the writing.
+        // Ended by a refresh's rebuild, the refresh's news does not replace why.
         press(&mut a, "T");
         a.store.rename_task("bug-hunts", "elsewhere").unwrap();
-        a.rebuild();
+        a.refreshed(Ok(a.data.clone()), tools());
         assert_eq!((a.input == Input::None, a.status.as_str()), (true, "the task was renamed or deleted meanwhile"));
         // The key typed for it, after the reload that ended it, is no command and keeps that said.
         assert_eq!(
@@ -9683,8 +9687,17 @@ mod tests {
         a.refreshed(Ok(Data { models: models.clone(), ..Data::default() }), tools());
         assert_eq!((a.status.as_str(), a.mine_changed), ("user.json is not valid", false));
         let more = (1..=4).map(|i| model(&format!("new{i}"), true, None, 1.0));
-        let said = refresh(&mut a, models.iter().cloned().chain(more).collect());
+        let all: Vec<Model> = models.iter().cloned().chain(more).collect();
+        let said = refresh(&mut a, all.clone());
         assert_eq!(said, ("mine: 6 new, 1 gone (+mini, +new1, +new2 and 4 more)".into(), true), "three named");
+        // A key changed, not its name: neither new nor gone, though kept.
+        let mut renamed = all;
+        renamed[0].key = "gpt55-2".into();
+        assert_eq!(refresh(&mut a, renamed.clone()), ("data refreshed".into(), true));
+        // No harness answered: no news that every one is gone, nor kept, so access back is no news.
+        let none = renamed.iter().cloned().map(|m| Model { available: false, ..m }).collect();
+        assert_eq!(refresh(&mut a, none), ("data refreshed".into(), false));
+        assert_eq!(refresh(&mut a, renamed), ("data refreshed".into(), false));
         assert_eq!(refresh(&mut a, vec![]), ("data refreshed".into(), false), "no models is no news");
     }
 

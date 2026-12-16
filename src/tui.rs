@@ -81,17 +81,19 @@ pub fn run(mut store: Store, force: bool) -> Result<(), String> {
     if (force || app.data.stale() || app.data.of_another_day()) && app.refresh().is_some() {
         rx = Some(spawn_refresh());
     }
-    // With no refresh to say it, what changed in `mine` since the last time it was said: an
-    // agent's refresh of the cache may have found it.
-    if rx.is_none()
-        && let Some(news) = app.mine_news()
-    {
-        app.report(Ok(news));
-    }
     // After the refresh starts, which clears the status: it is your marks and notes that are at
     // stake. What the last refresh said is the frame's `⚠` and `!`'s.
     if let Some(w) = app.store.warning.take() {
         app.report(Err(w));
+    }
+    // With no refresh to say it, what changed in `mine` since the last time it was said: an
+    // agent's refresh of the cache may have found it. Under the warning it waits, as in
+    // `refreshed`.
+    if rx.is_none()
+        && app.status.is_empty()
+        && let Some(news) = app.mine_news()
+    {
+        app.report(Ok(news));
     }
     // ratatui's setup (raw mode, the alternate screen, its panic hook), and a terminal of our own
     // that writes each frame in one go.
@@ -538,6 +540,8 @@ fn event_loop(app: &mut App, terminal: &mut Term, mut rx: Option<Refresh>) -> Re
             Some(Refreshed::Early(d)) => app.set_data(d),
             Some(Refreshed::Done(res, tools)) => {
                 rx = None;
+                // As another TUI may have said and kept it since.
+                app.mine = data::load_mine();
                 app.refreshed(res, tools);
             }
             None => {}
