@@ -1435,13 +1435,17 @@ fn copilot_session(answer: &serde_json::Value, home: Option<PathBuf>) -> Option<
 }
 
 /// The ids of a new session's answer that Copilot's CLI takes, under models.dev's provider
-/// for them: the ones no policy keeps off, switched off or not yet on. None for an error. A
-/// session without models is of a CLI not logged in, which opens one all the same: it takes none.
+/// for them: the ones no policy keeps off, switched off or not yet on. A CLI not logged in takes
+/// none: it opens a session without models, or answers the protocol's `auth_required`. None for
+/// any other error.
 fn copilot_enabled(answer: &serde_json::Value) -> Option<Vec<String>> {
     let taken = |m: &&serde_json::Value| {
         let state = &m["_meta"]["copilotEnablement"];
         state.is_null() || state == "enabled"
     };
+    if answer["error"]["code"] == -32000 {
+        return Some(vec![]);
+    }
     let session = &answer["result"];
     session["sessionId"].as_str()?;
     let ids = session["models"]["availableModels"].as_array().into_iter().flatten().filter(taken);
@@ -4242,7 +4246,9 @@ mod tests {
         assert_eq!(copilot_enabled(&session), Some(ids), "not the ones a policy keeps off");
         let out = serde_json::json!({"jsonrpc": "2.0", "id": 2,
             "error": {"code": -32000, "message": "Authentication required"}});
-        assert_eq!(copilot_enabled(&out), None, "an error is not a listing");
+        assert_eq!(copilot_enabled(&out), Some(vec![]), "logged out, it takes none");
+        let broken = serde_json::json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32603, "message": "Internal"}});
+        assert_eq!(copilot_enabled(&broken), None, "another error is not a listing");
         // Copilot 1.0.96's when not logged in, trimmed.
         let auto = serde_json::json!({"jsonrpc": "2.0", "id": 2, "result": {"configOptions": [{"type": "select",
             "id": "mode", "category": "mode",
