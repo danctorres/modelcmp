@@ -1,8 +1,13 @@
 mod app;
 mod cli;
+mod cols;
 mod data;
 mod fit;
+mod fmt;
+mod keys;
+mod launch;
 mod store;
+mod tiers;
 mod tui;
 mod view;
 
@@ -41,10 +46,10 @@ enum Cmd {
         #[arg(short, long, value_parser = store::task_name, conflicts_with = "sort")]
         task: Option<String>,
         /// Print one model from the task's list: your favorite for the tier, if it costs no more than the tier's cap. Otherwise the best model the tier allows: free = only free models, low = up to $2 per 1M tokens, mid = up to $5 (`modelcmp tier` changes these), high = any price. It fails when no model fits the tier. When that model is not your favorite, a model your machine runs replaces it if it scores higher, since it runs for free. A task of your own gives the tier's favorite
-        #[arg(long, requires = "task", value_parser = PossibleValuesParser::new(view::TIERS.map(|t| t.0)))]
+        #[arg(long, requires = "task", value_parser = PossibleValuesParser::new(tiers::TIERS.map(|t| t.0)))]
         tier: Option<String>,
         /// Sort by a column, best first: cheapest, or highest score (`s` in the TUI)
-        #[arg(short, long, value_parser = PossibleValuesParser::new(app::COLS.map(|c| c.id)))]
+        #[arg(short, long, value_parser = PossibleValuesParser::new(cols::COLS.map(|c| c.id)))]
         sort: Option<String>,
         /// Keep models at or above a value, e.g. --min coding=60. It takes the columns --sort takes. ctx is in thousands of tokens (or in tokens from 10000 up) and release is a date (2026-06). Repeatable. It replaces a `>` bound set in the TUI on the same column
         #[arg(long, value_parser = |s: &str| bound(s, false))]
@@ -100,7 +105,7 @@ enum Cmd {
         #[arg(short, long, value_parser = store::task_name)]
         task: Option<String>,
         /// Only this tier
-        #[arg(long, value_parser = PossibleValuesParser::new(view::TIERS.map(|t| t.0)))]
+        #[arg(long, value_parser = PossibleValuesParser::new(tiers::TIERS.map(|t| t.0)))]
         tier: Option<String>,
     },
     /// Run a command that `pick` printed, for agents: its stderr (the harness's progress) is hidden, and its last 20 lines are shown if it fails
@@ -224,7 +229,7 @@ enum Cmd {
         #[arg(requires_all = ["task", "tier"], conflicts_with = "rm")]
         model: Option<String>,
         /// The tier it is the favorite for, e.g. a cheap model for low and a strong one for high
-        #[arg(long, requires = "task", value_parser = PossibleValuesParser::new(view::TIERS.map(|t| t.0)))]
+        #[arg(long, requires = "task", value_parser = PossibleValuesParser::new(tiers::TIERS.map(|t| t.0)))]
         tier: Option<String>,
         /// Clear the task's favorites, or only the tier's with --tier. A task of your own is deleted with its last favorite, unless it has an --about text or a --bench ("" clears either)
         #[arg(long, requires = "task")]
@@ -247,14 +252,14 @@ enum Cmd {
     },
 }
 
-/// `coding=60` for --min and --max: the column's index in `app::COLS` and the value.
+/// `coding=60` for --min and --max: the column's index in `cols::COLS` and the value.
 fn bound(s: &str, max: bool) -> Result<(usize, f64), String> {
-    let ids = || app::COLS.map(|c| c.id).join(", ");
+    let ids = || cols::COLS.map(|c| c.id).join(", ");
     let (id, v) =
         s.split_once('=').ok_or_else(|| format!("expected column=value, e.g. coding=60, columns: {}", ids()))?;
     let col =
-        app::COLS.iter().position(|c| c.id == id).ok_or_else(|| format!("no column '{id}', columns: {}", ids()))?;
-    let v = (app::COLS[col].read)(v, max).ok_or_else(|| format!("'{v}' is not a valid value for {id}"))?;
+        cols::COLS.iter().position(|c| c.id == id).ok_or_else(|| format!("no column '{id}', columns: {}", ids()))?;
+    let v = (cols::COLS[col].read)(v, max).ok_or_else(|| format!("'{v}' is not a valid value for {id}"))?;
     Ok((col, v))
 }
 
@@ -367,7 +372,7 @@ fn run(cmd: Cmd, force: bool, silenced: &std::collections::BTreeSet<String>) -> 
             no_fav,
             no_picks,
         } => {
-            let sort = sort.and_then(|s| app::COLS.iter().position(|c| c.id == s));
+            let sort = sort.and_then(|s| cols::COLS.iter().position(|c| c.id == s));
             let bounds: Vec<_> = min
                 .into_iter()
                 .map(|(c, v)| (c, v, f64::INFINITY))

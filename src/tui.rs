@@ -8,17 +8,21 @@
 //! marked row's fill and the cursor's.
 
 use crate::app::{
-    App, BOXES, COLS, Download, ECI, EXCLUDED, Edit, Effect, FAV, Filter, HARNESS_CELL, HELP, Input, Kind, List,
-    MARKED, MINE, MODEL_CELL, Mouse, NAME_CELL, NCOLS, NEW_TASK, NOTES, PREFERRED, PRICE, RECOMMEND, REPO, Stop, TABS,
-    VIA, View, What, base_col_name, bindable, bound_keys, box_slot, found, got, group_starts, help_rows, hidden,
-    on_price, runs_on, shown, slot_box,
+    App, BOXES, Download, EXCLUDED, Edit, Effect, FAV, Filter, HARNESS_CELL, Input, Kind, List, MARKED, MINE,
+    MODEL_CELL, Mouse, NAME_CELL, NEW_TASK, PREFERRED, RECOMMEND, REPO, Stop, TABS, View, What, box_slot, got,
+    slot_box,
 };
+use crate::cols::{COLS, ECI, NCOLS, NOTES, PRICE, VIA, base_col_name, group_starts, hidden, on_price, shown};
 use crate::data::{self, Data, Model};
 use crate::fit::{self, TASKS};
+use crate::fmt::age;
+use crate::keys::{HELP, bindable, bound_keys, help_rows};
+use crate::launch::runs_on;
 use crate::store::Store;
+use crate::tiers::{TIERS, level, level_label};
 use crate::view::{
-    CUSTOM_WHEN, NO_ACCESS, OUT_OF_REACH, Palette, THEMES, TIERS, age, detail_rows, hits, level, level_label, short,
-    truncate, verdict, via_names, via_text,
+    CUSTOM_WHEN, NO_ACCESS, OUT_OF_REACH, Palette, THEMES, detail_rows, found, hits, short, truncate, verdict,
+    via_names, via_text,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::{Buffer, Cell, CellWidth};
@@ -45,7 +49,7 @@ use std::time::{Duration, Instant};
 /// its outcome.
 enum Refreshed {
     Early(Data),
-    Done(Result<Data, String>, crate::app::Tools),
+    Done(Result<Data, String>, crate::launch::Tools),
 }
 
 /// A refresh under way: where its result comes, and its steps for the frame's count.
@@ -475,7 +479,7 @@ fn spawn_refresh() -> Refresh {
         let early = tx.clone();
         let res = data::refresh(&counted, Some(move |d| drop(early.send(Refreshed::Early(d)))));
         // Its search of `PATH` here, not in the event loop.
-        let _ = tx.send(Refreshed::Done(res, crate::app::tools()));
+        let _ = tx.send(Refreshed::Done(res, crate::launch::tools()));
     });
     (rx, steps)
 }
@@ -531,7 +535,7 @@ fn event_loop(app: &mut App, terminal: &mut Term, mut rx: Option<Refresh>) -> Re
             Ok(sent) => Some(sent),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
-                Some(Refreshed::Done(Err("refresh thread died".into()), crate::app::tools()))
+                Some(Refreshed::Done(Err("refresh thread died".into()), crate::launch::tools()))
             }
         });
         dirty |= done.is_some();
@@ -1344,7 +1348,7 @@ fn hints(app: &App, width: u16) -> Vec<&'static str> {
     // On a line of `low` or `mid` in recommend, `<` writes its cap, and enter on the cap.
     let tier = app.task_sel.checked_sub(1).filter(|_| app.among.is_none() && !app.on_new_task());
     let cell = app.rec_cell();
-    let cap = match tier.filter(|&c| crate::view::capped(TIERS[c].0)) {
+    let cap = match tier.filter(|&c| crate::tiers::capped(TIERS[c].0)) {
         Some(_) if cell == NAME_CELL => vec![],
         Some(_) => vec!["< price cap"],
         None => vec![],
@@ -1658,7 +1662,7 @@ const MATCH: Color = Color::Yellow;
 /// Developers' and harnesses' colours in the terminal's own theme: one per Via colour (`dev_color`).
 const DEVS: [Color; 7] =
     [Color::Blue, Color::Yellow, Color::Cyan, Color::Magenta, Color::Green, Color::LightMagenta, Color::LightGreen];
-/// Price levels (`view::LEVELS`) from free to the most expensive.
+/// Price levels (`tiers::LEVELS`) from free to the most expensive.
 const LEVEL: [Color; 6] = [Color::Green, Color::Green, Color::Cyan, Color::Yellow, Color::Red, Color::Magenta];
 const BOLD: Modifier = Modifier::BOLD;
 /// The name of a tab that is on: bold in the text colour, its frame telling it from the others.
@@ -3028,7 +3032,7 @@ fn table_of(buf: &mut Buffer, area: Rect, app: &mut App, cols: Layout) -> (bool,
                 Some((_, worst)) if !dim && v == worst => tint(BAD),
                 _ => text,
             };
-            put_right(buf, area.x + x, y, &shown(i, v, listed, app.col_bench(i + crate::app::TEXT)), w, style);
+            put_right(buf, area.x + x, y, &shown(i, v, listed, app.col_bench(i + crate::cols::TEXT)), w, style);
         }
         if let Some((x, w)) = via {
             let (start, end) = (area.x + x, area.x + x + w);
@@ -3120,7 +3124,7 @@ fn table_of(buf: &mut Buffer, area: Rect, app: &mut App, cols: Layout) -> (bool,
     }
     let level = app.price_level().map(|l| vec![level_label(l)]).unwrap_or_default();
     let bench = if let Input::Menu { col, .. } = &app.input { app.col_bench(*col) } else { None };
-    let bench: Vec<String> = bench.into_iter().map(crate::app::bench_label).collect();
+    let bench: Vec<String> = bench.into_iter().map(crate::cols::bench_label).collect();
     let not = if let Input::Menu { col, .. } = &app.input { app.left_out(*col) } else { vec![] };
     if let Input::Menu { col, items, list } = &mut app.input {
         let l = Layout { name_x: name_x - area.x, name_w, dev_w, cols, via, notes, first, more, next, seps, bar };
@@ -3507,7 +3511,7 @@ fn filters(app: &App) -> (Option<Typed<'_>>, Vec<Said>) {
         l.iter().enumerate().map(part).collect()
     });
     let hide = &app.store.hide;
-    let bounds = app.bounds.iter().filter(|b| crate::app::bound_applies(b.0, hide));
+    let bounds = app.bounds.iter().filter(|b| crate::cols::bound_applies(b.0, hide));
     let bounds = bounds.map(|&(col, lo, hi)| {
         vec![(
             crate::view::bound_said(app.bound_name(col), col, lo, hi, app.col_bench(col)),
@@ -3522,7 +3526,7 @@ fn filters(app: &App) -> (Option<Typed<'_>>, Vec<Said>) {
 fn bound_unit(col: usize) -> &'static str {
     match col {
         VIA => " GB",
-        _ if crate::app::numeric(col).is_some_and(|c| c.id == "ctx") => "k",
+        _ if crate::cols::numeric(col).is_some_and(|c| c.id == "ctx") => "k",
         _ => "",
     }
 }
@@ -4049,7 +4053,7 @@ fn kept_hint(hint: &str) -> String {
 fn fav_lines(app: &App, items: &[(String, Effect)], list: &List, room: usize) -> Vec<Line<'static>> {
     let query = list.query.as_str();
     let w = fav_name_w(items, room);
-    let head: String = crate::view::TIERS.iter().map(|t| format!(" {:<1$}", t.0, BOX_W - 1)).collect();
+    let head: String = crate::tiers::TIERS.iter().map(|t| format!(" {:<1$}", t.0, BOX_W - 1)).collect();
     let mut lines = vec![Line::from(format!(" {:w$} {head}", "").trim_end().to_string()).style(fg(MUTED))];
     // The grid is for one model: looked up once, not per box.
     let key = items.iter().find_map(|(_, e)| if let Effect::Fav(k, _) = e { Some(k) } else { None });
@@ -4673,7 +4677,7 @@ fn recommend(
     };
     let tier_label = |c: usize, on: bool| match editing {
         Some((e, text, ..)) if on && e == c => format!("{} ≤${text}", TIERS[c].0),
-        _ if crate::view::capped(TIERS[c].0) => format!("{} ≤${}", TIERS[c].0, app.store.tier_cap(TIERS[c].0)),
+        _ if crate::tiers::capped(TIERS[c].0) => format!("{} ≤${}", TIERS[c].0, app.store.tier_cap(TIERS[c].0)),
         _ => TIERS[c].0.to_string(),
     };
     // Each tier's model, after a ★ where it is your favorite, its price and score in the model's
@@ -4852,7 +4856,7 @@ fn recommend(
                 let x = harness_x..harness_x + wide(&harness_spans);
                 spots.push(Spot { lines: y..y + 1, x, at: Stop::Harness(i, c + 1) });
             }
-            if crate::view::capped(TIERS[c].0) {
+            if crate::tiers::capped(TIERS[c].0) {
                 let x = 3..3 + Span::raw(label.as_str()).width();
                 spots.push(Spot { lines: y..y + 1, x, at: Stop::Cap(i, c) });
             }
@@ -5495,7 +5499,8 @@ fn verdict_lines(models: &[&Model], store: &Store, width: usize) -> Vec<Line<'st
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{Back, ECI, NCOLS};
+    use crate::app::Back;
+    use crate::cols::{ECI, NCOLS};
     use crate::data::Offer;
     use ratatui::crossterm::event::KeyCode;
 
@@ -6322,7 +6327,7 @@ mod tests {
         (a.sort_col, a.descending) = (VIA, false);
         a.rebuild();
         assert!(top(&mut a).contains(" ↑ by Via "), "{}", top(&mut a));
-        a.store.via_pick = vec![crate::app::DOWNLOAD.into()];
+        a.store.via_pick = vec![crate::launch::DOWNLOAD.into()];
         a.rebuild();
         assert!(top(&mut a).contains(" ↑ by Via size "), "{}", top(&mut a));
         // Dev scrolled out of view has no header to say its sort on.

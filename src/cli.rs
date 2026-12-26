@@ -1,15 +1,14 @@
 //! Non-interactive commands. Text for humans, `--json` for agents.
 
-use crate::app::{
-    COLS, Col, TEXT, col_value, harness_cmd, harness_id, launch_cmd, meets, on_price, runs_on, shown, shown_sort,
-    stored_bench,
-};
+use crate::cols::{COLS, Col, TEXT, col_value, meets, on_price, shown, shown_sort, stored_bench};
 use crate::data::{Data, Model, Offer, vias};
 use crate::fit::{self, TASKS, Task};
+use crate::launch::{harness_cmd, harness_id, launch_cmd, runs_on};
 use crate::store::{Store, slot, task_slots};
+use crate::tiers::TIERS;
 use crate::view::{
-    CUSTOM_WHEN, Picks, RECOMMEND_LEGEND, TIERS, can_fav, compare_rows, custom_when, detail_lines, excluded, fits,
-    left_out, left_out_by, line, local_best, or_local, over_cap, priced, ranked, ranking, reach, shown_via, tier_pick,
+    CUSTOM_WHEN, Picks, RECOMMEND_LEGEND, can_fav, compare_rows, custom_when, detail_lines, excluded, fits, left_out,
+    left_out_by, line, local_best, or_local, over_cap, priced, ranked, ranking, reach, shown_via, tier_pick,
     tier_picks, truncate, verdict, via, visible, with_local, within,
 };
 use serde::Serialize;
@@ -161,7 +160,7 @@ fn out<'a>(m: &'a Model, s: &'a Store, any: bool, full: bool) -> ModelOut<'a> {
         tasks: TASKS
             .iter()
             .filter_map(|t| {
-                let score = crate::view::line_score(m, ranking(s, t.name))?;
+                let score = crate::fit::line_score(m, ranking(s, t.name))?;
                 Some((t.name, (score * 10.0).round() / 10.0))
             })
             .collect(),
@@ -281,7 +280,7 @@ pub struct ListOpts {
 
 /// Whether `o` has a `--max price`, which replaces the Price level picked in the TUI.
 fn max_price(o: &ListOpts) -> bool {
-    o.bounds.iter().any(|b| b.0 == crate::app::PRICE - TEXT && b.2.is_finite())
+    o.bounds.iter().any(|b| b.0 == crate::cols::PRICE - TEXT && b.2.is_finite())
 }
 
 /// The store with what `o`'s flags replace taken out: `--dev`, `--via` and `--max price` the
@@ -323,7 +322,7 @@ fn say_filters(store: &Store, flags: &str) {
 /// Says on stderr which tasks a benchmark picked in the TUI ranks.
 fn say_benches(store: &Store) {
     let by: Vec<String> =
-        TASKS.iter().filter_map(|t| Some(format!("{} by {}", t.name, crate::app::task_bench(store, t)?))).collect();
+        TASKS.iter().filter_map(|t| Some(format!("{} by {}", t.name, crate::cols::task_bench(store, t)?))).collect();
     if !by.is_empty() {
         eprintln!("note: benchmarks picked in the TUI rank some tasks: {} (c in the TUI resets them)", by.join(", "));
     }
@@ -357,7 +356,7 @@ fn matched<'a>(
                 // On a task not through ollama or llama.cpp: its copy is no pick on merit (`Model::local`).
                 && (o.via.is_empty()
                     || shown_via(m, any).iter().any(|v| has(&o.via, v) && !(task && crate::data::runs_here(v))))
-                && o.bounds.iter().all(|&(c, lo, hi)| col_value(m, c, store).is_some_and(|v| meets(c, crate::app::stored_bench(store, crate::app::TEXT + c), v, lo, hi)))
+                && o.bounds.iter().all(|&(c, lo, hi)| col_value(m, c, store).is_some_and(|v| meets(c, crate::cols::stored_bench(store, crate::cols::TEXT + c), v, lo, hi)))
                 && !(task && excluded(m, store, any))
                 && !o.not.contains(&m.key)
     };
@@ -588,7 +587,7 @@ fn tier_line<'a>(data: &'a Data, store: &'a Store, o: &ListOpts, lines: &Lines<'
     let allowed = |m: &&Model| {
         o.bounds.iter().all(|&(c, lo, hi)| {
             col_value(m, c, store)
-                .is_some_and(|v| meets(c, crate::app::stored_bench(store, crate::app::TEXT + c), v, lo, hi))
+                .is_some_and(|v| meets(c, crate::cols::stored_bench(store, crate::cols::TEXT + c), v, lo, hi))
         })
     };
     let said = |m: &Model, id: String| {
@@ -1054,9 +1053,9 @@ pub fn rename(store: &mut Store, task: &str, new: &str) -> Result {
     Ok(())
 }
 
-/// The benchmark `app::all_benches` names as `b`, whatever its case, or none for "". Err lists them.
+/// The benchmark `fit::all_benches` names as `b`, whatever its case, or none for "". Err lists them.
 fn bench_named(b: &str) -> Result<Option<&'static str>> {
-    let all = crate::app::all_benches();
+    let all = crate::fit::all_benches();
     match b.trim() {
         "" => Ok(None),
         b => match all.iter().find(|x| x.eq_ignore_ascii_case(b)) {
@@ -1084,7 +1083,7 @@ pub fn fav(
     // A favorite the task cannot score, as its line is ranked, is on the line unranked.
     let unscored = |store: &Store, s: &str, m: &Model| {
         let r = ranking(store, s.split(':').next().unwrap_or(s));
-        r.ranks() && crate::view::line_score(m, r).is_none()
+        r.ranks() && crate::fit::line_score(m, r).is_none()
     };
     if let Some(t) = task.filter(|_| about.is_some() || bench.is_some()) {
         if fit::task(t).is_some() {
@@ -1139,7 +1138,7 @@ pub fn fav(
         let m = model(k);
         let skipped = if m.is_some_and(|m| unscored(store, t, m)) { "  (no score)" } else { "" };
         let about = store.about(t.split(':').next().unwrap_or(t)).map_or(String::new(), |a| format!("  {a}"));
-        let via = m.and_then(|m| crate::app::runs_on(store, m)).map_or(String::new(), |h| format!("  via {h}"));
+        let via = m.and_then(|m| crate::launch::runs_on(store, m)).map_or(String::new(), |h| format!("  via {h}"));
         // One a later cap left dearer than its tier: kept for when the cap is raised.
         let over = m.and_then(|m| over_cap(store, t, m)).map_or(String::new(), |w| format!("  (unused: {w})"));
         format!("★ {} [{k}]{via}{skipped}{over}{about}", m.map_or(k, |m| m.name.as_str()))
@@ -1285,7 +1284,7 @@ fn entry(m: &Model, store: &Store, score: f64, recommended: bool) -> serde_json:
     if let Some(n) = store.note(&m.key) {
         e["note"] = n.into();
     }
-    if let Some(h) = crate::app::runs_on(store, m) {
+    if let Some(h) = crate::launch::runs_on(store, m) {
         e["harness"] = h.into();
     }
     // As `price.listed` of `list --json`: an estimate from other providers' list price.
@@ -1387,7 +1386,7 @@ pub fn recommend(data: &Data, store: &Store, json: bool) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::command;
+    use crate::launch::command;
     use serde_json::Value;
 
     fn model(key: &str, coding: f64, price: f64) -> Model {

@@ -44,7 +44,7 @@ pub struct Store {
     /// Harnesses left out with `e` in the Via dropdown: a model only they have is excluded too.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub via_not: Vec<String>,
-    /// The price level (`view::LEVELS`) left out with `e` in the Price dropdown: models at or
+    /// The price level (`tiers::LEVELS`) left out with `e` in the Price dropdown: models at or
     /// under it are excluded too.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub price_not: Option<usize>,
@@ -55,7 +55,7 @@ pub struct Store {
     /// Entries picked in the Via dropdown, as `dev_pick`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub via_pick: Vec<String>,
-    /// The price level (`view::LEVELS`) picked in the Price dropdown, as `dev_pick`.
+    /// The price level (`tiers::LEVELS`) picked in the Price dropdown, as `dev_pick`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub price_pick: Option<usize>,
     /// The bounds typed with `>` and `<` in the TUI, as `dev_pick`.
@@ -91,7 +91,7 @@ pub struct Store {
     /// One with no model yet is a task by it alone.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub about: BTreeMap<String, String>,
-    /// Task of your own -> the benchmark that ranks it (`app::all_benches`), as a built-in task's
+    /// Task of your own -> the benchmark that ranks it (`fit::all_benches`), as a built-in task's
     /// score ranks it: its tiers then pick on merit where you gave them no model. One is a task by
     /// it alone.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -99,7 +99,7 @@ pub struct Store {
     /// A `view::THEMES` name, picked with `t`; empty is the terminal's colours.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub theme: String,
-    /// The columns left out of the TUI's table with `|`, by `app::col_id`.
+    /// The columns left out of the TUI's table with `|`, by `cols::col_id`.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub hide: BTreeSet<String>,
     /// The issues of a refresh silenced with `z` in the TUI, by their text: the frame's `⚠` and a
@@ -110,7 +110,7 @@ pub struct Store {
     /// one you gave its action. Only the changed ones.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub keys: BTreeMap<char, char>,
-    /// Your price caps of tiers, in blended $/1M (`modelcmp tier`), over `view::TIERS`': only
+    /// Your price caps of tiers, in blended $/1M (`modelcmp tier`), over `tiers::TIERS`': only
     /// `low`'s and `mid`'s, as `free` takes none that costs and `high` any.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub tiers: BTreeMap<String, f64>,
@@ -129,7 +129,7 @@ pub fn slot(task: &str, tier: &str) -> String {
 
 /// The slots of one task: one per tier.
 pub fn task_slots(task: &str) -> impl Iterator<Item = String> {
-    crate::view::TIERS.iter().map(move |x| slot(task, x.0))
+    crate::tiers::TIERS.iter().map(move |x| slot(task, x.0))
 }
 
 /// A task's name as `fav` and `--task` take it: lowercase with `-` for spaces, so that it needs
@@ -271,18 +271,18 @@ impl Store {
         };
         s.pins_to_marks();
         // A slot of no tier, a task's own favorite of older versions, is no pick of a tier.
-        let tier = |x: &str| crate::view::TIERS.iter().any(|t| t.0 == x);
+        let tier = |x: &str| crate::tiers::TIERS.iter().any(|t| t.0 == x);
         s.favorite.retain(|k, _| k.split_once(':').is_some_and(|(_, x)| tier(x)));
         // A cap left by a hand edit on a tier that takes none, or that is no price.
-        s.tiers.retain(|t, c| crate::view::capped(t) && c.is_finite() && *c >= 0.0);
+        s.tiers.retain(|t, c| crate::tiers::capped(t) && c.is_finite() && *c >= 0.0);
         // A price level left by a hand edit that is none would hide nothing, yet show as left out.
-        s.price_not = s.price_not.filter(|&l| l < crate::view::LEVELS.len());
-        s.price_pick = s.price_pick.filter(|&l| l < crate::view::LEVELS.len());
+        s.price_not = s.price_not.filter(|&l| l < crate::tiers::LEVELS.len());
+        s.price_pick = s.price_pick.filter(|&l| l < crate::tiers::LEVELS.len());
         // Keys left by a hand edit that are no action's, no key or two actions on one would put
         // an action out of reach: such an entry goes, the others stay, and the start says so.
-        let actions = || crate::app::actions();
+        let actions = || crate::keys::actions();
         let before = s.keys.clone();
-        s.keys.retain(|&d, &mut k| d != k && crate::app::bindable_char(k) && actions().any(|a| a == d));
+        s.keys.retain(|&d, &mut k| d != k && crate::keys::bindable_char(k) && actions().any(|a| a == d));
         // Of two actions on one key, the one there by default keeps it, else the first in `?`.
         // Dropping an entry puts its action back on its default key, which may clash in turn,
         // and each clash has an entry to drop, as one action alone has that key by default.
@@ -374,10 +374,10 @@ impl Store {
         parses
     }
 
-    /// The dearest `tier` takes, in blended $/1M: yours (`modelcmp tier`), else `view::TIERS`'.
+    /// The dearest `tier` takes, in blended $/1M: yours (`modelcmp tier`), else `tiers::TIERS`'.
     pub fn tier_cap(&self, tier: &str) -> f64 {
-        let def = crate::view::TIERS.iter().find(|t| t.0 == tier).map_or(f64::INFINITY, |t| t.1);
-        self.tiers.get(tier).copied().filter(|_| crate::view::capped(tier)).unwrap_or(def)
+        let def = crate::tiers::TIERS.iter().find(|t| t.0 == tier).map_or(f64::INFINITY, |t| t.1);
+        self.tiers.get(tier).copied().filter(|_| crate::tiers::capped(tier)).unwrap_or(def)
     }
 
     /// Set `tier`'s cap, `None` back to its default: not a price, or `low` dearer than `mid`, is refused.
@@ -559,7 +559,7 @@ impl Store {
     /// dropped ranks nothing, and the task is back to the models you gave it.
     pub fn task_bench(&self, task: &str) -> Option<&'static str> {
         let b = self.ranked.get(task)?;
-        crate::app::all_benches().iter().find(|x| **x == b).copied()
+        crate::fit::all_benches().iter().find(|x| **x == b).copied()
     }
 
     /// Rank the task of your own by `bench`, or by none.

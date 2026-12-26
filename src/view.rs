@@ -1,21 +1,11 @@
 //! Text shared by the CLI and the TUI: number formatting, the detail page, the comparison grid.
 
-use crate::app::found;
 use crate::data::{Data, Model, Offer, norm};
-use crate::fit::{self, TASKS};
+use crate::fit::{self, Ranking, TASKS, line_rounded, line_score, task_score, tenths};
+use crate::fmt::{ctx, money, score, signed};
 use crate::store::Store;
+use crate::tiers::{LEVELS, TIERS, capped, level, level_label};
 use std::ops::Range;
-
-pub fn money(x: f64) -> String {
-    match x {
-        0.0 => "free".into(),
-        // Under a cent is not free: a cache read at 0.0036.
-        x if x < 0.01 => format!("{x:.3}"),
-        x if x < 1.0 => format!("{x:.2}"),
-        x if x < 10.0 => format!("{x:.1}"),
-        x => format!("{x:.0}"),
-    }
-}
 
 /// A theme's colours: the terminal's 16 in ANSI order (black, red, green, yellow, blue,
 /// magenta, cyan, white, then the bright ones), default text, the background, and the accents
@@ -329,56 +319,6 @@ pub fn theme(name: &str) -> usize {
     THEMES.iter().position(|t| t.0 == name).unwrap_or(0)
 }
 
-/// Upper edges of the price levels in blended $/1M: free, then up to 0.5, 2, 5 and 15, then above.
-/// They fall between model families: Flash-Lite, Flash and Haiku, Sonnet and Pro, Opus, Fable.
-pub const LEVELS: [f64; 5] = [0.0, 0.5, 2.0, 5.0, 15.0];
-
-/// Price level of a blended price, 0 (free) to 5 (above the last edge).
-pub fn level(x: f64) -> usize {
-    LEVELS.iter().take_while(|&&e| x > e).count()
-}
-
-/// Name of price level `l`: `free`, `≤$0.5` ... `≤$15`, `>$15`.
-pub fn level_label(l: usize) -> String {
-    match LEVELS.get(l) {
-        Some(0.0) => "free".into(),
-        Some(e) => format!("≤${e}"),
-        None => format!(">${}", LEVELS[LEVELS.len() - 1]),
-    }
-}
-
-/// How long ago the data was fetched: `5m`, `3h`, `2d`.
-pub fn age(d: std::time::Duration) -> String {
-    match d.as_secs() {
-        s if s < 3600 => format!("{}m", s / 60),
-        s if s < 48 * 3600 => format!("{}h", s / 3600),
-        s => format!("{}d", s / 86400),
-    }
-}
-
-pub fn ctx(n: u64) -> String {
-    match n {
-        0 => "-".into(),
-        n if n >= 1_000_000 => format!("{}M", (n as f64 / 1e6 * 10.0).round() / 10.0),
-        n if n >= 1000 => format!("{}k", n / 1000),
-        n => n.to_string(),
-    }
-}
-
-pub fn score(x: Option<f64>) -> String {
-    x.map_or("-".into(), |v| format!("{v:.0}"))
-}
-
-/// An Arena score, "+8.7" or "-1.2", and "0.0" with no sign.
-pub fn signed(v: f64) -> String {
-    if v == 0.0 { "0.0".into() } else { format!("{v:+.1}") }
-}
-
-/// The model's score on the task (`fit::fit`), when it qualifies.
-pub fn task_score(m: &Model, task: &str) -> Option<f64> {
-    fit::fit(m, fit::task(task)?)
-}
-
 /// The items whose model no other beats on both `score` and blended price: the cheapest at
 /// every quality level. Scores compare as `score` gives them, rounded as they are shown
 /// (`line_rounded`), so a fraction that does not show never justifies a higher price. Free
@@ -447,47 +387,11 @@ pub fn task_frontier<'a>(
     (v, off)
 }
 
-/// What ranks a task's line: the built-in task, when it is one, and the benchmark picked for
-/// it, in its column (`app::task_bench`) or for a task of your own (`Store::task_bench`). A
-/// task of your own with no benchmark has nothing: its models are on its line only as favorites.
-#[derive(Clone, Copy)]
-pub struct Ranking<'a> {
-    pub task: Option<&'static fit::Task>,
-    pub bench: Option<&'a str>,
-}
-
-impl Ranking<'_> {
-    /// Whether anything ranks the line.
-    pub fn ranks(self) -> bool {
-        self.task.is_some() || self.bench.is_some()
-    }
-}
-
 /// What ranks the task named `name`, built in or your own (`Ranking`).
 pub fn ranking(store: &Store, name: &str) -> Ranking<'static> {
     match fit::task(name) {
-        Some(t) => Ranking { task: Some(t), bench: crate::app::task_bench(store, t) },
+        Some(t) => Ranking { task: Some(t), bench: crate::cols::task_bench(store, t) },
         None => Ranking { task: None, bench: store.task_bench(name) },
-    }
-}
-
-/// A model's score on a task's line, as the task's column shows it: the task's own, or the
-/// benchmark picked for it (`Ranking`), which a built-in task still asks what it needs of.
-pub fn line_score(m: &Model, r: Ranking<'_>) -> Option<f64> {
-    match (r.bench, r.task) {
-        (Some(b), t) => m.picked(b).filter(|_| t.is_none_or(|t| fit::qualifies(m, t))),
-        (None, Some(t)) => fit::fit(m, t),
-        (None, None) => None,
-    }
-}
-
-/// Whether a line ranked by `r` shows scores signed and to a tenth, as the table's Agentic
-/// column does (`app::show`): Arena's agent score, or one of its signals picked in the column.
-/// The rest are whole points.
-pub fn tenths(r: Ranking<'_>) -> bool {
-    match r.bench {
-        Some(b) => b == crate::data::ARENA_AGENT || crate::data::ARENA_MORE.iter().any(|s| s.0 == b),
-        None => r.task.is_some_and(|t| t.bench == Some(crate::data::ARENA_AGENT)),
     }
 }
 
@@ -501,12 +405,6 @@ pub fn line_shown(r: Ranking<'_>, s: f64) -> String {
     } else {
         format!("{s:.0}")
     }
-}
-
-/// A score on a line ranked by `r` rounded as `line_shown` shows it, which is how it ranks: a
-/// half to even, so 46.5 reads 46.
-pub fn line_rounded(r: Ranking<'_>, s: f64) -> f64 {
-    if tenths(r) { (s * 10.0).round_ties_even() / 10.0 } else { s.round_ties_even() }
 }
 
 /// What of the memory a model runs in its download may take: the rest holds its context.
@@ -540,7 +438,7 @@ pub fn local_best<'a>(
         true => m.via.iter().any(|h| crate::data::runs_here(h) && !left_out(store, h)),
         false => {
             // The size first, as the repo is slow to find.
-            !left_out(store, crate::app::DOWNLOAD)
+            !left_out(store, crate::launch::DOWNLOAD)
                 && size(m).zip(room).is_some_and(|(b, r)| b <= r)
                 && m.hf_repo().is_some()
         }
@@ -646,17 +544,6 @@ pub fn ranked(
     desc: bool,
 ) -> std::cmp::Ordering {
     by_value(a.0, b.0, desc).then_with(|| by_value(a.1, b.1, true)).then_with(|| a.2.cmp(b.2))
-}
-
-/// `--tier` names and the dearest each takes, in blended $/1M, edges of `LEVELS`: `free`, `low`
-/// up to Flash and Haiku, `mid` up to Sonnet and Pro, `high` any. A tier picks the best frontier
-/// entry at its price or under, so `high` the best, and two tiers the same model when none
-/// dearer that the next may take is better.
-pub const TIERS: [(&str, f64); 4] = [("free", 0.0), ("low", 2.0), ("mid", 5.0), ("high", f64::INFINITY)];
-
-/// Whether you may set `tier`'s cap (`modelcmp tier`): not `free`'s or `high`'s.
-pub fn capped(tier: &str) -> bool {
-    TIERS[1..TIERS.len() - 1].iter().any(|t| t.0 == tier)
 }
 
 /// `free, low up to $2, mid up to $5 and high any`, at your caps.
@@ -1021,14 +908,14 @@ pub fn left_out_by(m: &Model, store: &Store, any: bool, download: bool) -> Optio
         return Some(format!("{} left out in Price", level_label(store.price_not?)));
     }
     if via_out(m, store, any, download) {
-        let by = if download { crate::app::DOWNLOAD.to_string() } else { shown_via(m, any).join(", ") };
+        let by = if download { crate::launch::DOWNLOAD.to_string() } else { shown_via(m, any).join(", ") };
         return Some(format!("{by} left out in Via"));
     }
     let picks = |l: &[String]| l.join(", ");
     if !picked(m, any, &store.dev_pick, &[], None, None) {
         return Some(format!("{} picked in Dev", picks(&store.dev_pick)));
     }
-    let price = store.price_pick.filter(|_| crate::app::bound_applies(crate::app::PRICE, &store.hide));
+    let price = store.price_pick.filter(|_| crate::cols::bound_applies(crate::cols::PRICE, &store.hide));
     if !picked(m, any, &[], &[], price, None) {
         return Some(format!("{} picked in Price", level_label(store.price_pick?)));
     }
@@ -1036,35 +923,36 @@ pub fn left_out_by(m: &Model, store: &Store, any: bool, download: bool) -> Optio
         return Some(format!("{} picked in Via", picks(&store.via_pick)));
     }
     let b = store.bounds.iter().find(|b| !in_bound(m, b, store))?;
-    let at = crate::app::COLS.iter().position(|c| c.id == b.col)?;
-    let col = crate::app::TEXT + at;
+    let at = crate::cols::COLS.iter().position(|c| c.id == b.col)?;
+    let col = crate::cols::TEXT + at;
     let (lo, hi) = (b.min.unwrap_or(f64::NEG_INFINITY), b.max.unwrap_or(f64::INFINITY));
     Some(bound_said_in(store, col, lo, hi))
 }
 
 /// Whether `m` is within a bound typed in the TUI: every model is in one that does not apply
-/// (`app::bound_applies`) or is on no column.
+/// (`cols::bound_applies`) or is on no column.
 fn in_bound(m: &Model, b: &crate::store::Bound, store: &Store) -> bool {
-    let Some(at) = crate::app::COLS.iter().position(|c| c.id == b.col) else { return true };
+    let Some(at) = crate::cols::COLS.iter().position(|c| c.id == b.col) else { return true };
     let (lo, hi) = (b.min.unwrap_or(f64::NEG_INFINITY), b.max.unwrap_or(f64::INFINITY));
-    !crate::app::bound_applies(crate::app::TEXT + at, &store.hide)
-        || crate::app::pick_gone(store, crate::app::TEXT + at)
-        || crate::app::col_value(m, at, store)
-            .is_some_and(|v| crate::app::meets(at, crate::app::stored_bench(store, crate::app::TEXT + at), v, lo, hi))
+    !crate::cols::bound_applies(crate::cols::TEXT + at, &store.hide)
+        || crate::cols::pick_gone(store, crate::cols::TEXT + at)
+        || crate::cols::col_value(m, at, store).is_some_and(|v| {
+            crate::cols::meets(at, crate::cols::stored_bench(store, crate::cols::TEXT + at), v, lo, hi)
+        })
 }
 
 /// `bound_said` for a bound the store keeps, named by the benchmark picked in its column.
 fn bound_said_in(store: &Store, col: usize, lo: f64, hi: f64) -> String {
-    let bench = crate::app::stored_bench(store, col);
-    bound_said(bench.unwrap_or_else(|| crate::app::base_col_name(col)), col, lo, hi, bench)
+    let bench = crate::cols::stored_bench(store, col);
+    bound_said(bench.unwrap_or_else(|| crate::cols::base_col_name(col)), col, lo, hi, bench)
 }
 
 /// The bounds the store keeps that apply, as the TUI says them after its tab.
 pub fn bounds_said(store: &Store) -> impl Iterator<Item = String> {
     store.bounds.iter().filter_map(|b| {
-        let col = crate::app::TEXT + crate::app::COLS.iter().position(|c| c.id == b.col)?;
+        let col = crate::cols::TEXT + crate::cols::COLS.iter().position(|c| c.id == b.col)?;
         let (lo, hi) = (b.min.unwrap_or(f64::NEG_INFINITY), b.max.unwrap_or(f64::INFINITY));
-        (crate::app::bound_applies(col, &store.hide) && !crate::app::pick_gone(store, col))
+        (crate::cols::bound_applies(col, &store.hide) && !crate::cols::pick_gone(store, col))
             .then(|| bound_said_in(store, col, lo, hi))
     })
 }
@@ -1073,13 +961,13 @@ pub fn bounds_said(store: &Store) -> impl Iterator<Item = String> {
 /// column at cursor index `col`, `bench` picked in its dropdown.
 pub fn bound_said(name: &str, col: usize, lo: f64, hi: f64, bench: Option<&str>) -> String {
     // Via's bound is on the download's size, wherever it is said.
-    let name = if col == crate::app::VIA { "size" } else { name };
+    let name = if col == crate::cols::VIA { "size" } else { name };
     let (sign, v) = if lo.is_finite() { ("≥", lo) } else { ("≤", hi) };
     // The level label would repeat what the number says.
-    let shown = match crate::app::numeric(col) {
-        _ if col == crate::app::PRICE => money(v),
-        _ if col == crate::app::VIA => crate::data::gb((v * 1e9) as u64),
-        Some(_) => crate::app::show(col - crate::app::TEXT, bench)(v),
+    let shown = match crate::cols::numeric(col) {
+        _ if col == crate::cols::PRICE => money(v),
+        _ if col == crate::cols::VIA => crate::data::gb((v * 1e9) as u64),
+        Some(_) => crate::cols::show(col - crate::cols::TEXT, bench)(v),
         None => v.to_string(),
     };
     format!("{name}{sign}{shown}")
@@ -1093,7 +981,7 @@ pub fn picks_said(store: &Store) -> Vec<(Pick, String)> {
     if !store.dev_pick.is_empty() {
         v.push((Pick::Dev, format!("Dev={}", list(&store.dev_pick))));
     }
-    if let Some(l) = store.price_pick.filter(|_| crate::app::bound_applies(crate::app::PRICE, &store.hide)) {
+    if let Some(l) = store.price_pick.filter(|_| crate::cols::bound_applies(crate::cols::PRICE, &store.hide)) {
         let l = level_label(l);
         v.push((Pick::Price, if l.starts_with('≤') { format!("Price{l}") } else { format!("Price={l}") }));
     }
@@ -1149,7 +1037,7 @@ pub fn price_out(price: Option<f64>, store: &Store) -> bool {
 /// (`download`, which only the TUI knows) is out only with "↓ downloadable" left out, whoever else has it.
 pub fn via_out(m: &Model, store: &Store, any: bool, download: bool) -> bool {
     if download {
-        return left_out(store, crate::app::DOWNLOAD);
+        return left_out(store, crate::launch::DOWNLOAD);
     }
     let v = if store.via_not.is_empty() { vec![] } else { shown_via(m, any) };
     !v.is_empty() && v.iter().all(|h| left_out(store, h))
@@ -1171,7 +1059,7 @@ pub fn picked(
     price: Option<usize>,
     download: Option<bool>,
 ) -> bool {
-    let dl = crate::app::DOWNLOAD;
+    let dl = crate::launch::DOWNLOAD;
     let known = |v: &&String| download.is_some() || *v != dl;
     let has = |v: &str| match v {
         _ if v == dl => download == Some(true),
@@ -1376,7 +1264,7 @@ pub fn compare_rows(models: &[&Model], any: bool, get: Get, store: &Store) -> Ve
     };
     // Named as the table's columns, and a task with none, as vision, by its name.
     let head = |id: &str| {
-        crate::app::COLS
+        crate::cols::COLS
             .iter()
             .find(|c| c.id == id)
             .map_or_else(|| id[..1].to_uppercase() + &id[1..], |c| c.head().into())
@@ -1549,6 +1437,17 @@ fn best(
     [question.into(), winner, margin]
 }
 
+/// The char ranges where `q` occurs in `s`, any case: what a search of a panel or a list
+/// matched, the one test of it everywhere, what is underlined as what the cursor goes to.
+pub fn found(s: &str, q: &str) -> Vec<std::ops::Range<usize>> {
+    if q.is_empty() {
+        return vec![];
+    }
+    let low = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let (s, q): (Vec<char>, Vec<char>) = (s.chars().map(low).collect(), q.chars().map(low).collect());
+    (0..(s.len() + 1).saturating_sub(q.len())).filter(|&i| s[i..i + q.len()] == q[..]).map(|i| i..i + q.len()).collect()
+}
+
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
@@ -1645,7 +1544,7 @@ mod tests {
             s.via_not = vec![entry.into()];
             local_best(all.iter().copied(), own(t), &s, size, Some(20)).map(|e| e.0.key.clone())
         };
-        assert_eq!(left(crate::app::DOWNLOAD).as_deref(), Some("pulled"), "no download");
+        assert_eq!(left(crate::launch::DOWNLOAD).as_deref(), Some("pulled"), "no download");
         assert_eq!(left(crate::data::OLLAMA).as_deref(), Some("fits"), "not the one ollama runs");
         let mut s = Store::default();
         s.via_not = vec![crate::data::OLLAMA.into()];

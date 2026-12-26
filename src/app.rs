@@ -1,89 +1,24 @@
 //! TUI state and key handling. No I/O here: side effects come back to the shell as `Effect`s,
 //! so every key is unit-testable.
 
+use crate::cols::{
+    AGENTIC, COLS, ECI, MEASURED, NCOLS, NOTES, PRICE, TASK_COLS, TEXT, VIA, arena_bench, arena_board, base_col_about,
+    base_col_name, bench_label, bound_applies, col_benches, col_id, default_sort, group_starts, has_menu, hidden,
+    meets, numeric, on_price, pick_gone, set_off, shown, shown_sort, stored_bench, task_col,
+};
 use crate::data::{Data, Model};
 use crate::fit::{TASKS, Task};
+use crate::keys::{action, actions, bindable, bindable_char, help_rows};
+use crate::launch::{DOWNLOAD, Tools, getters, harness_cmd, harness_id, launch_cmd, start_cmd, tools};
 use crate::store::{Bound, Store};
+use crate::tiers::{LEVELS, TIERS, level_label};
 use crate::view::{
-    self, LEVELS, NO_ACCESS, NO_SELECTED, OUT_OF_REACH, THEMES, TIERS, ctx, hits, in_reach, level_label, money, ranked,
-    score, shown_via, signed, task_score, within,
+    self, NO_ACCESS, NO_SELECTED, OUT_OF_REACH, THEMES, found, hits, in_reach, ranked, shown_via, within,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-
-/// A numeric column. The text columns (model name, developer) come first and are not listed here.
-pub struct Col {
-    name: &'static str,
-    /// The column's name on the command line: `--sort`, `--min`, `--max`.
-    pub id: &'static str,
-    /// What the column means, for the top border and `?`.
-    about: &'static str,
-    pub lower_better: bool,
-    /// Whether one end of its values is the better one: a release date has no best or worst.
-    pub ranked: bool,
-    pub get: fn(&Model) -> Option<f64>,
-    pub show: fn(f64) -> String,
-    /// A bound as typed, a maximum when the flag is set; none when it is not a value of the column.
-    pub read: fn(&str, bool) -> Option<f64>,
-    /// It hangs on the price, so a list price shows in it after a `~` (`on_price`).
-    pub price: bool,
-}
-
-impl Col {
-    pub fn head(&self) -> &'static str {
-        self.name
-    }
-
-    pub fn about(&self) -> &'static str {
-        self.about
-    }
-}
-
-const fn col(name: &'static str, id: &'static str, about: &'static str, get: fn(&Model) -> Option<f64>) -> Col {
-    Col {
-        name,
-        id,
-        about,
-        lower_better: false,
-        ranked: true,
-        get,
-        show: |v| score(Some(v)),
-        read: |s, _| s.parse().ok().filter(|v: &f64| !v.is_nan()),
-        price: false,
-    }
-}
-
-/// The benchmarks the dropdown of the task column `id` lists, after the entry for the task's
-/// score (ECI's own or the task's measure, `Task::bench`), each shown alone when picked. Arena's
-/// go where they belong: its chat rating in ECI's, its WebDev rating in Coding's, and the signals
-/// its agent score is made of first in Agentic's.
-fn benched(id: &str) -> Option<(&'static str, Vec<&'static str>)> {
-    let [chat, webdev] = crate::data::ARENA_BOARDS.map(|b| b.0);
-    if id == "eci" {
-        return Some(("ECI", [crate::fit::OVERALL_BENCHES, &[chat]].concat()));
-    }
-    let t = crate::fit::task(id)?;
-    let benches = match id {
-        "coding" => [t.benches, &[webdev]].concat(),
-        "agentic" => crate::data::ARENA_MORE.iter().map(|s| s.0).chain(t.benches.iter().copied()).collect(),
-        _ => t.benches.to_vec(),
-    };
-    Some((t.bench?, benches))
-}
-
-/// Every benchmark the task columns' dropdowns list, each column's own score first: what a
-/// task of your own can be ranked by (`Store::task_bench`).
-pub fn all_benches() -> &'static [&'static str] {
-    // Asked on every frame, so found once.
-    static ALL: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
-        let of = |c| col_benches(c).map(|(own, more)| std::iter::once(own).chain(more));
-        TASK_COLS.into_iter().filter_map(of).flatten().collect()
-    });
-    &ALL
-}
+use std::collections::BTreeMap;
 
 /// The entries of a benchmark list with their counts in a column of their own, as in the
 /// dropdown, each with its effect.
@@ -93,269 +28,10 @@ fn counted(entries: Vec<(String, usize, Effect)>) -> Vec<(String, Effect)> {
     entries.into_iter().map(|(l, n, e)| (format!("{l:<w$}  {n:>nw$}"), e)).collect()
 }
 
-/// A benchmark's entry in a task column's dropdown: its name and the source that runs it.
-pub fn bench_label(b: &str) -> String {
-    format!("{b} · {}", if arena_bench(b) { "Arena" } else { "Epoch AI" })
-}
-
-/// Whether `b` is Arena's: its agent score, one of its signals or another of its leaderboards.
-fn arena_bench(b: &str) -> bool {
-    b == crate::data::ARENA_AGENT || crate::data::ARENA_MORE.iter().any(|s| s.0 == b) || arena_board(b)
-}
-
-/// Whether `b` is one of `ARENA_BOARDS`, rated and not in percent.
-fn arena_board(b: &str) -> bool {
-    crate::data::ARENA_BOARDS.iter().any(|s| s.0 == b)
-}
-
-fn positive(x: f64) -> Option<f64> {
-    (x > 0.0).then_some(x)
-}
-
-/// "2026-09-18" as 20260918 and "2026-09" as 20260900, typed with `-` or `.` and with or without
-/// leading zeros; none when it is not a date.
-fn ymd(text: &str) -> Option<u32> {
-    let mut parts = text.split(['-', '.']);
-    let year = parts.next()?.parse::<u32>().ok().filter(|y| *y < 10000)?;
-    let mut part = |max| parts.next().map_or(Some(0), |p| p.parse().ok().filter(|n| (1..=max).contains(n)));
-    let (month, day) = (part(12)?, part(31)?);
-    parts.next().is_none().then_some(year * 10000 + month * 100 + day)
-}
-
-/// "2026-09-18" as 2026.0918: sorted by the day, shown by the month (`month`).
-fn released(m: &Model) -> Option<f64> {
-    ymd(&m.release).map(|d| f64::from(d) / 1e4)
-}
-
-/// A bound on Released, typed as the column reads: a maximum runs to the end of the year or
-/// the month it names, so `<` `2026-06` keeps June's models.
-fn release_bound(text: &str, max: bool) -> Option<f64> {
-    let d = ymd(text)?;
-    let end = match (d / 100 % 100, d % 100) {
-        _ if !max => 0,
-        (0, _) => 1231,
-        (_, 0) => 31,
-        _ => 0,
-    };
-    Some(f64::from(d + end) / 1e4)
-}
-
-/// 2026.0918 as "2026-09", and a bound on the year alone, 2026, as "2026".
-fn month(v: f64) -> String {
-    let date = (v * 1e4).round() as u32;
-    match date / 100 % 100 {
-        0 => (date / 10000).to_string(),
-        m => format!("{}-{m:02}", date / 10000),
-    }
-}
-
-/// The release, beside Dev, then prices from the offer you'd pay and context, the ECI and
-/// Arena's score, the two overall scores side by side, then the task scores, then the speed.
-pub const COLS: [Col; 10] = [
-    Col {
-        ranked: false,
-        show: month,
-        read: release_bound,
-        ..col("Released", "release", "release date, year and month", released)
-    },
-    Col {
-        lower_better: true,
-        price: true,
-        show: money,
-        ..col("Price", "price", "USD per 1M tokens, blended", |m| m.cost())
-    },
-    Col {
-        lower_better: true,
-        price: true,
-        show: money,
-        ..col("$in", "in", "USD per 1M input tokens, cheapest available provider", |m| Some(m.priced_offer()?.input))
-    },
-    Col {
-        lower_better: true,
-        price: true,
-        show: money,
-        ..col("$cache", "cache", "USD per 1M cached input tokens ($in when the provider has no discount)", |m| {
-            m.priced_offer().map(|o| o.cache_read.unwrap_or(o.input))
-        })
-    },
-    Col {
-        lower_better: true,
-        price: true,
-        show: money,
-        ..col("$out", "out", "USD per 1M output tokens, cheapest available provider", |m| {
-            Some(m.priced_offer()?.output)
-        })
-    },
-    Col {
-        show: |v| ctx((v * 1000.0) as u64),
-        // Typed in tokens, as an agent does: no window is 10M tokens wide.
-        read: |s, _| s.parse().ok().filter(|v: &f64| !v.is_nan()).map(|v| if v >= 10_000.0 { v / 1000.0 } else { v }),
-        ..col("Ctx", "ctx", "context window, in tokens", |m| positive(m.context as f64 / 1000.0))
-    },
-    col("ECI", "eci", "Epoch AI's overall index", |m| task_score(m, "overall")),
-    col("Coding", "coding", "FrontierSWE, % scored on long coding tasks", |m| task_score(m, "coding")),
-    col("Agentic", "agentic", "Arena's agent score, %", |m| task_score(m, "agentic")),
-    Col { show: |v| format!("{v:.0}"), ..col("Tok/s", "tps", "output tokens per second, median", |m| m.tps) },
-];
-
-/// The task the column `COLS[c]` scores, when it scores one: ECI is overall's.
-pub fn col_task(c: usize) -> Option<&'static str> {
-    match COLS.get(c)?.id {
-        "eci" => Some("overall"),
-        id => crate::fit::task(id).map(|t| t.name),
-    }
-}
-
-/// Whether `COLS[i]` hangs on the price: Price, $in, $cache and $out, and Value, which divides by it.
-pub fn on_price(i: usize) -> bool {
-    COLS[i].price
-}
-
-/// How `COLS[i]` shows a value with `bench` picked in its dropdown: a task's score as its line
-/// shows it (`view::tenths`), Arena's agent score and signals signed to a tenth, the other
-/// scores and Arena's ratings whole.
-pub fn show(i: usize, bench: Option<&str>) -> fn(f64) -> String {
-    match col_task(i).and_then(crate::fit::task) {
-        Some(t) if crate::view::tenths(view::Ranking { task: Some(t), bench }) => signed,
-        Some(_) => |v| score(Some(v)),
-        None => COLS[i].show,
-    }
-}
-
-/// A value of `COLS[i]` as its cell shows it, with `bench` picked: after a `~` when it comes from
-/// a list price (`Model::listed`).
-pub fn shown(i: usize, v: f64, listed: bool, bench: Option<&str>) -> String {
-    let s = show(i, bench)(v);
-    if listed && on_price(i) { format!("~{s}") } else { s }
-}
-
-/// Text columns before the numbers: 0 is the model name, 1 its developer. `VIA` follows them.
-pub const TEXT: usize = 2;
-/// Column index of the blended price, the frontier's sort.
-pub const PRICE: usize = TEXT + 1;
-/// The sort the table starts with, and that `c` and leaving a task go back to: Arena's agent
-/// score, best first. The cursor starts on that column too, and `list` sorts by it.
-pub fn default_sort() -> (usize, bool) {
-    (AGENTIC, true)
-}
-/// `default_sort`, or ECI while Agentic is left out with `|` (`hide`), or names A-Z with both out.
-pub fn shown_sort(hide: &BTreeSet<String>) -> (usize, bool) {
-    [default_sort(), (ECI, true)].into_iter().find(|&(c, _)| bound_applies(c, hide)).unwrap_or((0, false))
-}
-/// Column index of ECI.
-pub const ECI: usize = TEXT + 6;
-/// Column index of Tok/s, what a run measured: speed.
-const MEASURED: usize = TEXT + 9;
-/// First column of each group: names and release, price and context, scores, measured, your own.
-pub const GROUPS: [usize; 5] = [0, PRICE, ECI, MEASURED, VIA];
-/// Column index of where you have access.
-pub const VIA: usize = TEXT + COLS.len();
-/// Column index of your note, the last one.
-pub const NOTES: usize = VIA + 1;
-pub const NCOLS: usize = NOTES + 1;
-
-/// The columns turned off in `|`, a bit per cursor index: one process-wide setting, like
-/// `data::source`.
-#[cfg(not(test))]
-static OFF: AtomicU32 = AtomicU32::new(0);
-#[cfg(test)]
-thread_local!(static OFF: AtomicU32 = const { AtomicU32::new(0) });
-
-fn off() -> u32 {
-    #[cfg(test)]
-    return OFF.with(|o| o.load(Relaxed));
-    #[cfg(not(test))]
-    OFF.load(Relaxed)
-}
-
-fn set_off(mask: u32) {
-    #[cfg(test)]
-    OFF.with(|o| o.store(mask, Relaxed));
-    #[cfg(not(test))]
-    OFF.store(mask, Relaxed);
-}
-
-/// Whether the column at cursor index `col` is left out: turned off in `|`.
-pub fn hidden(col: usize) -> bool {
-    off() >> col & 1 == 1
-}
-
-/// Whether a bound or a pick on the column at cursor index `col` applies: not while it is
-/// hidden with `|`, which keeps it for when it is back.
-pub fn bound_applies(col: usize, hide: &BTreeSet<String>) -> bool {
-    !hide.contains(col_id(col))
-}
-
-/// The column at cursor index `col` as `Store::hide` names it. Model always shows.
-fn col_id(col: usize) -> &'static str {
-    match col {
-        1 => "dev",
-        VIA => "via",
-        NOTES => "notes",
-        _ => numeric(col).map_or("", |c| c.id),
-    }
-}
-
-/// The first shown column of each of `GROUPS`.
-pub fn group_starts() -> Vec<usize> {
-    let end = |i: usize| GROUPS.get(i + 1).copied().unwrap_or(NCOLS);
-    GROUPS.iter().enumerate().filter_map(|(i, &g)| (g..end(i)).find(|&c| !hidden(c))).collect()
-}
-
 /// Cursor index `col` moved `n` shown columns right, or left when negative: a counted move,
 /// or the wheel stops at the last / first column, and one from there wraps.
 fn step_col(col: usize, n: isize) -> usize {
     nth_hit(col, NCOLS, n, |&c| !hidden(c)).unwrap_or(col)
-}
-
-/// The numeric column at cursor index `col`, if it is one.
-pub fn numeric(col: usize) -> Option<&'static Col> {
-    COLS.get(col.checked_sub(TEXT)?)
-}
-
-/// Header of the column at cursor index `col`.
-pub fn base_col_name(col: usize) -> &'static str {
-    match col {
-        0 => "Model",
-        1 => "Dev",
-        VIA => "Via",
-        NOTES => "Notes",
-        _ => numeric(col).map_or("", Col::head),
-    }
-}
-
-/// Whether the header of the column at cursor index `col` opens a dropdown with `d`.
-pub fn has_menu(col: usize) -> bool {
-    col == 1 || col == PRICE || col == VIA || TASK_COLS.contains(&col)
-}
-
-/// Column index of Agentic, Arena's agent score.
-const AGENTIC: usize = ECI + 2;
-
-/// ECI, Coding and Agentic: the columns `col_benches` has benchmarks for. Asked of every header
-/// on every frame, so not looked up.
-const TASK_COLS: [usize; 3] = [ECI, ECI + 1, AGENTIC];
-
-/// The benchmarks the dropdown of the task column at cursor index `col` lists.
-fn col_benches(col: usize) -> Option<(&'static str, Vec<&'static str>)> {
-    benched(numeric(col)?.id)
-}
-
-/// The benchmark `store` has picked for the column at cursor index `col`, when its dropdown
-/// lists it.
-pub fn stored_bench(store: &Store, col: usize) -> Option<&'static str> {
-    let b = store.bench.get(numeric(col)?.id)?;
-    col_benches(col)?.1.into_iter().find(|x| x == b)
-}
-
-/// Whether `store` picked a benchmark for the column at cursor index `col` that its dropdown no
-/// longer lists, as one Epoch dropped: the bounds typed for it go with it (`load_bounds`), and are
-/// not put on the column's own value. Not one that is now the column's own benchmark: the
-/// column shows it.
-pub fn pick_gone(store: &Store, col: usize) -> bool {
-    let own = col_benches(col).map(|b| b.0);
-    numeric(col).and_then(|c| store.bench.get(c.id)).is_some_and(|b| Some(b.as_str()) != own)
-        && stored_bench(store, col).is_none()
 }
 
 /// A bound the store keeps, on the column at cursor index `col`, as `App::bounds` has it.
@@ -363,212 +39,7 @@ fn loaded(col: usize, b: &Bound) -> (usize, f64, f64) {
     (col, b.min.unwrap_or(f64::NEG_INFINITY), b.max.unwrap_or(f64::INFINITY))
 }
 
-/// The benchmark `store` has picked in task `t`'s column, which ranks its line.
-pub fn task_bench(store: &Store, t: &Task) -> Option<&'static str> {
-    stored_bench(store, TEXT + task_col(t)?)
-}
-
-/// The index in `COLS` of task `t`'s column: ECI for overall.
-fn task_col(t: &Task) -> Option<usize> {
-    (0..COLS.len()).position(|c| col_task(c) == Some(t.name))
-}
-
-/// What `COLS[at]` shows for `m` with `store`'s picks: a benchmark picked in its dropdown, else
-/// its own value. Bounds go by it.
-pub fn col_value(m: &Model, at: usize, store: &Store) -> Option<f64> {
-    match stored_bench(store, TEXT + at) {
-        Some(b) => m.picked(b),
-        None => (COLS[at].get)(m),
-    }
-}
-
-/// Whether `v`, a value of `COLS[at]`, is within a bound from `lo` to `hi`. A score counts as
-/// its cell shows it (`view::line_rounded`), so a model shown at 64 meets a minimum of 64.
-pub fn meets(at: usize, bench: Option<&str>, v: f64, lo: f64, hi: f64) -> bool {
-    let v = match col_task(at).and_then(crate::fit::task) {
-        Some(t) => crate::view::line_rounded(view::Ranking { task: Some(t), bench }, v),
-        None => v,
-    };
-    v >= lo && v <= hi
-}
-
-/// What the column at cursor index `col` means.
-pub fn base_col_about(col: usize) -> String {
-    match col {
-        0 => "model name (dimmed if Via is empty)".into(),
-        1 => "company that trained the model".into(),
-        VIA => "harnesses listing it (↓ can be downloaded, grey if too big for your memory)".into(),
-        NOTES => "your own note on the model".into(),
-        // The share cached is said, as `%` changes it.
-        PRICE => {
-            format!("{}, {:.0}% cached, ~ = list price", COLS[PRICE - TEXT].about, crate::data::cached() * 100.0)
-        }
-        _ => numeric(col).map_or("", Col::about).to_string(),
-    }
-}
-
 pub const REPO: &str = "https://github.com/danctorres/modelcmp";
-
-/// The keys, in groups, each with what it does, the keys it names between backticks. A row
-/// whose key is one letter or sign is that key's action, which enter in `?` moves to another
-/// key, and the rest keep theirs.
-pub const HELP: &[(&str, &[(&str, &str)])] = &[
-    (
-        "General",
-        &[
-            ("?", "this list of keys, `enter` on one sets a new key for it, `/` finds one"),
-            ("Z", "in `?`, put every key back to its default, asks first"),
-            ("esc", "back: close the panel, then drop the highlight, filter, `S` `F` `E`, task"),
-            ("q", "quit, asks first"),
-            ("K", "all keys of the status bar in a list, `enter` presses one"),
-            ("r", "refresh data now (auto at a day's first start, and after 24h)"),
-            ("!", "list warnings from the last refresh, or click the ⚠"),
-            ("z", "silence those warnings until a new one, again brings them back"),
-            ("U", "upgrade modelcmp when a newer version is out, asks first"),
-            ("O", "open modelcmp's GitHub page, or click the version's ↗"),
-        ],
-    ),
-    (
-        "Move",
-        &[
-            ("j", "down (or `↓`), a count repeats it, `3j` goes down 3 rows"),
-            ("k", "up (or `↑`)"),
-            ("h", "column left (or `←`), in recommend along the line"),
-            ("l", "column right (or `→`)"),
-            ("_", "first column (or `0`)"),
-            ("$", "last column"),
-            ("w", "next group of columns"),
-            ("b", "previous group of columns"),
-            ("g", "`gg` goes to the top, `3gg` to row 3"),
-            ("G", "bottom"),
-            ("(", "half a page up (or `^u`)"),
-            (")", "half a page down (or `^d`)"),
-            ("]", "next selected model, or the next ticked entry in a list"),
-            ("[", "previous selected model, or the previous ticked entry in a list"),
-            ("}", "next available model"),
-            ("{", "previous available model"),
-            ("v", "highlight a range, `space` `e` `C` act on all of it"),
-            ("V", "highlight the selected models, then `e` excludes them all"),
-        ],
-    ),
-    (
-        "Filter and sort",
-        &[
-            ("s", "sort by the column, press again to reverse"),
-            ("/", "filter the models, or search in a panel or a list"),
-            ("n", "next match in a panel or a list, also `↓` while typing"),
-            ("N", "previous match in a panel or a list, also `↑` while typing"),
-            (">", "minimum for the column, e.g. `>` 60 `enter`"),
-            ("<", "maximum for the column, or a tier's price cap in recommend"),
-            ("d", "dropdown on a ▾: a header, or a tier or task in recommend, `space` `enter` toggle"),
-            ("B", "find a benchmark of any task column and show it in its column"),
-            ("|", "columns to show, `space` `enter` toggle"),
-            ("a", "all models, including ones you have no access to"),
-            ("m", "mine only"),
-            ("tab", "next tab, `shift+tab` back"),
-            ("%", "switch Price between no input cached and the share modelcmp started with"),
-            ("c", "clear filters, bounds, dropdowns, task and `S` `F` `E`, selected models stay"),
-        ],
-    ),
-    (
-        "Selected ✓, favorite ★, excluded ✗",
-        &[
-            ("✓", "selected: your shortlist, kept until you deselect it"),
-            ("★", "favorite: your choice for a task's tier, always in its recommendation"),
-            ("✗", "excluded: you have it but cannot use it, and recommendations skip it"),
-            ("space", "select the model, `C` compares the selected"),
-            ("f", "favorite the model for a task's tier, or for a task you add"),
-            ("T", "edit a task you added in `R` or `f`: its name and its description"),
-            ("R: D", "delete a task you added, asks first"),
-            ("e", "exclude the model"),
-            ("u", "deselect every model"),
-            ("D", "unfavorite every model, asks first"),
-            ("X", "unexclude every model, asks first"),
-            ("S", "selected only"),
-            ("F", "favorites only"),
-            ("E", "excluded or hidden only"),
-        ],
-    ),
-    (
-        "Model under the cursor",
-        &[
-            ("i", "write a note on the model, agents read it"),
-            ("y", "copy the model name"),
-            ("Y", "copy the model id"),
-            ("o", "open the model's page on a site, or several"),
-            ("x", "open a harness on the model in a new terminal"),
-            ("H", "choose this model's own harness, for `x`, `Y`, --cmd and agents"),
-            ("P", "choose your preferred harness, for the models with none of their own"),
-        ],
-    ),
-    (
-        "Panels",
-        &[
-            ("enter", "details: every benchmark, price per provider"),
-            ("C", "compare the selected models"),
-            ("R", "recommend: the model for each task at each price tier"),
-            ("t", "theme"),
-        ],
-    ),
-    (
-        "Input and mouse",
-        &[
-            ("typing", "`^a` `^e` `^←` `^→` move, `^w` `^u` `^k` delete"),
-            ("mouse", "click highlights, double click opens, right click selects"),
-        ],
-    ),
-];
-
-/// `HELP`'s rows, the stops of `?`'s cursor.
-pub fn help_rows() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
-    HELP.iter().flat_map(|g| g.1.iter())
-}
-
-/// Whether `c` can be a key of an action: a letter or a sign. Space, enter, esc, tab, the
-/// arrows and the digits keep theirs, and with them `0`, as `_` is its own.
-pub fn bindable_char(c: char) -> bool {
-    c.is_ascii_graphic() && !c.is_ascii_digit()
-}
-
-/// The key of a row of `HELP` you can move to another: one letter or sign (`bindable_char`).
-pub fn bindable(keys: &str) -> Option<char> {
-    let mut c = keys.chars();
-    c.next().filter(|&k| c.next().is_none() && bindable_char(k))
-}
-
-/// The default keys of the actions you can move, in `HELP`'s order.
-pub fn actions() -> impl Iterator<Item = char> {
-    help_rows().filter_map(|r| bindable(r.0))
-}
-
-/// What the action of the default key `d` does, as `?` says it.
-fn action(d: char) -> &'static str {
-    help_rows().find(|r| bindable(r.0) == Some(d)).map_or("", |r| r.1)
-}
-
-/// `keys`, the keys of a hint or of `?`, as `bound` has them (`Store::keys`): each word that is
-/// a key, `s`, `gg`, `3gg` or `f:`, and not `^u`, `enter` or `↓`.
-/// ponytail: a key named in a status message (`c clears`) is still its default, run those
-/// through this too if a bound key there misleads.
-pub fn bound_keys(keys: &str, bound: &BTreeMap<char, char>) -> String {
-    if bound.is_empty() {
-        return keys.to_string();
-    }
-    let word = |w: &str| {
-        let key = w.trim_start_matches(|c: char| c.is_ascii_digit()).trim_end_matches(':');
-        match key.chars().next() {
-            Some(c) if key.chars().all(|k| k == c) && w != "0" => {
-                w.replace(c, &bound.get(&c).copied().unwrap_or(c).to_string())
-            }
-            _ => w.to_string(),
-        }
-    };
-    keys.split(' ').map(word).collect::<Vec<_>>().join(" ")
-}
-
-/// The Via dropdown's entries that are no harness, after the harnesses: the models your machine
-/// runs through ollama or llama.cpp, and the ones `x` can download.
-pub const DOWNLOAD: &str = "↓ downloadable";
 
 /// The first entry of `H`'s list when no harness the model is on fits: what a model runs on then (`command`).
 const ANY_HARNESS: &str = "any harness (its developer's default)";
@@ -760,7 +231,7 @@ pub struct List {
     pub from: usize,
     /// The entry under the cursor being written in place, in `f`'s grid.
     pub edit: Option<Edit>,
-    /// The box under the cursor along a row of `f`'s grid: its tier's, in `view::TIERS` order.
+    /// The box under the cursor along a row of `f`'s grid: its tier's, in `tiers::TIERS` order.
     pub col: usize,
     /// Entry where `v` started a range in the Dev or Via dropdown or `o`'s list; it runs to the cursor.
     pub visual: Option<usize>,
@@ -958,32 +429,21 @@ pub fn list_hits<'a>(names: impl IntoIterator<Item = &'a str>, query: &str, any:
     names.into_iter().enumerate().filter(hit).map(|(i, _)| i).collect()
 }
 
-/// The char ranges where `q` occurs in `s`, any case: what a search of a panel or a list
-/// matched, the one test of it everywhere, what is underlined as what the cursor goes to.
-pub fn found(s: &str, q: &str) -> Vec<std::ops::Range<usize>> {
-    if q.is_empty() {
-        return vec![];
-    }
-    let low = |c: char| c.to_lowercase().next().unwrap_or(c);
-    let (s, q): (Vec<char>, Vec<char>) = (s.chars().map(low).collect(), q.chars().map(low).collect());
-    (0..(s.len() + 1).saturating_sub(q.len())).filter(|&i| s[i..i + q.len()] == q[..]).map(|i| i..i + q.len()).collect()
-}
-
 /// The last entry of `f`'s grid: it asks the name of a task of your own.
 pub const NEW_TASK: &str = "+ new task";
 
 /// The boxes along a row of `f`'s grid: one per tier.
-pub const BOXES: usize = crate::view::TIERS.len();
+pub const BOXES: usize = crate::tiers::TIERS.len();
 
 /// The favorite slot of box `col` on the row of `task`.
 pub fn box_slot(task: &str, col: usize) -> String {
-    crate::store::slot(task, crate::view::TIERS[col.min(BOXES - 1)].0)
+    crate::store::slot(task, crate::tiers::TIERS[col.min(BOXES - 1)].0)
 }
 
 /// A slot's task and the box it has on that task's row, the first for a task alone.
 pub fn slot_box(slot: &str) -> (&str, usize) {
     let (task, tier) = slot.split_once(':').map_or((slot, None), |(t, x)| (t, Some(x)));
-    (task, tier.and_then(|x| crate::view::TIERS.iter().position(|t| t.0 == x)).unwrap_or(0))
+    (task, tier.and_then(|x| crate::tiers::TIERS.iter().position(|t| t.0 == x)).unwrap_or(0))
 }
 
 /// The `n`th index after `cur` that `hit` holds for among `len`, before it for a negative `n`:
@@ -1271,109 +731,6 @@ pub enum Stop {
     Unfilter(Filter),
 }
 
-/// `provider/model` as opencode takes it, else pi, else omp, when one has the model (`launch_cmd`):
-/// the offer you'd pay may be one only another harness reaches. With neither, that offer's, or
-/// the bare tag `ollama run` takes, or the repo or file `llama-cli` does.
-pub fn model_id(m: &Model, listed: &BTreeMap<String, Vec<String>>) -> String {
-    let harness = ["opencode", "pi", "omp"].iter().find_map(|h| launch_cmd(m, h, listed)?.pop());
-    let own = |o: &crate::data::Offer| if o.local { o.id.clone() } else { format!("{}/{}", o.provider, o.id) };
-    harness.unwrap_or_else(|| m.price().map_or_else(|| m.key.clone(), own))
-}
-
-/// The command that starts `harness` on `m`, if the harness has it: opencode, pi and omp take
-/// `provider/model` as they listed it (`listed`, pi's `openai-codex/...` for models.dev's `openai/...`),
-/// the others (claude, codex, gemini, copilot) the bare model id. ollama runs its tag, llama-cli the
-/// repo it downloaded or the file you did.
-pub fn launch_cmd(m: &Model, harness: &str, listed: &BTreeMap<String, Vec<String>>) -> Option<Vec<String>> {
-    let o = m.offer_via(harness)?;
-    if o.local && harness == o.provider {
-        let file = o.id.ends_with(".gguf");
-        let how = if harness == crate::data::OLLAMA {
-            "run"
-        } else if file {
-            "-m"
-        } else {
-            "-hf"
-        };
-        // Asked only for llama.cpp: it is a search of `PATH` (`tools`).
-        let bin = (harness == crate::data::LLAMA).then(crate::data::llama_cmd).flatten();
-        let bin = bin.map_or_else(|| vec![harness.into()], |c| c.iter().map(|s| s.to_string()).collect());
-        return Some([bin, vec![how.into(), o.id.clone()]].concat());
-    }
-    let id = if matches!(harness, "opencode" | "pi" | "omp") {
-        let id = format!("{}/{}", o.provider, o.id);
-        let own = listed.get(harness).and_then(|ids| ids.iter().find(|i| crate::data::canonical(harness, i) == id));
-        own.cloned().unwrap_or(id)
-    } else {
-        o.id.clone()
-    };
-    Some(vec![harness.into(), "--model".into(), id])
-}
-
-/// The harness you run `m` on (`H`), while it can start the model (`launch_cmd`).
-pub fn runs_on<'a>(store: &'a Store, m: &Model) -> Option<&'a str> {
-    store.runs_on(&m.key).filter(|h| m.offer_via(h).is_some())
-}
-
-/// The command `x` and `--cmd` start on `m`, among `only` when it names any: the harness you run
-/// it on (`H`), else your preferred one, but not ollama or llama.cpp for a model another harness
-/// runs in full, then as `command` goes on.
-pub fn harness_cmd(
-    store: &Store,
-    m: &Model,
-    only: &[String],
-    listed: &BTreeMap<String, Vec<String>>,
-) -> Option<Vec<String>> {
-    start_cmd(store, m, runs_on(store, m), only, listed)
-}
-
-/// `harness_cmd` with `own` the harness the model runs on: with none, what `H`'s `any harness` starts.
-fn start_cmd(
-    store: &Store,
-    m: &Model,
-    own: Option<&str>,
-    only: &[String],
-    listed: &BTreeMap<String, Vec<String>>,
-) -> Option<Vec<String>> {
-    let default = Some(store.harness.as_str()).filter(|h| !h.is_empty() && (!crate::data::runs_here(h) || m.local()));
-    let not = if only.is_empty() { store.via_not.as_slice() } else { &[] };
-    command(m, &[own, default], only, not, crate::data::orchestrator(), listed)
-}
-
-/// The id `Y` and `--id` give: the one the harness `harness_cmd` starts takes, else `model_id`.
-pub fn harness_id(store: &Store, m: &Model, only: &[String], listed: &BTreeMap<String, Vec<String>>) -> String {
-    harness_cmd(store, m, only, listed).and_then(|mut c| c.pop()).unwrap_or_else(|| model_id(m, listed))
-}
-
-/// The command that starts a harness on `m`: the first of `first` to have the model (the
-/// model's harness, then your preferred one), else its developer's own, else `ours` (the harness
-/// running modelcmp), else the first that does, in Via's order and among `only` when it names
-/// any. Those three skip the harnesses in `not` (left out in Via) while another has the model.
-pub fn command(
-    m: &Model,
-    first: &[Option<&str>],
-    only: &[String],
-    not: &[String],
-    ours: Option<&'static str>,
-    listed: &BTreeMap<String, Vec<String>>,
-) -> Option<Vec<String>> {
-    let asked = |h: &&str| only.is_empty() || only.iter().any(|x| x.eq_ignore_ascii_case(h));
-    let has = |h: &str| launch_cmd(m, h, listed);
-    // Then its developer's own harness, claude for a Claude model, then the one running modelcmp,
-    // before one of anyone's models.
-    let rest = |skip: bool| {
-        let kept = |h: &&str| !skip || !not.iter().any(|x| x == h);
-        crate::data::first_party().chain(ours).chain(crate::data::vias()).filter(asked).filter(kept).find_map(has)
-    };
-    first
-        .iter()
-        .flatten()
-        .filter(|h| asked(h))
-        .find_map(|h| has(h))
-        .or_else(|| rest(true))
-        .or_else(|| (!not.is_empty()).then(|| rest(false)).flatten())
-}
-
 /// The ways to get a model no runner on this machine has yet, each as its label and the
 /// `modelcmp get` that does it in a new terminal: one per runner installed here that lacks the
 /// model, then one per runner that can be installed, when no runner here has the model. None for a model with no repo on Hugging Face.
@@ -1387,30 +744,6 @@ fn get_items(m: &Model, size: &str, tools: &Tools) -> Vec<(String, Effect)> {
         (format!("{h} {how}{size}"), Effect::Launch(cmd))
     };
     getters(m, tools).map(item).collect()
-}
-
-/// The runners `get_items` gets the model by, each with how it is said.
-fn getters<'a>(m: &'a Model, (have, install): &'a Tools) -> impl Iterator<Item = (&'static str, &'static str)> + 'a {
-    let lacking = have.iter().filter(|h| !m.via.iter().any(|v| v == *h));
-    let got = lacking.map(|h| (*h, "download and run"));
-    // Not for one a runner here has: nothing is installed for a model that already runs.
-    let new = install.iter().filter(|_| !m.here()).map(|h| (*h, "install, download and run"));
-    // Looked for once, not for each runner, as the frame asks it of every row.
-    let repo = m.hf_repo().is_some();
-    got.chain(new).filter(move |_| repo)
-}
-
-/// The runners installed here, ollama then llama.cpp, and the ones that are not and can be
-/// installed.
-pub type Tools = (Vec<&'static str>, Vec<&'static str>);
-
-/// `Tools` as this machine has them now: a search of `PATH`, slow where it holds Windows's
-/// folders under WSL, so made at start and by a refresh's thread, not for each model.
-pub fn tools() -> Tools {
-    use crate::data::{LLAMA, OLLAMA, has, install_cmd};
-    let have: Vec<_> = [OLLAMA, LLAMA].into_iter().filter(|h| has(h)).collect();
-    let install = [LLAMA, OLLAMA].into_iter().filter(|h| !have.contains(h) && install_cmd(h).is_some()).collect();
-    (have, install)
 }
 
 /// What Hugging Face said of a model's download, which `x` offers.
@@ -2017,7 +1350,7 @@ impl App {
             None if self.custom_at().is_some() => vec![NAME_CELL, MODEL_CELL],
             None => vec![NAME_CELL],
             Some(c) => {
-                let cap = view::capped(TIERS[c].0).then_some(NAME_CELL);
+                let cap = crate::tiers::capped(TIERS[c].0).then_some(NAME_CELL);
                 let harness = self.current().and_then(|m| self.starts_on(m, c)).map(|_| HARNESS_CELL);
                 cap.into_iter().chain([MODEL_CELL]).chain(harness).collect()
             }
@@ -4510,7 +3843,7 @@ impl App {
     /// line, from the one it has.
     fn ask_cap(&mut self) {
         let tier = self.task_sel.checked_sub(1).filter(|_| self.among.is_none() && !self.on_new_task());
-        match tier.filter(|&c| view::capped(TIERS[c].0)) {
+        match tier.filter(|&c| crate::tiers::capped(TIERS[c].0)) {
             Some(c) => self.edit_cap(c),
             None => self.refuse("< sets a price cap, put the cursor on a low or mid tier first"),
         }
@@ -4630,7 +3963,7 @@ impl App {
         let mut ms: Vec<_> = shown
             .filter(|m| self.usable(m) && view::fits(&self.store, x, m) && fav != Some(m.key.as_str()))
             .chain(has)
-            .map(|m| (m, view::line_score(m, r)))
+            .map(|m| (m, crate::fit::line_score(m, r)))
             .collect();
         ms.sort_by(|a, b| {
             view::by_value(a.1, b.1, true)
@@ -5849,6 +5182,10 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cols::{month, released};
+    use crate::fit::{benched, task_score};
+    use crate::keys::bound_keys;
+    use crate::launch::model_id;
 
     #[test]
     fn a_pick_that_is_now_the_column_s_own_is_not_gone() {
@@ -7780,7 +7117,7 @@ mod tests {
         press(&mut a, "s");
         assert_eq!(keys(&a), ["mini", "gpt55", "opus5"]);
         press(&mut a, "lls");
-        assert_eq!(numeric(a.col).unwrap().name, "Price");
+        assert_eq!(numeric(a.col).unwrap().head(), "Price");
         assert!(!a.descending, "prices cheapest first");
         assert_eq!(keys(&a), ["mini", "opus5", "gpt55"]);
         a.col = NCOLS - 1;
@@ -7911,7 +7248,7 @@ mod tests {
         let mut a = app();
         a.col = ECI;
         press(&mut a, "al");
-        assert_eq!(numeric(a.col).unwrap().name, "Coding");
+        assert_eq!(numeric(a.col).unwrap().head(), "Coding");
         press(&mut a, ">50");
         assert!(matches!(a.input, Input::Bound { min: true, .. }));
         code(&mut a, KeyCode::Enter);

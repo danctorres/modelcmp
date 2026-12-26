@@ -2005,12 +2005,12 @@ pub fn load(force: bool) -> Result<(Data, Option<String>), String> {
         let ago = now().saturating_sub(at);
         (ago < RETRY.as_secs()).then(|| {
             let (ago, next) = (Duration::from_secs(ago), RETRY - Duration::from_secs(ago));
-            let age = crate::view::age;
+            let age = crate::fmt::age;
             format!("{e}, {} ago, not tried again until {} from now or --refresh", age(ago), age(next))
         })
     };
     let kept_from = |d: Data, e: &str| {
-        let w = format!("refresh failed ({e}), so this is the cached data from {} ago", crate::view::age(d.age()));
+        let w = format!("refresh failed ({e}), so this is the cached data from {} ago", crate::fmt::age(d.age()));
         Ok((d, Some(w)))
     };
     // Before the read, so that a refresh another run makes after it is read below.
@@ -4037,7 +4037,7 @@ mod tests {
         // Not stale yet, yesterday's is still refreshed by the TUI's first start of today.
         assert!(aged(48 * 60, false).of_another_day() && !aged(0, false).of_another_day());
         // And `?` says so.
-        assert!(crate::app::HELP[0].1.iter().any(|&(k, about)| k == "r" && about.contains("a day's first start")));
+        assert!(crate::keys::HELP[0].1.iter().any(|&(k, about)| k == "r" && about.contains("a day's first start")));
     }
 
     /// A stale cache is read again under the lock only when another run wrote it meanwhile, not
@@ -5240,7 +5240,7 @@ mod tests {
         let offers: Vec<_> = m.offers.iter().map(|o| (o.provider.as_str(), o.id.as_str())).collect();
         assert_eq!(offers, [("ollama", "qwen3.5:4b"), ("llama-cli", "unsloth/Qwen3.5-4B-GGUF:Q4_K_M")]);
         assert_eq!((&m.via, m.local()), (&vec![OLLAMA.to_string(), LLAMA.into()], true), "an offer from each");
-        let cmd = crate::app::launch_cmd(m, LLAMA, &d.harness).unwrap();
+        let cmd = crate::launch::launch_cmd(m, LLAMA, &d.harness).unwrap();
         assert_eq!(cmd, ["llama-cli", "-hf", "unsloth/Qwen3.5-4B-GGUF:Q4_K_M"]);
         for file in ["/mnt/c/Downloads/Qwen3.5-4B-Q4_K_M.gguf", "qwen3.5-4b.Q4_K_M.gguf", "qwen3.5-4b.gguf"] {
             assert_eq!(local_key(file), "qwen354b", "{file} by its name");
@@ -5248,7 +5248,7 @@ mod tests {
         let file = "/mnt/c/Downloads/Qwen3.5-4B-Q4_K_M.gguf";
         d.harness = BTreeMap::from([(LLAMA.into(), vec![format!("{LLAMA}/{file}")])]);
         d.apply_available();
-        let cmd = crate::app::launch_cmd(&d.models[0], LLAMA, &d.harness).unwrap();
+        let cmd = crate::launch::launch_cmd(&d.models[0], LLAMA, &d.harness).unwrap();
         assert_eq!(cmd, ["llama-cli", "-m", file], "a file is loaded, not downloaded");
         // The instruction-tuned model, by whichever name it has: not the base one beside it.
         let listed = ["gemma3:4b-it-qat", "gemma-3-12b-it-Q4_K_M.gguf", "gemma-4-12b-it-Q4_K_M.gguf", "gemma3:1b"];
@@ -5316,13 +5316,13 @@ mod tests {
         let m = Model { offers: vec![plain, cached], ..Default::default() };
         assert_eq!(m.price().unwrap().provider, "c", "the dearer list price is cheaper once cached");
         assert!(
-            crate::app::base_col_about(crate::app::PRICE)
+            crate::cols::base_col_about(crate::cols::PRICE)
                 .contains(&format!("{:.0}% cached", crate::data::cached() * 100.0))
         );
         // A one-off prompt caches nothing: the cheaper list price wins again.
         set_cached(0.0);
         assert_eq!(m.price().unwrap().provider, "p");
-        assert!(crate::app::base_col_about(crate::app::PRICE).contains(" 0% cached"));
+        assert!(crate::cols::base_col_about(crate::cols::PRICE).contains(" 0% cached"));
         set_cached(2.0);
         assert_eq!(crate::data::cached(), 1.0, "clamped");
         // A price nobody lists is unknown, not free: yours still names the id, but costs nothing known.
@@ -5350,7 +5350,7 @@ mod tests {
         let m = Model { offers: vec![m.offers[0].clone(), o("z", 0.0, false)], ..Default::default() };
         assert_eq!((m.cost(), m.listed()), (None, false), "another provider's free tier is not your price");
         let marked: Vec<_> =
-            crate::app::COLS.iter().enumerate().filter(|c| crate::app::on_price(c.0)).map(|c| c.1.id).collect();
+            crate::cols::COLS.iter().enumerate().filter(|c| crate::cols::on_price(c.0)).map(|c| c.1.id).collect();
         assert_eq!(marked, ["price", "in", "cache", "out"], "the columns a ~ goes on");
     }
 
