@@ -2173,4 +2173,14 @@ mod tests {
         let favs = serde_json::json!({"low": "mini"});
         assert_eq!((&own["tier_favorites"], names(own)), (&favs, vec!["mini".into()]), "excluded");
     }
+
+    /// A bare `"` in the description breaks the YAML, and agents then never see the skill.
+    #[test]
+    fn skill_frontmatter_is_valid() {
+        let skill = include_str!("../skills/modelcmp/SKILL.md");
+        let description = skill.lines().find_map(|l| l.strip_prefix("description: ")).unwrap();
+        let text = description.strip_prefix('"').and_then(|d| d.strip_suffix('"')).unwrap();
+        assert!(!text.contains(['"', '\\']), "quote with ' inside the description: {text}");
+        assert!(text.len() <= 1024, "{} characters, agents take 1024", text.len());
+    }
 }
