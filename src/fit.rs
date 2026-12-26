@@ -52,6 +52,7 @@ pub const TASKS: &[Task] = &[
             "GSO-Bench",
             "WeirdML v3",
             "Surface Evolver Bench",
+            "FrontierCode 1.1",
         ],
     },
     Task {

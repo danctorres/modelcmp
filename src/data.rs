@@ -3560,9 +3560,13 @@ fn epoch_named(models: &mut [Model], ep: &Scores) {
     }
 }
 
-/// Epoch's benchmark names too long for a column's dropdown, and what modelcmp calls them.
-const SHORT_NAMES: [(&str, &str); 2] =
-    [("FrontierMath-Tiers-1-3-v2-Private", "FrontierMath T1-3"), ("FrontierMath-Tier-4-v2-Private", "FrontierMath T4")];
+/// Epoch's benchmark names too long for a column's dropdown, and what modelcmp calls them. Its
+/// FrontierCode is the version before the one Cognition's page has (`FRONTIERCODE`).
+const SHORT_NAMES: [(&str, &str); 3] = [
+    ("FrontierMath-Tiers-1-3-v2-Private", "FrontierMath T1-3"),
+    ("FrontierMath-Tier-4-v2-Private", "FrontierMath T4"),
+    ("FrontierCode", "FrontierCode 1.1"),
+];
 
 /// Benchmarks outside Epoch's index, whose rows its zip has though its metadata names no file:
 /// (name, file, score column). With no curve they are in no ECI, but in coding's dropdown.
@@ -3623,9 +3627,8 @@ fn parse_epoch(bytes: &[u8]) -> Result<Scores, String> {
         }
         // "nan" and "inf" parse as numbers, and are none.
         let scale = col(b, "scale")?.parse().ok().filter(|v: &f64| v.is_finite()).unwrap_or(1.0);
-        // One in the index but with no curve, as SuperGLUE, scores nothing. Nor does FrontierCode,
-        // here an old version of the one Cognition's page has.
-        let curve = curves.contains(bench) && bench != FRONTIERCODE;
+        // One in the index but with no curve, as SuperGLUE, scores nothing.
+        let curve = curves.contains(bench);
         let bench = SHORT_NAMES.iter().find(|(long, _)| *long == bench).map_or(bench, |(_, short)| short);
         let Some(rows) = csv_rows(&mut zip, file) else { continue };
         for r in &rows {
@@ -5661,12 +5664,12 @@ mod tests {
             file(
                 "benchmark_metadata.csv",
                 b"source_file,score_column,benchmark,scale,in_eci,random_baseline,score_ceiling\n\
-                  ocr.csv,score,Some OCR,1,True,0,1\nswe.csv,score,FrontierSWE,1,True,0,1\n\
+                  ocr.csv,score,Some OCR,1,True,0,1\nswe.csv,score,FrontierSWE,1,True,0,1\nfc.csv,score,FrontierCode,1,True,0,1\n\
                   hle.csv,Accuracy,HLE,1,False,0,1\nfm.csv,score,FrontierMath-Tier-4-v2-Private,1,True,0,1\n",
             );
             file(
                 "epoch_capabilities_index/edi_scores.csv",
-                b"benchmark_name,edi,estimated_slope_scaled\nFrontierSWE,164.5,0.15\n\
+                b"benchmark_name,edi,estimated_slope_scaled\nFrontierSWE,164.5,0.15\nFrontierCode,160.1,0.2\n\
                   FrontierMath-Tier-4-v2-Private,158.3,0.25\n",
             );
             file(
@@ -5674,6 +5677,7 @@ mod tests {
                 b"Model version,score\ngoogle/flash-9,0.5\nflash-9-preview-09,0.6\nchat-4o-03,0.5\nfoo-2,0.5\n",
             );
             file("swe.csv", b"Model version,score\nfoo-2-09,0.5\nfoo-2-09_low,0.2\nbar-3-09,0.5\nbar-3-09_low,0.3\n");
+            file("fc.csv", b"Model version,score\nfoo-2-09,0.4\n");
             file("hle.csv", b"Model version,Accuracy\nfoo-2-09,0.9\n");
             file("fm.csv", b"Model version,score\nfoo-2-09,0.8\n");
             file(
@@ -5688,6 +5692,8 @@ mod tests {
         assert!(!missed("FrontierSWE") && missed("MirrorCode"), "a task benchmark no row scored, as one with no file");
         assert!(!missed("HLE") && !ep.groups["foo2sep2025"].2.contains_key("HLE"), "not in Epoch's index");
         assert_eq!(ep.groups["foo2sep2025"].2.get("FrontierMath T4"), Some(&0.8), "under its short name");
+        let code = |b| ep.groups["foo2sep2025"].2.get(b);
+        assert_eq!((code("FrontierCode 1.1"), code(FRONTIERCODE)), (Some(&0.4), None), "Epoch's is the old version");
         assert!(!ep.groups["flash9jun2025"].2.contains_key("Some OCR"), "in the index but with no curve: pages alone");
         assert_eq!(ep.alias["gpt4o"], "gpt4onov2024", "the one with an index, before the newest without");
         assert_eq!(ep.alias["foo2"], "foo2sep2025", "one scored on a task, before the bare id's with no score");

@@ -55,7 +55,7 @@ the task's score:
 - ECI: CritPt v2, FrontierMath T4, SimpleQA Verified, Chess Puzzles, Mystery Game Puzzles, LMCA and
   Furniture Assembly, which belong to no built-in task, and Arena's chat rating
 - Coding: FrontierSWE, CursorBench, DeepSWE, MirrorCode, GSO-Bench, WeirdML v3, Surface Evolver
-  Bench and Arena's WebDev rating
+  Bench, FrontierCode 1.1 and Arena's WebDev rating
 - Agentic: the signals Arena's agent score is made of, then APEX-Agents, Remote Labor Index, OSWorld
   2.0, EBR-bench and SpireClimb
 
@@ -94,15 +94,15 @@ Epoch AI (<https://epoch.ai/data/benchmark_data.zip>):
 
 - ECI is Epoch's Capabilities Index as Epoch publishes it. modelcmp does not compute it.
 - A benchmark score is the best one Epoch lists for any version of the model. modelcmp has every
-  benchmark in Epoch's index except FrontierCode, plus CursorBench and DeepSWE, which Epoch lists
-  outside it.
+  benchmark in Epoch's index, plus CursorBench and DeepSWE, which Epoch lists outside it.
 - A task's benchmarks are in its column's dropdown (`d`). `B` finds a benchmark of any task without
   knowing which task it is for.
 
 Cognition (<https://cognition.com/frontiercode>):
 
 - Coding is the FrontierCode score that Cognition publishes. modelcmp reads it from the leaderboard's
-  page, because Epoch's data only has version 1.1, whose scores do not compare with 2.0's.
+  page, because Epoch's data only has version 1.1. That one is in Coding's dropdown. It has no model
+  released after October 2026, and its scores do not compare with 2.0's.
 - A refresh that cannot read the page says so and keeps the scores of an earlier refresh for up to 60
   days. With none to keep, the column is empty, and the first start or command an hour later tries
   again.
