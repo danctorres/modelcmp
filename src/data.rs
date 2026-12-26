@@ -83,36 +83,6 @@ const RETRY: Duration = Duration::from_secs(3600);
 /// kills background processes would otherwise never get new data.
 const MAX_BEHIND: Duration = Duration::from_secs(48 * 3600);
 /// Bumped when the cached fields change meaning, so an older cache refreshes.
-/// 2: `Offer::unpriced`, where a missing price used to read as free. 3: `Model::aa`.
-/// 4: task fit from Epoch's per-benchmark fit instead of mean percentiles. 5: `Model::epoch`.
-/// 6: `Model::shown`. 7: no deprecated offers, no fine-tunes folded into their base.
-/// 8: with Artificial Analysis, a row naming a reasoning setting has that setting's scores.
-/// 9: `Model::md` and `Model::openrouter` for `Model::url`, and `Model::epoch` a page name.
-/// 10: Artificial Analysis's agentic score is Terminal-Bench 4.0, where it was Hard.
-/// 11: prices at the tier an agent's session reaches. 12: a row's scores are of the release
-/// its offers are. 13: Artificial Analysis's coding score is `fit::AA_CODING`, where it was its
-/// Coding Index, and `Model::ttft` is to the first answer token. 14: its scores are all of one
-/// reasoning setting. 15: Epoch's tasks without the benchmarks it no longer runs, and no task
-/// score for a model without an ECI scored on few benchmarks. 16: `Model::hf`.
-/// 18: `Model::task_cost`. 19: `Model::task_tokens`. 20: context and max output are the
-/// ones most offers give, where they were the most any gave. 21: `Model::arena`.
-/// 22: Epoch's task scores are one benchmark's, in percent, where they were fitted in ECI points.
-/// 23: `Model::arena_more`. 24: `Model::aka`, and rows merged by a vendor word, a sold id and a size.
-/// 25: an offer that names no models.dev page votes for the one its id is.
-/// 26: `Model::arena_more` has `ARENA_BOARDS` too. 27: `Data::missed`. 28: Artificial Analysis's has
-/// Epoch's, and no `Model::task_cost` nor `task_tokens`. 29: Epoch's coding score is WeirdML v3, where
-/// it was WeirdML, which stopped at 2026-09-03, and its tasks have more benchmarks. 30: `SHORT_NAMES`.
-/// 31: Epoch's coding score is FrontierCode, which scores more models than WeirdML v3.
-/// 32: a row keeps the vendor most offers name it with. 33: an Arena row dated in brackets is of
-/// that release. 34: Artificial Analysis's scores too are of the release a row's offers are, an
-/// Arena name with its vendor first is of its model, a merged row takes its dated release's Arena
-/// rating, and volcengine's ids are ByteDance's. 35: an offer's output is at its reasoning price
-/// where that is higher. 36: no Artificial Analysis scores, nor `Model::tps` and `ttft`. 37: the
-/// task scores are on the ECI scale, with what they are from (`fit::Basis`), `Model::scores` has
-/// every benchmark of Epoch's index, and no `Model::shown`. 38: OpenRouter's GPQA diamond in
-/// `Model::scores`. 39: `Model::tps`. 40: not 38, `UNFITTED` benchmarks in `Model::scores`, coding
-/// is CursorBench's score, no task falls back to overall, and an estimate needs a score away from
-/// a benchmark's floor and ceiling. 41: no agentic estimate in `Model::fit`, as agentic is Arena's.
 const FORMAT: u32 = 41;
 /// Share of input tokens read from the prompt cache by default: an agent resends the whole
 /// conversation every turn, so most of what it sends was sent before. A one-off prompt caches
