@@ -1,7 +1,7 @@
 //! Task fit: which model is good for what.
 //!
 //! Overall is Epoch's ECI as Epoch publishes it, and vision is ranked by it. Coding and agentic
-//! are one measure's score each, the same for every model (`Task::bench`): FrontierSWE's and
+//! are one measure's score each, the same for every model (`Task::bench`): FrontierCode's and
 //! Arena's agent score. A model without that score has none for the task.
 
 use crate::data::Model;
@@ -40,11 +40,19 @@ pub const TASKS: &[Task] = &[
     },
     Task {
         name: "coding",
-        when: "a well-specified bug or feature, where the result matters more than the run",
+        when: "a well-specified bug or feature that must come out mergeable, the result matters more than the run",
         ranked: None,
         need: Need::None,
-        bench: Some("FrontierSWE"),
-        benches: &["CursorBench", "DeepSWE", "MirrorCode", "GSO-Bench", "WeirdML v3", "Surface Evolver Bench"],
+        bench: Some(crate::data::FRONTIERCODE),
+        benches: &[
+            "FrontierSWE",
+            "CursorBench",
+            "DeepSWE",
+            "MirrorCode",
+            "GSO-Bench",
+            "WeirdML v3",
+            "Surface Evolver Bench",
+        ],
     },
     Task {
         name: "agentic",
@@ -80,11 +88,12 @@ pub const OVERALL_BENCHES: &[&str] = &[
     "Furniture Assembly",
 ];
 
-/// Every benchmark of Epoch's a task or the ECI column's dropdown uses, sorted: not Arena's.
+/// Every benchmark of Epoch's a task or the ECI column's dropdown uses, sorted: not Arena's, nor
+/// Cognition's.
 pub fn task_benches() -> Vec<&'static str> {
     let own = TASKS.iter().flat_map(|t| t.bench.iter().chain(t.benches).copied());
     let mut v: Vec<&str> = own.chain(OVERALL_BENCHES.iter().copied()).collect();
-    v.retain(|b| *b != crate::data::ARENA_AGENT);
+    v.retain(|b| ![crate::data::ARENA_AGENT, crate::data::FRONTIERCODE].contains(b));
     v.sort();
     v.dedup();
     v
@@ -201,11 +210,11 @@ mod tests {
 
     #[test]
     fn a_task_is_scored_by_its_one_measure() {
-        let scores = [("ProofBench", 0.74), ("FrontierSWE", 0.413), ("APEX-Agents", 0.582)];
+        let scores = [("ProofBench", 0.74), ("FrontierCode", 0.413), ("APEX-Agents", 0.582)];
         let mut m = Model { scores: scores.map(|(b, s)| (b.to_string(), s)).into(), ..Default::default() };
         let score = |m: &Model, t| fit(m, task(t).unwrap());
         // No ECI is no overall, whatever benchmarks the model has.
-        assert_eq!((score(&m, "overall"), score(&m, "coding")), (None, Some(41.3)), "FrontierSWE's, in percent");
+        assert_eq!((score(&m, "overall"), score(&m, "coding")), (None, Some(41.3)), "FrontierCode's, in percent");
         (m.eci, m.vision) = (Some(160.0), true);
         assert_eq!((score(&m, "overall"), score(&m, "vision")), (Some(160.0), Some(160.0)), "vision by overall");
         assert_eq!(score(&m, "agentic"), None, "Arena's, not APEX-Agents'");
@@ -218,6 +227,6 @@ mod tests {
     #[test]
     fn a_basis_is_what_ranks_the_task() {
         let said = ["overall", "coding", "agentic", "vision"].map(|t| basis(task(t).unwrap()));
-        assert_eq!(said, ["ECI", "FrontierSWE", "Arena", "ECI"]);
+        assert_eq!(said, ["ECI", "FrontierCode", "Arena", "ECI"]);
     }
 }

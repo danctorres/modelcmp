@@ -15,6 +15,13 @@ const EPOCH_URL: &str = "https://epoch.ai/data/benchmark_data.zip";
 /// Epoch's model pages, as it has none for some models it scored and some for models it did not.
 /// The index of Epoch's sitemaps, which names those of its model pages (`epoch_pages`).
 const EPOCH_PAGES_URL: &str = "https://epoch.ai/sitemap-index.xml";
+/// Cognition's leaderboard of its FrontierCode, a page and no data file: Epoch's zip has version
+/// 1.1 of it, which 2.0 replaced (`frontiercode`).
+pub const FRONTIERCODE_URL: &str = "https://cognition.com/frontiercode";
+/// The benchmark that scores coding, as `Model::scores` names it.
+pub const FRONTIERCODE: &str = "FrontierCode";
+/// How long its scores are kept from an earlier refresh while the page gives none.
+const FRONTIERCODE_KEPT: u64 = 60 * 24 * 3600;
 /// Artificial Analysis's page names, to link a model there (`aa_pages`): its public sitemap, no key.
 const AA_URL: &str = "https://artificialanalysis.ai/sitemap.xml";
 /// OpenRouter's models, for the Hugging Face repo it names for each (`hf_listed`).
@@ -83,7 +90,7 @@ const RETRY: Duration = Duration::from_secs(3600);
 /// kills background processes would otherwise never get new data.
 const MAX_BEHIND: Duration = Duration::from_secs(48 * 3600);
 /// Bumped when the cached fields change meaning, so an older cache refreshes.
-const FORMAT: u32 = 41;
+const FORMAT: u32 = 42;
 /// Share of input tokens read from the prompt cache by default: an agent resends the whole
 /// conversation every turn, so most of what it sends was sent before. A one-off prompt caches
 /// nothing: `--cache 0`, or `%` in the TUI.
@@ -927,6 +934,11 @@ pub struct Data {
     /// their scores are empty, and the cache is stale after `RETRY`.
     #[serde(default)]
     pub missed: Vec<String>,
+    /// When FrontierCode's scores came, if not at this refresh: kept from then, or 0 with none,
+    /// and the cache is then stale after `RETRY`. Kept ones wait for `MAX_AGE`, as a page drawn
+    /// anew would otherwise have every start of an hour download everything.
+    #[serde(default)]
+    pub coding_kept: Option<u64>,
     pub models: Vec<Model>,
     /// What went wrong in a refresh that still gave data, for the caller to show. Cached, so the
     /// frame says the last refresh had issues until the next one, after a restart too.
@@ -962,7 +974,8 @@ impl Data {
 
     pub fn stale(&self) -> bool {
         // What Epoch missed is said at every load, so it is asked for again.
-        let unranked = (self.arena_missed || !self.missed.is_empty()) && self.age() > RETRY;
+        let missed = self.arena_missed || !self.missed.is_empty() || self.coding_kept == Some(0);
+        let unranked = missed && self.age() > RETRY;
         self.age() > MAX_AGE || unranked || self.unfit()
     }
 
@@ -1609,7 +1622,7 @@ fn refresh_held(steps: &Steps, early: Option<impl FnOnce(Data)>) -> Result<Data,
     let res = download(steps);
     // A refresh that cannot finish kills the harnesses rather than wait for them.
     stop.store(res.is_err(), Relaxed);
-    let (mut data, [aa, epoch, openrouter], release, late) = match res {
+    let (mut data, [aa, epoch, openrouter], release, uncoded, late) = match res {
         Ok(d) => d,
         Err(e) => {
             let _ = harness.join();
@@ -1626,6 +1639,13 @@ fn refresh_held(steps: &Steps, early: Option<impl FnOnce(Data)>) -> Result<Data,
     // Only a page a site lists is linked; without its list, only one linked at the last refresh.
     let before = if aa.is_empty() || epoch.is_empty() { cached_pages(&cache) } else { Default::default() };
     let was = std::cell::LazyCell::new(|| Listed::of(&cache));
+    let uncoded = uncoded.map(|why| {
+        let so = match keep_coding(&mut data, &cache) {
+            true => "its scores are kept from an earlier refresh",
+            false => "the Coding column is empty",
+        };
+        format!("could not get FrontierCode from cognition.com ({why}), so {so}")
+    });
     let mut unpaged = [None, None];
     for (i, (pages, site)) in [(&mut aa, "artificialanalysis.ai"), (&mut epoch, "epoch.ai")].into_iter().enumerate() {
         if pages.is_empty() {
@@ -1760,7 +1780,7 @@ fn refresh_held(steps: &Steps, early: Option<impl FnOnce(Data)>) -> Result<Data,
         [unlisted(&data.kept, ", so the ones from the last refresh are kept"), unlisted(&lost, "")]
             .into_iter()
             .chain(unpaged)
-            .chain([unnamed, unranked])
+            .chain([uncoded, unnamed, unranked])
             .flatten()
             .chain(logged_out)
             .chain(uncut)
@@ -1781,13 +1801,13 @@ fn refresh_held(steps: &Steps, early: Option<impl FnOnce(Data)>) -> Result<Data,
 }
 
 /// What `download` gives: the merged data, then Artificial Analysis's and Epoch's sitemaps,
-/// OpenRouter's models and modelcmp's newest release, which a refresh can do without, and
-/// Arena's downloads, still under way.
-type Downloaded = (Data, [Result<Vec<u8>, String>; 3], Result<Vec<u8>, String>, Late);
+/// OpenRouter's models and modelcmp's newest release, which a refresh can do without, why
+/// there is no FrontierCode when there is none, and Arena's downloads, still under way.
+type Downloaded = (Data, [Result<Vec<u8>, String>; 3], Result<Vec<u8>, String>, Option<String>, Late);
 
 /// Where Arena's downloads start in `download`'s: its agent leaderboard, then `ARENA_MORE`, then
 /// the pages of `ARENA_BOARDS`.
-const ARENA_AT: usize = 7;
+const ARENA_AT: usize = 8;
 
 /// How many of `download`'s are Arena's.
 const ARENA_URLS: usize = 1 + ARENA_MORE.len() + {
@@ -1823,6 +1843,85 @@ impl Late {
     }
 }
 
+/// FrontierCode's leaderboard in Cognition's `page`: each model as named there, "Opus 5.6", and its
+/// score from 0 to 1, the one of its best reasoning setting. None when the page has no such table.
+// ponytail: splits the one table on its tags, no HTML parser. A page drawn otherwise gives no
+// row, which the refresh warns of and the daily CI check fails on.
+fn frontiercode(page: &str) -> Vec<(&str, f64)> {
+    // The texts of each cell: the name, then its reasoning setting.
+    fn cells<'a>(row: &'a str, tag: &str) -> Vec<Vec<&'a str>> {
+        let texts = |cell: &'a str| {
+            let texts = cell.split('<').filter_map(|t| Some(t.rsplit_once('>')?.1.trim()));
+            texts.filter(|t| !t.is_empty()).collect()
+        };
+        row.split(tag).skip(1).map(texts).collect()
+    }
+    let table = page.split_once("<table").and_then(|(_, t)| t.split_once("</table>")).map_or("", |t| t.0);
+    let (head, body) = table.split_once("<tbody").unwrap_or_default();
+    let head = cells(head, "<th ");
+    let at = |name: &str| head.iter().position(|h| h.first() == Some(&name));
+    let Some((name, score)) = at("Model").zip(at("Score")) else { return vec![] };
+    let row = |r| {
+        let cells = cells(r, "<td");
+        let pct: f64 = cells.get(score)?.first()?.strip_suffix('%')?.parse().ok()?;
+        Some((*cells.get(name)?.first()?, pct / 100.0)).filter(|r| (0.0..=1.0).contains(&r.1))
+    };
+    body.split("<tr").skip(1).filter_map(row).collect()
+}
+
+/// Gives each model its FrontierCode score of `rows`, and says how many got one. A name is a
+/// model's own, or one Epoch knows it by: "Muse Wonder 1.0" is Muse Wonder. Cognition names
+/// Anthropic's without the "Claude".
+fn score_coding(models: &mut [Model], rows: &[(&str, f64)], ep: &Scores) -> usize {
+    let mut scored = 0;
+    for (name, score) in rows {
+        let named = [norm(name), norm(&format!("Claude {name}"))];
+        let epochs = named.iter().filter_map(|k| ep.alias.get(k).or_else(|| ep.ids.get(k)));
+        let found = named.iter().chain(epochs).find_map(|k| {
+            models.iter().position(|m| m.key == *k).or_else(|| models.iter().position(|m| m.aka.contains(k)))
+        });
+        if let Some(i) = found {
+            let best = models[i].scores.entry(FRONTIERCODE.into()).or_insert(0.0);
+            *best = best.max(*score);
+            scored += 1;
+        }
+    }
+    scored
+}
+
+/// Gives the models the FrontierCode scores `cache` has, when they came within
+/// `FRONTIERCODE_KEPT`: one bad page is not a day without the column. Whether there were any.
+fn keep_coding(data: &mut Data, cache: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Kept {
+        format: u32,
+        fetched: u64,
+        coding_kept: Option<u64>,
+        models: Vec<Row>,
+    }
+    #[derive(Deserialize)]
+    struct Row {
+        key: String,
+        #[serde(default)]
+        scores: HashMap<String, f64>,
+    }
+    data.coding_kept = Some(0);
+    let Some(kept) = serde_json::from_slice::<Kept>(cache).ok().filter(|d| d.format == FORMAT) else { return false };
+    let came = kept.coding_kept.unwrap_or(kept.fetched);
+    if now().saturating_sub(came) > FRONTIERCODE_KEPT {
+        return false;
+    }
+    let scores: HashMap<_, _> =
+        kept.models.into_iter().filter_map(|m| Some((m.key, *m.scores.get(FRONTIERCODE)?))).collect();
+    for m in &mut data.models {
+        if let Some(s) = scores.get(&m.key) {
+            m.scores.insert(FRONTIERCODE.into(), *s);
+        }
+    }
+    data.coding_kept = Some(came);
+    !scores.is_empty()
+}
+
 /// How long the downloads a refresh can do without are waited for once it has the others.
 const GRACE: Duration = Duration::from_secs(10);
 
@@ -1840,6 +1939,7 @@ fn download(steps: &Steps) -> Result<Downloaded, String> {
             OPENROUTER_URL,
             OPENROUTER_GPQA_URL,
             RELEASE_URL,
+            FRONTIERCODE_URL,
             ARENA_URL,
         ];
         let (mut urls, mut n, mut i) = ([""; ARENA_AT + ARENA_URLS], 0, 0);
@@ -1902,13 +2002,20 @@ fn download(steps: &Steps) -> Result<Downloaded, String> {
     // A download not waited for is awaited no more, before the merge and not after it.
     let (sites, late): (Vec<_>, Vec<_>) = sites.into_iter().partition(|(i, _)| *i < ARENA_AT);
     sites.into_iter().for_each(|(_, site)| answered(steps, site));
-    let [models, epoch, aa, epoch_pages, openrouter, gpqa, release, arena @ ..] = got;
+    let [models, epoch, aa, epoch_pages, openrouter, gpqa, release, coding, arena @ ..] = got;
     let sites = late.into_iter().map(|(_, site)| site).collect();
     let late = Late { got: arena, rx, end: end.unwrap_or_else(Instant::now), sites };
     let ep = parse_epoch(&epoch?)?;
     let mut data = merge(&models?, &ep)?;
     epoch_named(&mut data.models, &ep);
     data.missed.clone_from(&ep.missed);
+    let uncoded = coding
+        .map_err(|e| e.split_once(": ").map_or(e.clone(), |(_, why)| why.to_string()))
+        .and_then(|page| match score_coding(&mut data.models, &frontiercode(&String::from_utf8_lossy(&page)), &ep) {
+            0 => Err("no scores in its page".into()),
+            _ => Ok(()),
+        })
+        .err();
     // Only Tok/s hangs on OpenRouter's runs: without them the refresh still succeeds, and says so.
     match gpqa.map(|csv| openrouter_speeds(&csv)) {
         Ok(speeds) => {
@@ -1920,7 +2027,7 @@ fn download(steps: &Steps) -> Result<Downloaded, String> {
             data.warning = Some(format!("could not get OpenRouter's GPQA diamond runs ({e}), so no model has a speed"))
         }
     }
-    Ok((data, [aa, epoch_pages, openrouter], release, late))
+    Ok((data, [aa, epoch_pages, openrouter], release, uncoded, late))
 }
 
 /// The median of `xs`, none of an empty list.
@@ -3516,8 +3623,9 @@ fn parse_epoch(bytes: &[u8]) -> Result<Scores, String> {
         }
         // "nan" and "inf" parse as numbers, and are none.
         let scale = col(b, "scale")?.parse().ok().filter(|v: &f64| v.is_finite()).unwrap_or(1.0);
-        // One in the index but with no curve, as SuperGLUE, scores nothing.
-        let curve = curves.contains(bench);
+        // One in the index but with no curve, as SuperGLUE, scores nothing. Nor does FrontierCode,
+        // here an old version of the one Cognition's page has.
+        let curve = curves.contains(bench) && bench != FRONTIERCODE;
         let bench = SHORT_NAMES.iter().find(|(long, _)| *long == bench).map_or(bench, |(_, short)| short);
         let Some(rows) = csv_rows(&mut zip, file) else { continue };
         for r in &rows {
@@ -4044,6 +4152,8 @@ mod tests {
         assert!(!Data { benches: vec![], ..aged(25 * 60, false) }.answers_stale());
         assert!(!Data { fetched: now() + 600, ..aged(0, false) }.answers_stale());
         let unscored = Data { missed: vec!["HLE".into()], ..aged(120, false) };
+        let coding = |came| Data { coding_kept: Some(came), ..aged(120, false) };
+        assert!(coding(0).stale() && !coding(now() - 86400).stale(), "without FrontierCode's, not with kept ones");
         assert!(unscored.stale() && !Data { fetched: now() - 600, ..unscored.clone() }.stale());
         // A load says what the refresh did, as its own, cached with the data.
         assert_eq!(unscored.said().as_deref(), Some("epoch.ai sent no HLE scores"));
@@ -5586,6 +5696,59 @@ mod tests {
         assert_eq!(ep.group("foo2").unwrap(), "foo2sep2025", "the name before the id, an older release's");
         assert!(!ep.ids.contains_key("flash9chat"), "an id of another kind of model is not its group's");
         assert!(ep.ids.contains_key("flash9") && !ep.ids.contains_key("googleflash9"), "without its provider");
+    }
+
+    /// The table as Cognition's page has it, with fewer columns.
+    #[test]
+    fn frontiercode_is_read_from_its_page_and_kept_when_it_gives_none() {
+        let row = |name: &str, score: &str| {
+            format!(
+                "<tr class=\"b\"><td class=\"py-2\">1</td><td class=\"py-2\"><span aria-hidden=\"true\"></span>{name}\
+                 <span class=\"ml\">xhigh</span></td><td>Claude Code</td><td><span><span style=\"width:57%\"></span>\
+                 <span class=\"t\">{score}</span></span></td><td>62.3%</td></tr>"
+            )
+        };
+        let page = |score: &str| {
+            let head = format!(
+                "<th class=\"p\">#</th><th class=\"p\">Model</th><th class=\"p\">Harness</th><th class=\"p\">\
+                 <button>{score}<span>▼</span></button></th><th class=\"p\"><button>Pass rate</button></th>"
+            );
+            let rows = [("Opus 9", "57.6%"), ("GPT-9 Sol", "43.8%"), ("Muse 9.0", "25.3%"), ("SWE-9", "-")];
+            let rows = rows.map(|(n, s)| row(n, s)).concat();
+            format!("<p>x</p><table class=\"w\"><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table><td>9%</td>")
+        };
+        let good = page("Score");
+        let rows = frontiercode(&good);
+        let tenths = |s: f64| (s * 1000.0).round() as u32;
+        let read: Vec<_> = rows.iter().map(|&(n, s)| (n, tenths(s))).collect();
+        assert_eq!(read, [("Opus 9", 576), ("GPT-9 Sol", 438), ("Muse 9.0", 253)]);
+        assert!(frontiercode(&page("Points")).is_empty() && frontiercode("<html></html>").is_empty());
+
+        let model = |key: &str| Model { key: key.into(), ..Default::default() };
+        let bare = || vec![model("claudeopus9"), model("gpt9sol"), model("muse9"), model("gpt9terra")];
+        let ep = Scores { ids: [("muse90".to_string(), "muse9".to_string())].into(), ..Default::default() };
+        let mut models = bare();
+        assert_eq!(score_coding(&mut models, &rows, &ep), 3);
+        let coding =
+            |ms: &[Model]| ms.iter().map(|m| m.scores.get(FRONTIERCODE).map(|&s| tenths(s))).collect::<Vec<_>>();
+        let scored = [Some(576), Some(438), Some(253), None];
+        assert_eq!(coding(&models), scored);
+
+        // A refresh the page gave nothing keeps them, as of when they came, for a while.
+        let day = 24 * 3600;
+        let cache = |fetched, coding_kept| {
+            let d = Data { format: FORMAT, fetched, coding_kept, models: models.clone(), ..Default::default() };
+            serde_json::to_vec(&d).unwrap()
+        };
+        let came = now() - 3 * day;
+        let mut data = Data { models: bare(), ..Default::default() };
+        assert!(keep_coding(&mut data, &cache(now(), Some(came))));
+        assert_eq!((coding(&data.models), data.coding_kept), (scored.to_vec(), Some(came)));
+        for old in [cache(now(), Some(now() - 61 * day)), b"{}".to_vec()] {
+            let mut data = Data { models: bare(), ..Default::default() };
+            assert!(!keep_coding(&mut data, &old));
+            assert_eq!((coding(&data.models), data.coding_kept), (vec![None; 4], Some(0)));
+        }
     }
 
     #[test]

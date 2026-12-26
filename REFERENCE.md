@@ -38,10 +38,10 @@ score. In the TUI, `|` picks the columns to show.
 
 ### Task columns
 
-Coding is the model's FrontierSWE v2 score, in percent: how far it gets on Proximal's 34 long
-software tasks, such as rewriting Git in Zig. Each task gets up to 20 hours, and the score is the
-average of five runs. Every model runs the same tasks in the same agent, at its highest reasoning
-setting.
+Coding is the model's FrontierCode 2.0 score, in percent: how well it solves Cognition's 132 coding
+tasks, written by the maintainers of the projects they come from. A solution that a maintainer would
+not merge scores 0. Every model runs the same tasks, most of them in their developer's own agent,
+and has the score of its best reasoning setting.
 
 Agentic is Arena's agent score: the net improvement arena.ai measures in real agent sessions, in
 percent. It is the same measure for every model (see [Scores](#scores)). Agentic needs a model with
@@ -54,8 +54,8 @@ the task's score:
 
 - ECI: CritPt v2, FrontierMath T4, SimpleQA Verified, Chess Puzzles, Mystery Game Puzzles, LMCA and
   Furniture Assembly, which belong to no built-in task, and Arena's chat rating
-- Coding: CursorBench, DeepSWE, MirrorCode, GSO-Bench, WeirdML v3, Surface Evolver Bench and Arena's
-  WebDev rating
+- Coding: FrontierSWE, CursorBench, DeepSWE, MirrorCode, GSO-Bench, WeirdML v3, Surface Evolver
+  Bench and Arena's WebDev rating
 - Agentic: the signals Arena's agent score is made of, then APEX-Agents, Remote Labor Index, OSWorld
   2.0, EBR-bench and SpireClimb
 
@@ -67,7 +67,7 @@ A row has no scores when its offers are for another release than the one scored.
 one case.
 
 `modelcmp recommend --json` names in `benchmarks` what ranks each task, as `modelcmp show` does:
-`ECI` for overall and vision, `FrontierSWE` for coding and `Arena` for agentic. A benchmark picked
+`ECI` for overall and vision, `FrontierCode` for coding and `Arena` for agentic. A benchmark picked
 in the task's column in the TUI takes its place, and the column then shows that benchmark's score
 alone, 0-100.
 
@@ -80,6 +80,7 @@ Where the numbers in the score columns come from.
 What a refresh downloads:
 
 - Epoch AI's benchmark data.
+- Cognition's FrontierCode leaderboard.
 - Epoch AI's and Artificial Analysis's sitemaps, to link the models that have a page there (`o`).
 - OpenRouter's list of models, for the Hugging Face repo it names for each.
 - OpenRouter's benchmark leaderboard (<https://openrouter.ai/api/v1/datasets/exports/README.md>, CC
@@ -93,9 +94,18 @@ Epoch AI (<https://epoch.ai/data/benchmark_data.zip>):
 
 - ECI is Epoch's Capabilities Index as Epoch publishes it. modelcmp does not compute it.
 - A benchmark score is the best one Epoch lists for any version of the model. modelcmp has every
-  benchmark in Epoch's index, plus CursorBench and DeepSWE, which Epoch lists outside it.
+  benchmark in Epoch's index except FrontierCode, plus CursorBench and DeepSWE, which Epoch lists
+  outside it.
 - A task's benchmarks are in its column's dropdown (`d`). `B` finds a benchmark of any task without
   knowing which task it is for.
+
+Cognition (<https://cognition.com/frontiercode>):
+
+- Coding is the FrontierCode score that Cognition publishes. modelcmp reads it from the leaderboard's
+  page, because Epoch's data only has version 1.1, whose scores do not compare with 2.0's.
+- A refresh that cannot read the page says so and keeps the scores of an earlier refresh for up to 60
+  days. With none to keep, the column is empty, and the first start or command an hour later tries
+  again.
 
 OpenRouter (its benchmark leaderboard, updated daily):
 
@@ -582,7 +592,7 @@ Each model carries these fields:
 | `release`, `knowledge` | its release date and knowledge cutoff, empty when unknown |
 | `url` | its page, the first of `pages` below, null when no site has one |
 | `eci` | the Epoch Capabilities Index, as Epoch publishes it |
-| `tasks` | each task's table column: coding's FrontierSWE score, 0-100, agentic's Arena agent score in percent, the others on the ECI scale, or a benchmark's 0-100 score when one is picked in the TUI |
+| `tasks` | each task's table column: coding's FrontierCode score, 0-100, agentic's Arena agent score in percent, the others on the ECI scale, or a benchmark's 0-100 score when one is picked in the TUI |
 | `arena_agent` | Arena, in percent, when Arena ranks the model |
 | `arena_chat`, `arena_webdev` | Arena's chat and WebDev ratings, when Arena rates the model |
 | `tokens_per_second` | from OpenRouter's GPQA diamond runs, when it ran the model |

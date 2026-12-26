@@ -1167,7 +1167,7 @@ pub fn detail_rows(
     }
     if !m.scores.is_empty() {
         v.push(String::new());
-        v.push("  benchmarks (Epoch AI, best reasoning setting):".into());
+        v.push("  benchmarks (Epoch AI, FrontierCode from Cognition, best reasoning setting):".into());
         v.extend(m.scores.iter().map(|(b, s)| format!("    {:<36}{:>5.1}%", b, s * 100.0)));
     }
     v.push(String::new());
@@ -1495,14 +1495,14 @@ mod tests {
 
     #[test]
     fn details_say_each_tasks_score_and_what_it_is_from() {
-        let scores = [("FrontierSWE", 0.5), ("CursorBench", 0.4)].map(|(b, s)| (b.to_string(), s)).into();
+        let scores = [("FrontierCode", 0.5), ("CursorBench", 0.4)].map(|(b, s)| (b.to_string(), s)).into();
         let mut m = Model { scores, tool_call: true, ..Default::default() };
         m.eci = Some(160.4);
         m.arena = Some(-0.3);
         let lines = detail_lines(&m, &Store::default(), false);
         let at = |start: &str| lines.iter().position(|l| l.starts_with(start)).unwrap();
         assert_eq!(lines[at("    overall")], "    overall        160  from ECI");
-        assert_eq!(lines[at("    coding")], "    coding          50  from FrontierSWE");
+        assert_eq!(lines[at("    coding")], "    coding          50  from FrontierCode");
         assert_eq!(
             lines[at("    agentic")],
             "    agentic       -0.3  from Arena",
@@ -1524,7 +1524,7 @@ mod tests {
         let model = |key: &str, score: f64, price: f64| Model {
             key: key.into(),
             hf: Some(format!("org/{key}")),
-            scores: [("FrontierSWE".to_string(), score / 100.0)].into(),
+            scores: [("FrontierCode".to_string(), score / 100.0)].into(),
             offers: vec![Offer { input: price, output: price, available: true, ..Default::default() }],
             ..Default::default()
         };
@@ -1597,7 +1597,7 @@ mod tests {
     fn a_favorite_takes_the_place_of_a_model_it_ties() {
         let model = |key: &str, coding: f64, price: f64| Model {
             key: key.into(),
-            scores: [("FrontierSWE".to_string(), coding / 100.0)].into(),
+            scores: [("FrontierCode".to_string(), coding / 100.0)].into(),
             offers: vec![Offer { input: price, output: price, ..Default::default() }],
             ..Default::default()
         };
@@ -1735,7 +1735,7 @@ mod tests {
         let offer = |p: f64| Offer { input: p, output: p, ..Default::default() };
         let mk = |n: &str, coding: Option<f64>, p: f64| Model {
             name: n.into(),
-            scores: coding.map(|c| ("FrontierSWE".to_string(), c / 100.0)).into_iter().collect(),
+            scores: coding.map(|c| ("FrontierCode".to_string(), c / 100.0)).into_iter().collect(),
             offers: vec![offer(p)],
             ..Default::default()
         };
@@ -1782,7 +1782,7 @@ mod tests {
         let mk = |n: &str, coding: f64, p: f64| Model {
             key: n.into(),
             name: n.into(),
-            scores: [("FrontierSWE".to_string(), coding / 100.0)].into(),
+            scores: [("FrontierCode".to_string(), coding / 100.0)].into(),
             offers: vec![offer(p)],
             ..Default::default()
         };
@@ -1810,7 +1810,7 @@ mod tests {
         let mk = |n: &str, coding: f64, p: f64| Model {
             key: n.into(),
             name: n.into(),
-            scores: [("FrontierSWE".to_string(), coding / 100.0)].into(),
+            scores: [("FrontierCode".to_string(), coding / 100.0)].into(),
             offers: vec![Offer { input: p, output: p, ..Default::default() }],
             ..Default::default()
         };
@@ -1877,7 +1877,7 @@ mod tests {
     fn a_tier_picks_the_best_of_its_price_on_the_line() {
         let model = |key: &str, score: f64, price: f64| Model {
             key: key.into(),
-            scores: [("FrontierSWE".to_string(), score / 100.0)].into(),
+            scores: [("FrontierCode".to_string(), score / 100.0)].into(),
             offers: vec![Offer { input: price, output: price, ..Default::default() }],
             ..Default::default()
         };

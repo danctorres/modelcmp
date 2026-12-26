@@ -2328,7 +2328,7 @@ impl App {
 
     /// Why `E` shows the model under the cursor with a grey `✗`: the filter that hides it, as
     /// `view::left_out_by` says it, or a pick or bound of the TUI's own, as `↓ downloadable picked in
-    /// Via` or `FrontierSWE≥60`. None off `E`, and for a model excluded with `e`, its red `✗` saying so.
+    /// Via` or `FrontierCode≥60`. None off `E`, and for a model excluded with `e`, its red `✗` saying so.
     pub fn hidden_by(&self) -> Option<String> {
         if self.view != View::Table || self.only != Some(EXCLUDED) {
             return None;
@@ -3765,8 +3765,8 @@ impl App {
                 self.val(self.rows[n], col)?;
                 let m = self.current()?;
                 // Where each comes from: the release, prices and context from models.dev, the
-                // rest from the source that measures it, Arena for its own score and OpenRouter
-                // for the speed.
+                // rest from the source that measures it, Arena for its own score, Cognition for
+                // FrontierCode and OpenRouter for the speed.
                 let (site, page) = if col < ECI {
                     ("models.dev", m.price_page())
                 } else if self.col_bench(col).map_or(col == AGENTIC, arena_bench) {
@@ -3775,6 +3775,8 @@ impl App {
                     ("arena.ai", board.map(|b| b.1.to_string()).or_else(|| m.arena_page()))
                 } else if col == MEASURED {
                     ("openrouter.ai", m.openrouter_page())
+                } else if col == ECI + 1 && self.col_bench(col).is_none() {
+                    ("cognition.com", Some(crate::data::FRONTIERCODE_URL.to_string()))
                 } else {
                     ("epoch.ai", m.epoch_page())
                 };
@@ -5192,7 +5194,7 @@ mod tests {
         let coding = TEXT + COLS.iter().position(|c| c.id == "coding").unwrap();
         let mut store = Store::default();
         // Picked from the dropdown before, now Coding's own score.
-        store.bench.insert("coding".into(), "FrontierSWE".into());
+        store.bench.insert("coding".into(), "FrontierCode".into());
         assert!(!pick_gone(&store, coding), "its bounds stay, on the column's own value");
         store.bench.insert("coding".into(), "nope".into());
         assert!(pick_gone(&store, coding), "one no list has any more is gone");
@@ -5346,7 +5348,7 @@ mod tests {
             ..Default::default()
         };
         if let Some(c) = coding {
-            m.scores.insert("FrontierSWE".into(), c / 100.0);
+            m.scores.insert("FrontierCode".into(), c / 100.0);
         }
         m
     }
@@ -5409,7 +5411,7 @@ mod tests {
     fn a_renamed_task_keeps_its_line() {
         let mut a = app();
         a.store.set_about("debugging", "finding and fixing a bug");
-        a.store.set_task_bench("debugging", Some("FrontierSWE"));
+        a.store.set_task_bench("debugging", Some("FrontierCode"));
         a.rebuild();
         let picks = |a: &App| a.tier_picks(TASKS.len()).map(|p| p.map(|(m, _)| m.key.clone()));
         let before = picks(&a);
@@ -6112,7 +6114,7 @@ mod tests {
         press(&mut a, "d");
         assert_eq!(
             menu(&a)[..3],
-            [("FrontierSWE · Epoch AI", 2), ("CursorBench · Epoch AI", 2), ("DeepSWE · Epoch AI", 0)],
+            [("FrontierCode · Cognition", 2), ("FrontierSWE · Epoch AI", 0), ("CursorBench · Epoch AI", 2)],
             "the task's score first, then each benchmark with the models it scored"
         );
         // The entry already shown changes nothing: a bound typed for the column stays.
@@ -6120,7 +6122,7 @@ mod tests {
         press(&mut a, " ");
         assert_eq!(a.bounds.len(), 1);
         a.bounds.clear();
-        press(&mut a, "j ");
+        press(&mut a, "jj ");
         code(&mut a, KeyCode::Esc);
         press(&mut a, "s");
         assert_eq!((a.col_name(a.col), keys(&a)), ("CursorBench", vec!["mini", "gpt55", "opus5"]), "unscored last");
@@ -6132,10 +6134,10 @@ mod tests {
         a.bounds.push((a.col, 1e9, f64::MAX));
         press(&mut a, "d");
         let entries =
-            |shown| [("FrontierSWE · Epoch AI", shown), ("CursorBench · Epoch AI", 2), ("DeepSWE · Epoch AI", 0)];
+            |shown| [("FrontierCode · Cognition", shown), ("FrontierSWE · Epoch AI", 0), ("CursorBench · Epoch AI", 2)];
         assert_eq!(menu(&a)[..3], entries(0));
         // Choosing one shows it again, and no other is picked.
-        press(&mut a, "j ");
+        press(&mut a, "jj ");
         assert_eq!(menu(&a)[..3], entries(2), "the open list counts again, the bound gone");
         code(&mut a, KeyCode::Esc);
         press(&mut a, "R2gg");
@@ -7134,7 +7136,7 @@ mod tests {
         assert!(COLS.iter().all(|c| !c.about().is_empty()));
         let about = |id| base_col_about(TEXT + COLS.iter().position(|c| c.id == id).unwrap());
         // No word on a blank cell.
-        assert_eq!(about("coding"), "FrontierSWE, % scored on long coding tasks");
+        assert_eq!(about("coding"), "FrontierCode, % scored for code good enough to merge");
         assert_eq!(about("eci"), "Epoch AI's overall index");
     }
 
@@ -7516,7 +7518,7 @@ mod tests {
         let mut data = std::mem::take(&mut a.data);
         let llama = &mut data.models[2];
         (llama.offers[0].input, llama.offers[0].output) = (0.1, 0.1);
-        llama.scores.insert("FrontierSWE".into(), 60.0 / 100.0);
+        llama.scores.insert("FrontierCode".into(), 60.0 / 100.0);
         a.store.toggle_marked("llama4");
         a.set_data(data);
         assert!(shown(&a).contains(&"llama4".into()), "{:?}", shown(&a));
@@ -8186,7 +8188,7 @@ mod tests {
         press(&mut a, "d");
         let Input::Choose { kind: Kind::Bench, items, list, .. } = &a.input else { panic!("{:?}", a.input) };
         assert!(items.iter().all(|i| matches!(i.1, Effect::Bench(c, _) if c == ECI + 1)), "coding's alone");
-        assert!(items[0].0.starts_with("FrontierSWE") && items[0].0.contains("· Coding"), "{items:?}");
+        assert!(items[0].0.starts_with("FrontierCode") && items[0].0.contains("· Coding"), "{items:?}");
         assert_eq!(list.sel, 0, "on the task's own score");
         press(&mut a, "/cursorbench");
         code(&mut a, KeyCode::Enter);
@@ -8223,13 +8225,13 @@ mod tests {
         let Input::Choose { kind: Kind::Bench, items, .. } = &a.input else { panic!("{:?}", a.input) };
         assert!(matches!(&items[0].1, Effect::TaskBench(t, None) if t == "debugging"), "none first");
         assert!(a.ticked(&items[0].1), "and ticked");
-        let at = items.iter().position(|(_, e)| matches!(e, Effect::TaskBench(_, Some("FrontierSWE")))).unwrap();
-        assert!(items[at].0.starts_with("FrontierSWE · Epoch AI · Coding"), "{}", items[at].0);
+        let at = items.iter().position(|(_, e)| matches!(e, Effect::TaskBench(_, Some("FrontierCode")))).unwrap();
+        assert!(items[at].0.starts_with("FrontierCode · Cognition · Coding"), "{}", items[at].0);
         if let Input::Choose { list, .. } = &mut a.input {
             list.sel = at;
         }
         assert_eq!(code(&mut a, KeyCode::Enter), Some(Effect::Save));
-        assert_eq!((a.store.task_bench("debugging"), a.name_marked(TASKS.len())), (Some("FrontierSWE"), Some(true)));
+        assert_eq!((a.store.task_bench("debugging"), a.name_marked(TASKS.len())), (Some("FrontierCode"), Some(true)));
         let keys = |a: &App| a.tier_picks(TASKS.len()).map(|p| p.map(|(m, _)| m.key.clone()));
         let merit = [None, Some("mini".into()), Some("mini".into()), Some("gpt55".into())];
         assert_eq!(keys(&a), merit, "on merit, as coding's");
@@ -9105,6 +9107,7 @@ mod tests {
         let open = |url: &str| Some(Effect::Open(url.into()));
         assert_eq!(a.mouse(Mouse::Cell(0, ECI)), open("https://epoch.ai/models/gpt55"), "a score: its source's page");
         assert_eq!((a.selected(), &a.view), (0, &View::Table), "its row highlighted");
+        assert_eq!(a.mouse(Mouse::Cell(0, ECI + 1)), open(crate::data::FRONTIERCODE_URL), "Coding: Cognition's");
         let provider = open("https://models.dev/providers/p/");
         assert_eq!(a.mouse(Mouse::Cell(0, PRICE)), provider, "a price: the page of the provider you'd pay");
         let arena = TEXT + COLS.iter().position(|c| c.id == "agentic").unwrap();

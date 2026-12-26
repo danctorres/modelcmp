@@ -52,7 +52,12 @@ const fn col(name: &'static str, id: &'static str, about: &'static str, get: fn(
 
 /// A benchmark's entry in a task column's dropdown: its name and the source that runs it.
 pub fn bench_label(b: &str) -> String {
-    format!("{b} · {}", if arena_bench(b) { "Arena" } else { "Epoch AI" })
+    let source = match b {
+        crate::data::FRONTIERCODE => "Cognition",
+        _ if arena_bench(b) => "Arena",
+        _ => "Epoch AI",
+    };
+    format!("{b} · {source}")
 }
 
 /// Whether `b` is Arena's: its agent score, one of its signals or another of its leaderboards.
@@ -150,7 +155,7 @@ pub const COLS: [Col; 10] = [
         ..col("Ctx", "ctx", "context window, in tokens", |m| positive(m.context as f64 / 1000.0))
     },
     col("ECI", "eci", "Epoch AI's overall index", |m| task_score(m, "overall")),
-    col("Coding", "coding", "FrontierSWE, % scored on long coding tasks", |m| task_score(m, "coding")),
+    col("Coding", "coding", "FrontierCode, % scored for code good enough to merge", |m| task_score(m, "coding")),
     col("Agentic", "agentic", "Arena's agent score, %", |m| task_score(m, "agentic")),
     Col { show: |v| format!("{v:.0}"), ..col("Tok/s", "tps", "output tokens per second, median", |m| m.tps) },
 ];

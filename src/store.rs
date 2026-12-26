@@ -693,11 +693,11 @@ mod tests {
         assert!(old.custom_tasks().is_empty());
         assert!(old.rename_task("debugging", "x").is_err(), "gone under its old name");
         // Or by its benchmark, which a rename carries, a load keeps and a delete clears.
-        old.set_task_bench("bug-hunt", Some("FrontierSWE"));
+        old.set_task_bench("bug-hunt", Some("FrontierCode"));
         assert_eq!((old.custom_tasks(), old.tasks_for_agents()), (vec!["bug-hunt"], vec!["bug-hunt"]));
         assert_eq!(old.rename_task("bug-hunt", "bugs"), Ok(()));
         old.save().unwrap();
-        assert_eq!(Store::load_from(p.clone()).task_bench("bugs"), Some("FrontierSWE"));
+        assert_eq!(Store::load_from(p.clone()).task_bench("bugs"), Some("FrontierCode"));
         old.delete_task("bugs");
         assert!(old.custom_tasks().is_empty() && old.ranked.is_empty());
         assert!(task_name(" ").is_err() && task_name("a:b").is_err());

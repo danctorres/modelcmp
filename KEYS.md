@@ -337,7 +337,7 @@ The picked benchmark also ranks the task in recommend, which shows its scores an
 it on the task's line. The same goes for `recommend`, `pick`, `--task`, `compare` and the compare
 panel (`C`), which marks the column `*`.
 
-The first entry is the column's own score: `ECI`, `FrontierSWE` or Arena's `Agent`. To go back to
+The first entry is the column's own score: `ECI`, `FrontierCode` or Arena's `Agent`. To go back to
 it, pick it, pick the picked entry again, or press `c`. The pick is kept across restarts until then.
 
 Arena's entries are listed with their task:
@@ -957,7 +957,8 @@ open list or leaves what is being typed.
 | the name or developer | the model's details |
 | a harness in Via | that harness, as `x` does |
 | a price, the context or the release date | the model's page on models.dev, else that of the provider you'd pay |
-| ECI or Coding | epoch.ai |
+| Coding | Cognition's FrontierCode leaderboard |
+| ECI, or a benchmark of Epoch AI's picked in a dropdown | epoch.ai |
 | Agentic | arena.ai's agent leaderboard |
 | an Arena rating picked in a dropdown | arena.ai's chat or WebDev leaderboard |
 | Tok/s | openrouter.ai |
