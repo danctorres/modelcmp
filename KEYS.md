@@ -329,8 +329,8 @@ An entry shows another benchmark in the column, such as `CursorBench`. ECI lists
 no built-in task, such as `CritPt v2`. Each entry names its source, as in `APEX-Agents · Epoch AI`,
 and the list says how many models each benchmark scored.
 
-The column then shows that benchmark's score, 0-100, and is blank for a model not tested on it. `s`
-sorts by the score, and `>` `<` bound it. The header keeps its name, marked `*`, and its `▾` is
+The column then shows that benchmark's score, 0-100, and is blank for a model not tested on it.
+`ALE-Bench` shows a rating instead, up to about 3500. `s` sorts by the score, and `>` `<` bound it. The header keeps its name, marked `*`, and its `▾` is
 yellow. The top border names the benchmark while the cursor is on the column.
 
 The picked benchmark also ranks the task in recommend, which shows its scores and says `ranked by`

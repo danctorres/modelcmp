@@ -20,7 +20,9 @@ const EPOCH_PAGES_URL: &str = "https://epoch.ai/sitemap-index.xml";
 pub const FRONTIERCODE_URL: &str = "https://cognition.com/frontiercode";
 /// The benchmark that scores coding, as `Model::scores` names it.
 pub const FRONTIERCODE: &str = "FrontierCode";
-/// How long its scores are kept from an earlier refresh while the page gives none.
+/// Epoch's one benchmark here that is a rating, up to about 3500, and no share of a full score.
+pub const ALE_BENCH: &str = "ALE-Bench";
+/// How long FrontierCode's scores are kept from an earlier refresh while the page gives none.
 const FRONTIERCODE_KEPT: u64 = 60 * 24 * 3600;
 /// Artificial Analysis's page names, to link a model there (`aa_pages`): its public sitemap, no key.
 const AA_URL: &str = "https://artificialanalysis.ai/sitemap.xml";
@@ -704,7 +706,8 @@ pub struct Model {
     /// Epoch Capabilities Index: overall capability, roughly 100..175.
     pub eci: Option<f64>,
     /// Benchmark name -> best score across reasoning-effort settings, as Epoch scales it,
-    /// 0..1 or as `score_ceiling` says, of every benchmark in Epoch's index.
+    /// 0..1 or as `score_ceiling` says, of every benchmark in Epoch's index and of `UNFITTED`.
+    /// `ALE_BENCH` is its rating.
     pub scores: BTreeMap<String, f64>,
     /// The model's page name on artificialanalysis.ai, when it has one (`aa_pages`).
     #[serde(default)]
@@ -739,7 +742,7 @@ pub struct Model {
 
 impl Model {
     /// What a column that picked `b` in its dropdown shows: its score on the benchmark `b` in
-    /// percent, or Arena's agent score or one of `arena_more` as it is.
+    /// percent, or Arena's agent score, one of `arena_more` or `ALE_BENCH`'s rating as it is.
     pub fn picked(&self, b: &str) -> Option<f64> {
         if b == ARENA_AGENT {
             return self.arena;
@@ -748,7 +751,8 @@ impl Model {
         if b == "ECI" {
             return self.eci;
         }
-        self.arena_more.get(b).copied().or_else(|| self.scores.get(b).map(|s| s * 100.0))
+        let share = if b == ALE_BENCH { 1.0 } else { 100.0 };
+        self.arena_more.get(b).copied().or_else(|| self.scores.get(b).map(|s| s * share))
     }
 
     /// The offer you'd actually use: the cheapest available one, a free one first, else one of
@@ -3569,9 +3573,13 @@ const SHORT_NAMES: [(&str, &str); 3] = [
 ];
 
 /// Benchmarks outside Epoch's index, whose rows its zip has though its metadata names no file:
-/// (name, file, score column). With no curve they are in no ECI, but in coding's dropdown.
-const UNFITTED: [(&str, &str, &str); 2] =
-    [("CursorBench", "cursorbench_external.csv", "Score"), ("DeepSWE", "deepswe_external.csv", "Pass@1")];
+/// (name, file, score column). With no curve they are in no ECI, but in a dropdown.
+const UNFITTED: [(&str, &str, &str); 4] = [
+    ("CursorBench", "cursorbench_external.csv", "Score"),
+    ("DeepSWE", "deepswe_external.csv", "Pass@1"),
+    (ALE_BENCH, "ale_bench_external.csv", "Performance"),
+    ("Blueprint-Bench 2", "blueprint_bench_2_external.csv", "Score"),
+];
 
 fn parse_epoch(bytes: &[u8]) -> Result<Scores, String> {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("epoch zip: {e}"))?;
@@ -5664,7 +5672,7 @@ mod tests {
             file(
                 "benchmark_metadata.csv",
                 b"source_file,score_column,benchmark,scale,in_eci,random_baseline,score_ceiling\n\
-                  ocr.csv,score,Some OCR,1,True,0,1\nswe.csv,score,FrontierSWE,1,True,0,1\nfc.csv,score,FrontierCode,1,True,0,1\n\
+                  ocr.csv,score,Some OCR,1,True,0,1\nswe.csv,score,FrontierSWE,1,True,0,1\nfc.csv,score,FrontierCode,1,True,0,1\n,,ALE-Bench,1,False,0,1\n\
                   hle.csv,Accuracy,HLE,1,False,0,1\nfm.csv,score,FrontierMath-Tier-4-v2-Private,1,True,0,1\n",
             );
             file(
@@ -5677,6 +5685,7 @@ mod tests {
                 b"Model version,score\ngoogle/flash-9,0.5\nflash-9-preview-09,0.6\nchat-4o-03,0.5\nfoo-2,0.5\n",
             );
             file("swe.csv", b"Model version,score\nfoo-2-09,0.5\nfoo-2-09_low,0.2\nbar-3-09,0.5\nbar-3-09_low,0.3\n");
+            file("ale_bench_external.csv", b"Model version,Performance\nfoo-2-09,2608.8\nfoo-2-09_low,1900\n");
             file("fc.csv", b"Model version,score\nfoo-2-09,0.4\n");
             file("hle.csv", b"Model version,Accuracy\nfoo-2-09,0.9\n");
             file("fm.csv", b"Model version,score\nfoo-2-09,0.8\n");
@@ -5693,6 +5702,8 @@ mod tests {
         assert!(!missed("HLE") && !ep.groups["foo2sep2025"].2.contains_key("HLE"), "not in Epoch's index");
         assert_eq!(ep.groups["foo2sep2025"].2.get("FrontierMath T4"), Some(&0.8), "under its short name");
         let code = |b| ep.groups["foo2sep2025"].2.get(b);
+        let m = Model { scores: ep.groups["foo2sep2025"].2.clone(), ..Default::default() };
+        assert_eq!((m.picked(ALE_BENCH), m.picked("FrontierSWE")), (Some(2608.8), Some(50.0)), "a rating as it is");
         assert_eq!((code("FrontierCode 1.1"), code(FRONTIERCODE)), (Some(&0.4), None), "Epoch's is the old version");
         assert!(!ep.groups["flash9jun2025"].2.contains_key("Some OCR"), "in the index but with no curve: pages alone");
         assert_eq!(ep.alias["gpt4o"], "gpt4onov2024", "the one with an index, before the newest without");

@@ -47,6 +47,7 @@ pub const TASKS: &[Task] = &[
         benches: &[
             "FrontierSWE",
             "CursorBench",
+            crate::data::ALE_BENCH,
             "DeepSWE",
             "MirrorCode",
             "GSO-Bench",
@@ -87,6 +88,9 @@ pub const OVERALL_BENCHES: &[&str] = &[
     "Mystery Game Puzzles",
     "LMCA",
     "Furniture Assembly",
+    "ARC-AGI-2",
+    "SimpleBench",
+    "Blueprint-Bench 2",
 ];
 
 /// Every benchmark of Epoch's a task or the ECI column's dropdown uses, sorted: not Arena's, nor

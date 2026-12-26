@@ -1145,6 +1145,9 @@ impl App {
             Some(b) if arena_bench(b) => {
                 "net improvement on this signal alone in real agent sessions, %, measured by arena.ai".into()
             }
+            Some(crate::data::ALE_BENCH) => {
+                "rating against people in optimisation contests, up to about 3500, from Epoch AI".into()
+            }
             Some(_) => "Epoch AI, score on this benchmark alone, 0-100".into(),
             None => base_col_about(col),
         }

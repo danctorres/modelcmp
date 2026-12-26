@@ -52,10 +52,11 @@ A model without a task's score is not recommended for that task, whatever other 
 Each column's dropdown (`d`) lists other benchmarks. The column shows the one you pick in place of
 the task's score:
 
-- ECI: CritPt v2, FrontierMath T4, SimpleQA Verified, Chess Puzzles, Mystery Game Puzzles, LMCA and
-  Furniture Assembly, which belong to no built-in task, and Arena's chat rating
-- Coding: FrontierSWE, CursorBench, DeepSWE, MirrorCode, GSO-Bench, WeirdML v3, Surface Evolver
-  Bench, FrontierCode 1.1 and Arena's WebDev rating
+- ECI: CritPt v2, FrontierMath T4, SimpleQA Verified, Chess Puzzles, Mystery Game Puzzles, LMCA,
+  Furniture Assembly, ARC-AGI-2, SimpleBench and Blueprint-Bench 2, which belong to no built-in
+  task, and Arena's chat rating
+- Coding: FrontierSWE, CursorBench, ALE-Bench, DeepSWE, MirrorCode, GSO-Bench, WeirdML v3, Surface
+  Evolver Bench, FrontierCode 1.1 and Arena's WebDev rating
 - Agentic: the signals Arena's agent score is made of, then APEX-Agents, Remote Labor Index, OSWorld
   2.0, EBR-bench and SpireClimb
 
@@ -69,7 +70,7 @@ one case.
 `modelcmp recommend --json` names in `benchmarks` what ranks each task, as `modelcmp show` does:
 `ECI` for overall and vision, `FrontierCode` for coding and `Arena` for agentic. A benchmark picked
 in the task's column in the TUI takes its place, and the column then shows that benchmark's score
-alone, 0-100.
+alone, 0-100, or its rating for ALE-Bench and Arena's Chat and WebDev.
 
 [Scores](#scores) says how each of these numbers is obtained.
 
@@ -94,7 +95,10 @@ Epoch AI (<https://epoch.ai/data/benchmark_data.zip>):
 
 - ECI is Epoch's Capabilities Index as Epoch publishes it. modelcmp does not compute it.
 - A benchmark score is the best one Epoch lists for any version of the model. modelcmp has every
-  benchmark in Epoch's index, plus CursorBench and DeepSWE, which Epoch lists outside it.
+  benchmark in Epoch's index, plus CursorBench, DeepSWE, ALE-Bench and Blueprint-Bench 2, which Epoch lists
+  outside it.
+- ALE-Bench is a rating, up to about 3500 and higher is better. It places a model's solutions to 40
+  AtCoder optimisation contests among those of the people who took part.
 - A task's benchmarks are in its column's dropdown (`d`). `B` finds a benchmark of any task without
   knowing which task it is for.
 
@@ -592,7 +596,7 @@ Each model carries these fields:
 | `release`, `knowledge` | its release date and knowledge cutoff, empty when unknown |
 | `url` | its page, the first of `pages` below, null when no site has one |
 | `eci` | the Epoch Capabilities Index, as Epoch publishes it |
-| `tasks` | each task's table column: coding's FrontierCode score, 0-100, agentic's Arena agent score in percent, the others on the ECI scale, or a benchmark's 0-100 score when one is picked in the TUI |
+| `tasks` | each task's table column: coding's FrontierCode score, 0-100, agentic's Arena agent score in percent, the others on the ECI scale, or a benchmark's 0-100 score or rating when one is picked in the TUI |
 | `arena_agent` | Arena, in percent, when Arena ranks the model |
 | `arena_chat`, `arena_webdev` | Arena's chat and WebDev ratings, when Arena rates the model |
 | `tokens_per_second` | from OpenRouter's GPQA diamond runs, when it ran the model |
@@ -612,7 +616,7 @@ Each model carries these fields:
 
 | Field | What it is |
 |---|---|
-| `benchmarks` | every score, as a fraction: 0.545 is 54.5% |
+| `benchmarks` | every score, as a fraction: 0.545 is 54.5%. ALE-Bench is its rating |
 | `providers` | every provider's price |
 | `pages` | site to URL, for the sites that have a page for it |
 

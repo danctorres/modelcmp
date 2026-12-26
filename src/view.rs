@@ -1168,7 +1168,10 @@ pub fn detail_rows(
     if !m.scores.is_empty() {
         v.push(String::new());
         v.push("  benchmarks (Epoch AI, FrontierCode from Cognition, best reasoning setting):".into());
-        v.extend(m.scores.iter().map(|(b, s)| format!("    {:<36}{:>5.1}%", b, s * 100.0)));
+        v.extend(m.scores.iter().map(|(b, s)| match b.as_str() {
+            crate::data::ALE_BENCH => format!("    {b:<36}{s:>5.0}  rating"),
+            _ => format!("    {b:<36}{:>5.1}%", s * 100.0),
+        }));
     }
     v.push(String::new());
     // A page per line, as the details panel cuts a line at its width. Down here, as `o` opens them.
@@ -1495,7 +1498,9 @@ mod tests {
 
     #[test]
     fn details_say_each_tasks_score_and_what_it_is_from() {
-        let scores = [("FrontierCode", 0.5), ("CursorBench", 0.4)].map(|(b, s)| (b.to_string(), s)).into();
+        let scores = [("FrontierCode", 0.5), ("CursorBench", 0.4), ("ALE-Bench", 2608.8)]
+            .map(|(b, s)| (b.to_string(), s))
+            .into();
         let mut m = Model { scores, tool_call: true, ..Default::default() };
         m.eci = Some(160.4);
         m.arena = Some(-0.3);
@@ -1509,7 +1514,8 @@ mod tests {
             "Arena's score as the table shows it, to a tenth"
         );
         assert!(!lines.iter().any(|l| l.starts_with("    vision")), "no image input");
-        assert_eq!(at("    CursorBench"), at("  benchmarks") + 1, "every benchmark, under the task fit");
+        assert_eq!(at("    ALE-Bench"), at("  benchmarks") + 1, "every benchmark, under the task fit");
+        assert_eq!(lines[at("    ALE-Bench")], format!("    {:<36} 2609  rating", "ALE-Bench"));
         assert_eq!(lines[at("    CursorBench")], format!("    {:<36} 40.0%", "CursorBench"));
         assert!(!lines.iter().any(|l| l.starts_with("  ECI")), "said once, on the overall's line");
         m.vision = true;
