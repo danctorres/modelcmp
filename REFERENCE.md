@@ -521,8 +521,10 @@ Both are safe to delete. modelcmp downloads the data again on the next run. Remo
 resets everything it holds. The `?` help shows its path.
 
 The first run downloads the data, which can take up to a minute, so a command says so on stderr. The
-data is cached for 24 hours. The TUI's first start of a day also refreshes it, in the background
-behind the table. modelcmp tries a failed download again up to three times, unless the site says
+data is cached for 24 hours. After that a command still answers from it at once, says how old it is on
+stderr and refreshes it in the background. A command waits for the download when the data is more
+than 48 hours old, or with `--refresh`. The TUI's first start of a day also refreshes it, in the
+background behind the table. modelcmp tries a failed download again up to three times, unless the site says
 that the request itself is wrong.
 
 Each refresh and each start of the TUI also asks GitHub for the latest release, to say when a new

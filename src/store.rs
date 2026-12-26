@@ -167,6 +167,12 @@ pub fn lock(p: &Path) -> std::io::Result<std::fs::File> {
     Ok(f)
 }
 
+/// Whether another process holds the `lock` of `p`.
+pub fn locked(p: &Path) -> bool {
+    std::fs::File::open(p.with_extension("lock"))
+        .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
 /// Where a file that does not parse is kept: `user.json.bad`, else one named for the time, as an
 /// earlier one may hold the last good favorites and notes.
 fn bad_path(path: &Path) -> PathBuf {

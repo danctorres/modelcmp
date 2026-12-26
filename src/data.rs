@@ -79,6 +79,9 @@ pub const MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 /// How old a cache without Arena's scores, or some of Epoch's, may be when they did not come
 /// (`Data::arena_missed`, `Data::missed`): tried again long before `MAX_AGE`.
 const RETRY: Duration = Duration::from_secs(3600);
+/// How old a stale cache a command still answers from, with its refresh behind (`refresh_behind`).
+/// Past it the command waits, as where nothing outlives a command no refresh behind ever ends.
+const MAX_BEHIND: Duration = Duration::from_secs(48 * 3600);
 /// Bumped when the cached fields change meaning, so an older cache refreshes.
 /// 2: `Offer::unpriced`, where a missing price used to read as free. 3: `Model::aa`.
 /// 4: task fit from Epoch's per-benchmark fit instead of mean percentiles. 5: `Model::epoch`.
@@ -988,14 +991,20 @@ impl Data {
     }
 
     pub fn stale(&self) -> bool {
-        // Dated ahead of the clock, it would never grow old.
         // What Epoch missed is said at every load, so it is asked for again.
         let unranked = (self.arena_missed || !self.missed.is_empty()) && self.age() > RETRY;
-        self.age() > MAX_AGE
-            || unranked
-            || self.fetched > now()
-            || self.format != FORMAT
-            || self.benches != crate::fit::task_benches()
+        self.age() > MAX_AGE || unranked || self.unfit()
+    }
+
+    /// Of no use to this build, whatever its age.
+    fn unfit(&self) -> bool {
+        // Dated ahead of the clock, it would never grow old.
+        self.fetched > now() || self.format != FORMAT || self.benches != crate::fit::task_benches()
+    }
+
+    /// Whether a command answers from it, stale, rather than wait for a refresh.
+    fn answers_stale(&self) -> bool {
+        self.age() <= MAX_BEHIND && !self.unfit()
     }
 
     /// What a load of the cache says: what its refresh said, as that one's, else what `missed`
@@ -1549,7 +1558,7 @@ fn run(bin: &str, args: &[&str], limit: Duration, stop: &AtomicBool) -> Option<S
 }
 
 /// `bin` in a process group of its own, which `kill` ends whole.
-fn grouped(bin: &str) -> std::process::Command {
+fn grouped(bin: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let mut cmd = std::process::Command::new(bin);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
@@ -2001,7 +2010,29 @@ pub const SEP: &str = " · ";
 const FAILED: &str = "failed.json";
 const FAILED_KEY: &str = "epoch";
 
-/// Cached data, refreshing if missing or stale. Falls back to stale cache when offline.
+/// Set for the process `refresh_behind` starts, which waits for its refresh.
+const BEHIND: &str = "MODELCMP_BEHIND";
+
+/// Refresh the cache in a process that outlives this one, unless a refresh is under way. False
+/// when none could start, or in that process itself.
+fn refresh_behind() -> bool {
+    use std::process::Stdio;
+    if std::env::var_os(BEHIND).is_some() {
+        return false;
+    }
+    if crate::store::locked(&cache_path()) {
+        return true;
+    }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    // Any command that loads the data does. Not `--refresh`: one that finds the cache refreshed
+    // meanwhile leaves it, and a failure is kept for the next command to say.
+    let mut cmd = grouped(exe);
+    cmd.arg("recommend").env(BEHIND, "1");
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
+}
+
+/// Cached data, refreshing if missing or stale: behind the answer when `Data::answers_stale`.
+/// Falls back to stale cache when offline.
 pub fn load(force: bool) -> Result<(Data, Option<String>), String> {
     // Tried again once `RETRY` has passed, or when you ask for it.
     let failed = || {
@@ -2021,6 +2052,11 @@ pub fn load(force: bool) -> Result<(Data, Option<String>), String> {
     let read = written(&cache_path());
     match load_cache() {
         Some(d) if !force && !d.stale() => {
+            let w = d.said();
+            Ok((d, w))
+        }
+        Some(d) if !force && d.answers_stale() && failed().is_none() && refresh_behind() => {
+            eprintln!("note: the model data is {} old, refreshing it in the background", crate::fmt::age(d.age()));
             let w = d.said();
             Ok((d, w))
         }
@@ -4033,6 +4069,11 @@ mod tests {
             ..Default::default()
         };
         assert!(aged(120, true).stale() && !aged(10, true).stale() && !aged(120, false).stale());
+        // A command answers from one a day or so old, not from an older one or one of another build.
+        assert!(aged(25 * 60, false).answers_stale() && aged(120, true).answers_stale());
+        assert!(!aged(49 * 60, false).answers_stale());
+        assert!(!Data { benches: vec![], ..aged(25 * 60, false) }.answers_stale());
+        assert!(!Data { fetched: now() + 600, ..aged(0, false) }.answers_stale());
         let unscored = Data { missed: vec!["HLE".into()], ..aged(120, false) };
         assert!(unscored.stale() && !Data { fetched: now() - 600, ..unscored.clone() }.stale());
         // A load says what the refresh did, as its own, cached with the data.
