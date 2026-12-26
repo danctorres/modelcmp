@@ -3302,7 +3302,8 @@ fn short_country(c: &str) -> &str {
 
 /// One spelling per developer: names equal once case, punctuation and a trailing "AI", "org",
 /// "Labs", "Corp", "Research" or "Inc" are dropped ("Zai-org" and "Z.ai", "Deepseek-ai" and
-/// "DeepSeek") all take the most used one, capitalised ones winning ties.
+/// "DeepSeek") all take the most used one, on a tie the one with more capitals, then the shortest,
+/// then the first by name, so that two refreshes of the same data name it the same.
 fn unify_developers(models: &mut [Model]) {
     use dev_key as key;
     let mut counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
@@ -3312,8 +3313,9 @@ fn unify_developers(models: &mut [Model]) {
     let best: HashMap<String, String> = counts
         .into_iter()
         .map(|(k, names)| {
+            use std::cmp::Reverse;
             let upper = |s: &str| s.chars().filter(char::is_ascii_uppercase).count();
-            (k, names.into_iter().max_by_key(|(s, n)| (*n, upper(s))).unwrap().0)
+            (k, names.into_iter().max_by_key(|(s, n)| (*n, upper(s), Reverse((s.len(), s.clone())))).unwrap().0)
         })
         .collect();
     for m in models.iter_mut().filter(|m| !m.developer.is_empty()) {
@@ -5088,6 +5090,17 @@ mod tests {
         unify_developers(&mut ms);
         let devs: Vec<&str> = ms.iter().map(|m| m.developer.as_str()).collect();
         assert_eq!(devs, ["Z.ai", "Z.ai", "Z.ai", "DeepSeek", "DeepSeek", "OpenAI", "xAI", ""]);
+    }
+
+    #[test]
+    fn developer_spellings_as_used_merge_the_same_each_refresh() {
+        // Many times, as a map's order, which must not decide, differs from one to the next.
+        for _ in 0..50 {
+            let mut ms = ["Ornith-ai", "Ornith", "Elorian", "Elorian-labs"]
+                .map(|d| Model { developer: d.into(), ..Default::default() });
+            unify_developers(&mut ms);
+            assert_eq!(ms.map(|m| m.developer), ["Ornith", "Ornith", "Elorian", "Elorian"]);
+        }
     }
 
     #[test]
