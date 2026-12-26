@@ -5187,7 +5187,7 @@ mod tests {
         }
         let paid =
             |p: &str| Offer { provider: p.into(), id: "m".into(), input: 1.0, output: 1.0, ..Default::default() };
-        let scores = BTreeMap::from([("FrontierCode".to_string(), 0.5)]);
+        let scores = BTreeMap::from([("FrontierSWE".to_string(), 0.5)]);
         let m = |key: &str, p: &str| Model {
             key: key.into(),
             offers: vec![paid(p)],

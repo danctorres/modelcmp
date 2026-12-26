@@ -1596,22 +1596,22 @@ mod tests {
 
     #[test]
     fn details_say_each_tasks_score_and_what_it_is_from() {
-        let scores = [("FrontierCode", 0.5), ("FrontierSWE", 0.4)].map(|(b, s)| (b.to_string(), s)).into();
+        let scores = [("FrontierSWE", 0.5), ("CursorBench", 0.4)].map(|(b, s)| (b.to_string(), s)).into();
         let mut m = Model { scores, tool_call: true, ..Default::default() };
         m.eci = Some(160.4);
         m.arena = Some(-0.3);
         let lines = detail_lines(&m, &Store::default(), false);
         let at = |start: &str| lines.iter().position(|l| l.starts_with(start)).unwrap();
         assert_eq!(lines[at("    overall")], "    overall        160  from ECI");
-        assert_eq!(lines[at("    coding")], "    coding          50  from FrontierCode");
+        assert_eq!(lines[at("    coding")], "    coding          50  from FrontierSWE");
         assert_eq!(
             lines[at("    agentic")],
             "    agentic       -0.3  from Arena",
             "Arena's score as the table shows it, to a tenth"
         );
         assert!(!lines.iter().any(|l| l.starts_with("    vision")), "no image input");
-        assert_eq!(at("    FrontierCode"), at("  benchmarks") + 1, "every benchmark, under the task fit");
-        assert_eq!(lines[at("    FrontierSWE")], format!("    {:<36} 40.0%", "FrontierSWE"));
+        assert_eq!(at("    CursorBench"), at("  benchmarks") + 1, "every benchmark, under the task fit");
+        assert_eq!(lines[at("    CursorBench")], format!("    {:<36} 40.0%", "CursorBench"));
         assert!(!lines.iter().any(|l| l.starts_with("  ECI")), "said once, on the overall's line");
         m.vision = true;
         let lines = detail_lines(&m, &Store::default(), false);
@@ -1625,7 +1625,7 @@ mod tests {
         let model = |key: &str, score: f64, price: f64| Model {
             key: key.into(),
             hf: Some(format!("org/{key}")),
-            scores: [("FrontierCode".to_string(), score / 100.0)].into(),
+            scores: [("FrontierSWE".to_string(), score / 100.0)].into(),
             offers: vec![Offer { input: price, output: price, available: true, ..Default::default() }],
             ..Default::default()
         };
@@ -1698,7 +1698,7 @@ mod tests {
     fn a_favorite_takes_the_place_of_a_model_it_ties() {
         let model = |key: &str, coding: f64, price: f64| Model {
             key: key.into(),
-            scores: [("FrontierCode".to_string(), coding / 100.0)].into(),
+            scores: [("FrontierSWE".to_string(), coding / 100.0)].into(),
             offers: vec![Offer { input: price, output: price, ..Default::default() }],
             ..Default::default()
         };
@@ -1836,7 +1836,7 @@ mod tests {
         let offer = |p: f64| Offer { input: p, output: p, ..Default::default() };
         let mk = |n: &str, coding: Option<f64>, p: f64| Model {
             name: n.into(),
-            scores: coding.map(|c| ("FrontierCode".to_string(), c / 100.0)).into_iter().collect(),
+            scores: coding.map(|c| ("FrontierSWE".to_string(), c / 100.0)).into_iter().collect(),
             offers: vec![offer(p)],
             ..Default::default()
         };
@@ -1883,7 +1883,7 @@ mod tests {
         let mk = |n: &str, coding: f64, p: f64| Model {
             key: n.into(),
             name: n.into(),
-            scores: [("FrontierCode".to_string(), coding / 100.0)].into(),
+            scores: [("FrontierSWE".to_string(), coding / 100.0)].into(),
             offers: vec![offer(p)],
             ..Default::default()
         };
@@ -1911,7 +1911,7 @@ mod tests {
         let mk = |n: &str, coding: f64, p: f64| Model {
             key: n.into(),
             name: n.into(),
-            scores: [("FrontierCode".to_string(), coding / 100.0)].into(),
+            scores: [("FrontierSWE".to_string(), coding / 100.0)].into(),
             offers: vec![Offer { input: p, output: p, ..Default::default() }],
             ..Default::default()
         };
@@ -1978,7 +1978,7 @@ mod tests {
     fn a_tier_picks_the_best_of_its_price_on_the_line() {
         let model = |key: &str, score: f64, price: f64| Model {
             key: key.into(),
-            scores: [("FrontierCode".to_string(), score / 100.0)].into(),
+            scores: [("FrontierSWE".to_string(), score / 100.0)].into(),
             offers: vec![Offer { input: price, output: price, ..Default::default() }],
             ..Default::default()
         };

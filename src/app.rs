@@ -193,7 +193,7 @@ pub const COLS: [Col; 10] = [
         ..col("Ctx", "ctx", "context window, in tokens", |m| positive(m.context as f64 / 1000.0))
     },
     col("ECI", "eci", "Epoch AI's overall index", |m| task_score(m, "overall")),
-    col("Coding", "coding", "FrontierCode, % of coding tasks solved", |m| task_score(m, "coding")),
+    col("Coding", "coding", "FrontierSWE, % scored on long coding tasks", |m| task_score(m, "coding")),
     col("Agentic", "agentic", "Arena's agent score, %", |m| task_score(m, "agentic")),
     Col { show: |v| format!("{v:.0}"), ..col("Tok/s", "tps", "output tokens per second, median", |m| m.tps) },
 ];
@@ -5855,7 +5855,7 @@ mod tests {
         let coding = TEXT + COLS.iter().position(|c| c.id == "coding").unwrap();
         let mut store = Store::default();
         // Picked from the dropdown before, now Coding's own score.
-        store.bench.insert("coding".into(), "FrontierCode".into());
+        store.bench.insert("coding".into(), "FrontierSWE".into());
         assert!(!pick_gone(&store, coding), "its bounds stay, on the column's own value");
         store.bench.insert("coding".into(), "nope".into());
         assert!(pick_gone(&store, coding), "one no list has any more is gone");
@@ -6009,7 +6009,7 @@ mod tests {
             ..Default::default()
         };
         if let Some(c) = coding {
-            m.scores.insert("FrontierCode".into(), c / 100.0);
+            m.scores.insert("FrontierSWE".into(), c / 100.0);
         }
         m
     }
@@ -6072,7 +6072,7 @@ mod tests {
     fn a_renamed_task_keeps_its_line() {
         let mut a = app();
         a.store.set_about("debugging", "finding and fixing a bug");
-        a.store.set_task_bench("debugging", Some("FrontierCode"));
+        a.store.set_task_bench("debugging", Some("FrontierSWE"));
         a.rebuild();
         let picks = |a: &App| a.tier_picks(TASKS.len()).map(|p| p.map(|(m, _)| m.key.clone()));
         let before = picks(&a);
@@ -6775,7 +6775,7 @@ mod tests {
         press(&mut a, "d");
         assert_eq!(
             menu(&a)[..3],
-            [("FrontierCode · Epoch AI", 2), ("CursorBench · Epoch AI", 2), ("DeepSWE · Epoch AI", 0)],
+            [("FrontierSWE · Epoch AI", 2), ("CursorBench · Epoch AI", 2), ("DeepSWE · Epoch AI", 0)],
             "the task's score first, then each benchmark with the models it scored"
         );
         // The entry already shown changes nothing: a bound typed for the column stays.
@@ -6795,7 +6795,7 @@ mod tests {
         a.bounds.push((a.col, 1e9, f64::MAX));
         press(&mut a, "d");
         let entries =
-            |shown| [("FrontierCode · Epoch AI", shown), ("CursorBench · Epoch AI", 2), ("DeepSWE · Epoch AI", 0)];
+            |shown| [("FrontierSWE · Epoch AI", shown), ("CursorBench · Epoch AI", 2), ("DeepSWE · Epoch AI", 0)];
         assert_eq!(menu(&a)[..3], entries(0));
         // Choosing one shows it again, and no other is picked.
         press(&mut a, "j ");
@@ -7797,7 +7797,7 @@ mod tests {
         assert!(COLS.iter().all(|c| !c.about().is_empty()));
         let about = |id| base_col_about(TEXT + COLS.iter().position(|c| c.id == id).unwrap());
         // No word on a blank cell.
-        assert_eq!(about("coding"), "FrontierCode, % of coding tasks solved");
+        assert_eq!(about("coding"), "FrontierSWE, % scored on long coding tasks");
         assert_eq!(about("eci"), "Epoch AI's overall index");
     }
 
@@ -8026,7 +8026,7 @@ mod tests {
         let mut a = app();
         let mut data = std::mem::take(&mut a.data);
         for (m, s) in data.models.iter_mut().zip([0.5, 0.9, 0.9, 0.7]) {
-            m.scores.insert("FrontierSWE".into(), s);
+            m.scores.insert("CursorBench".into(), s);
         }
         a.set_data(data);
         let front = |a: &App| {
@@ -8034,16 +8034,16 @@ mod tests {
         };
         assert_eq!(front(&a).len(), 2, "mini and gpt55 by the task's score");
         let col = TEXT + COLS.iter().position(|c| c.id == "coding").unwrap();
-        let i = col_benches(col).unwrap().1.iter().position(|&b| b == "FrontierSWE").unwrap();
+        let i = col_benches(col).unwrap().1.iter().position(|&b| b == "CursorBench").unwrap();
         a.pick_bench(col, i + 1);
         a.rebuild();
         let want = [("mini".to_string(), 70.0), ("opus5".to_string(), 90.0)];
-        assert_eq!(front(&a), want, "gpt55 is beaten on FrontierSWE for less, opus5 has no coding score but this one");
+        assert_eq!(front(&a), want, "gpt55 is beaten on CursorBench for less, opus5 has no coding score but this one");
         // Kept for the CLI and the next start, which ranks the same.
         assert!(a.take_bounds_changed(), "to be saved");
-        assert_eq!(a.store.bench.get("coding").map(String::as_str), Some("FrontierSWE"));
+        assert_eq!(a.store.bench.get("coding").map(String::as_str), Some("CursorBench"));
         let b = App::new(a.data.clone(), a.store.clone());
-        assert_eq!((b.col_bench(col), front(&b)), (Some("FrontierSWE"), want.to_vec()));
+        assert_eq!((b.col_bench(col), front(&b)), (Some("CursorBench"), want.to_vec()));
         a.pick_bench(col, 0);
         a.rebuild();
         assert_eq!(front(&a).len(), 2, "back to the task's score");
@@ -8179,7 +8179,7 @@ mod tests {
         let mut data = std::mem::take(&mut a.data);
         let llama = &mut data.models[2];
         (llama.offers[0].input, llama.offers[0].output) = (0.1, 0.1);
-        llama.scores.insert("FrontierCode".into(), 60.0 / 100.0);
+        llama.scores.insert("FrontierSWE".into(), 60.0 / 100.0);
         a.store.toggle_marked("llama4");
         a.set_data(data);
         assert!(shown(&a).contains(&"llama4".into()), "{:?}", shown(&a));
@@ -8849,14 +8849,14 @@ mod tests {
         press(&mut a, "d");
         let Input::Choose { kind: Kind::Bench, items, list, .. } = &a.input else { panic!("{:?}", a.input) };
         assert!(items.iter().all(|i| matches!(i.1, Effect::Bench(c, _) if c == ECI + 1)), "coding's alone");
-        assert!(items[0].0.starts_with("FrontierCode") && items[0].0.contains("· Coding"), "{items:?}");
+        assert!(items[0].0.starts_with("FrontierSWE") && items[0].0.contains("· Coding"), "{items:?}");
         assert_eq!(list.sel, 0, "on the task's own score");
-        press(&mut a, "/frontierswe");
+        press(&mut a, "/cursorbench");
         code(&mut a, KeyCode::Enter);
         code(&mut a, KeyCode::Enter);
         assert!(a.view == View::Recommend && a.input == Input::None, "{}", a.status);
         assert_eq!(a.col, col, "the table's cursor stays");
-        assert_eq!(a.task_bench(crate::fit::task("coding").unwrap()), Some("FrontierSWE"));
+        assert_eq!(a.task_bench(crate::fit::task("coding").unwrap()), Some("CursorBench"));
         a.mouse(Mouse::Model(Stop::Menu(2, 0)));
         let Input::Choose { kind: Kind::Bench, items, .. } = &a.input else { panic!("{:?}", a.input) };
         assert!(matches!(items[0].1, Effect::Bench(c, None) if c == ECI + 2), "a click on agentic's ▾");
@@ -8886,13 +8886,13 @@ mod tests {
         let Input::Choose { kind: Kind::Bench, items, .. } = &a.input else { panic!("{:?}", a.input) };
         assert!(matches!(&items[0].1, Effect::TaskBench(t, None) if t == "debugging"), "none first");
         assert!(a.ticked(&items[0].1), "and ticked");
-        let at = items.iter().position(|(_, e)| matches!(e, Effect::TaskBench(_, Some("FrontierCode")))).unwrap();
-        assert!(items[at].0.starts_with("FrontierCode · Epoch AI · Coding"), "{}", items[at].0);
+        let at = items.iter().position(|(_, e)| matches!(e, Effect::TaskBench(_, Some("FrontierSWE")))).unwrap();
+        assert!(items[at].0.starts_with("FrontierSWE · Epoch AI · Coding"), "{}", items[at].0);
         if let Input::Choose { list, .. } = &mut a.input {
             list.sel = at;
         }
         assert_eq!(code(&mut a, KeyCode::Enter), Some(Effect::Save));
-        assert_eq!((a.store.task_bench("debugging"), a.name_marked(TASKS.len())), (Some("FrontierCode"), Some(true)));
+        assert_eq!((a.store.task_bench("debugging"), a.name_marked(TASKS.len())), (Some("FrontierSWE"), Some(true)));
         let keys = |a: &App| a.tier_picks(TASKS.len()).map(|p| p.map(|(m, _)| m.key.clone()));
         let merit = [None, Some("mini".into()), Some("mini".into()), Some("gpt55".into())];
         assert_eq!(keys(&a), merit, "on merit, as coding's");

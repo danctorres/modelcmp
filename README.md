@@ -111,7 +111,7 @@ modelcmp get gemma-3-4b-it                 # download a model and run it on your
 ### How recommendations work
 
 Recommendations come from each task's Pareto frontier of price and score. Coding is the model's
-FrontierCode score and Agentic its Arena agent score, each the same measure for every model.
+FrontierSWE score and Agentic its Arena agent score, each the same measure for every model.
 Overall is Epoch AI's ECI. A model with no score for a task is never
 recommended for it, but you can still make it your favorite.
 

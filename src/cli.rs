@@ -100,7 +100,7 @@ struct ModelOut<'a> {
     pages: Option<BTreeMap<&'static str, String>>,
     /// Epoch Capabilities Index, as Epoch publishes it
     eci: Option<f64>,
-    /// Task -> its score as the table shows it (ECI, FrontierCode's percent, Arena's), or a
+    /// Task -> its score as the table shows it (ECI, FrontierSWE's percent, Arena's), or a
     /// benchmark's 0..100 score when one is picked in the task's column
     tasks: BTreeMap<&'static str, f64>,
     /// Net improvement in real agent sessions, in percent, from arena.ai's Agent leaderboard
@@ -1403,7 +1403,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        m.scores.insert("FrontierCode".into(), coding / 100.0);
+        m.scores.insert("FrontierSWE".into(), coding / 100.0);
         m
     }
 
@@ -1819,13 +1819,13 @@ mod tests {
         let mut data =
             Data { models: vec![model("gpt55", 90.0, 10.0), model("mini", 60.0, 1.0)], ..Default::default() };
         for (m, s) in data.models.iter_mut().zip([0.5, 0.7]) {
-            m.scores.insert("FrontierSWE".into(), s);
+            m.scores.insert("CursorBench".into(), s);
         }
         let mut store = Store::default();
-        store.bench.insert("coding".into(), "FrontierSWE".into());
+        store.bench.insert("coding".into(), "CursorBench".into());
         let o = ListOpts { sort: COLS.iter().position(|c| c.id == "coding"), all: true, ..Default::default() };
         let keys = matched(&data, &store, &o, None).ok().unwrap().0.iter().map(|m| m.key.clone()).collect::<Vec<_>>();
-        assert_eq!(keys, ["mini", "gpt55"], "mini scores 70 on FrontierSWE, gpt55 50");
+        assert_eq!(keys, ["mini", "gpt55"], "mini scores 70 on CursorBench, gpt55 50");
     }
 
     #[test]
@@ -2010,19 +2010,19 @@ mod tests {
         let mut data =
             Data { models: vec![model("gpt55", 90.0, 10.0), model("mini", 60.0, 1.0)], ..Default::default() };
         for (m, s) in data.models.iter_mut().zip([0.5, 0.7]) {
-            m.scores.insert("FrontierSWE".into(), s);
+            m.scores.insert("CursorBench".into(), s);
         }
         data.models[0].scores.insert("LMCA".into(), 0.6);
         data.models[1].scores.insert("LMCA".into(), 0.8);
         let mut store = Store::default();
         let coding = |s: &Store| recommend_json(&data, s).into_iter().find(|t| t["name"] == "coding").unwrap();
-        assert_eq!(coding(&store)["benchmarks"], serde_json::json!(["FrontierCode"]), "none picked, what ranks it");
-        store.bench.insert("coding".into(), "FrontierSWE".into());
+        assert_eq!(coding(&store)["benchmarks"], serde_json::json!(["FrontierSWE"]), "none picked, what ranks it");
+        store.bench.insert("coding".into(), "CursorBench".into());
         let t = coding(&store);
-        assert_eq!(t["benchmarks"], serde_json::json!(["FrontierSWE"]));
+        assert_eq!(t["benchmarks"], serde_json::json!(["CursorBench"]));
         let tiers = serde_json::json!({"free": null, "low": "mini", "mid": "mini", "high": "mini"});
-        assert_eq!(t["tiers"], tiers, "mini beats gpt55 on FrontierSWE for less");
-        assert_eq!(t["frontier"][0]["score"], 70.0, "scored on FrontierSWE");
+        assert_eq!(t["tiers"], tiers, "mini beats gpt55 on CursorBench for less");
+        assert_eq!(t["frontier"][0]["score"], 70.0, "scored on CursorBench");
         // ECI's pick ranks overall, its task.
         store.bench.insert("eci".into(), "LMCA".into());
         let overall = recommend_json(&data, &store).into_iter().find(|t| t["name"] == "overall").unwrap();
@@ -2031,10 +2031,10 @@ mod tests {
         store.bench.remove("eci");
         // A bound typed on the column is on the benchmark too.
         store.bounds = vec![crate::store::Bound { col: "coding".into(), min: Some(65.0), max: None }];
-        store.bench.insert("coding".into(), "FrontierSWE".into());
-        assert_eq!(crate::view::bounds_said(&store).collect::<Vec<_>>(), ["FrontierSWE≥65"]);
+        store.bench.insert("coding".into(), "CursorBench".into());
+        assert_eq!(crate::view::bounds_said(&store).collect::<Vec<_>>(), ["CursorBench≥65"]);
         let out = data.models.iter().map(|m| excluded(m, &store, false)).collect::<Vec<_>>();
-        assert_eq!(out, [true, false], "gpt55 scores 50 on FrontierSWE, 90 on coding");
+        assert_eq!(out, [true, false], "gpt55 scores 50 on CursorBench, 90 on coding");
         // One no dropdown lists with the source in use ranks nothing, and its bound bounds nothing:
         // not the task's score, which it was not typed for.
         store.bench.insert("coding".into(), "nope".into());
@@ -2051,11 +2051,11 @@ mod tests {
     #[test]
     fn model_json_tasks_follow_a_benchmark_picked_in_the_tui() {
         let mut m = model("mini", 60.0, 1.0);
-        m.scores.insert("FrontierSWE".into(), 0.7);
+        m.scores.insert("CursorBench".into(), 0.7);
         let mut store = Store::default();
-        store.bench.insert("coding".into(), "FrontierSWE".into());
+        store.bench.insert("coding".into(), "CursorBench".into());
         let json = serde_json::to_value(out(&m, &store, false, false)).unwrap();
-        assert_eq!(json["tasks"]["coding"], 70.0, "FrontierSWE, not the coding score of 60");
+        assert_eq!(json["tasks"]["coding"], 70.0, "CursorBench, not the coding score of 60");
     }
 
     /// A task of your own with a benchmark is in a built-in task's shape, ranked by it.
@@ -2066,10 +2066,10 @@ mod tests {
         let models = vec![model("gpt55", 90.0, 10.0), model("mini", 60.0, 1.0), dud];
         let data = Data { models, ..Default::default() };
         let mut store = Store::default();
-        store.set_task_bench("debugging", Some("FrontierCode"));
+        store.set_task_bench("debugging", Some("FrontierSWE"));
         assert!(store.tasks_for_agents().contains(&"debugging"), "agents see it with no model given");
         let own = recommend_json(&data, &store).pop().unwrap();
-        assert_eq!((&own["name"], &own["benchmarks"]), (&"debugging".into(), &serde_json::json!(["FrontierCode"])));
+        assert_eq!((&own["name"], &own["benchmarks"]), (&"debugging".into(), &serde_json::json!(["FrontierSWE"])));
         let tiers = serde_json::json!({"free": null, "low": "mini", "mid": "mini", "high": "gpt55"});
         assert_eq!(own["tiers"], tiers, "picked on merit, as coding's");
         let first = &own["frontier"][0];

@@ -7193,7 +7193,7 @@ mod tests {
         // The recommend panel: the task name and the favorite's ★ in the task's colour, the model in its price level's.
         let mut data = std::mem::take(&mut a.data);
         for (m, pct) in data.models.iter_mut().zip([90.0, 60.0]) {
-            m.scores.insert("FrontierCode".into(), pct / 100.0);
+            m.scores.insert("FrontierSWE".into(), pct / 100.0);
         }
         a.set_data(data);
         let lines = recommend(&a, 200, &mut vec![]).0;
@@ -7553,7 +7553,7 @@ mod tests {
         let offer = |p: f64| Offer { input: p, output: p, ..Default::default() };
         let mk = |n: &str, coding: f64, p: f64| Model {
             name: n.into(),
-            scores: [("FrontierCode".to_string(), coding / 100.0)].into(),
+            scores: [("FrontierSWE".to_string(), coding / 100.0)].into(),
             offers: vec![offer(p)],
             ..Default::default()
         };
@@ -8588,7 +8588,7 @@ mod tests {
         let text: Vec<String> =
             detail(&m, &a.store, a.any_available(), (None, None)).1.iter().map(ToString::to_string).collect();
         assert!(text.iter().any(|l| l == "  country:    USA"), "{text:?}");
-        m.scores.insert("FrontierCode".into(), 50.0 / 100.0);
+        m.scores.insert("FrontierSWE".into(), 50.0 / 100.0);
         let lines = detail(&m, &a.store, a.any_available(), (None, None)).1;
         let coding = lines.iter().flat_map(|l| &l.spans).find(|s| s.content == "coding").expect("a coding fit line");
         assert_eq!(coding.style.fg, Some(task_color("coding")), "a task's name is in its colour");
