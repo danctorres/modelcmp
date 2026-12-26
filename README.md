@@ -21,10 +21,10 @@
 `modelcmp` picks the AI model for each of your agents, by benchmarks and price.
 
 - **You** get a TUI to compare models, set your favorites and see the recommended ones for each task.
-- **Your agents** get a CLI and a skill, so an orchestrator picks a model for each subtask by itself,
-  your favorite or the recommended one for its price tier, and hands the subtask to a cheaper model in
-  another harness, or to a local one, say from `Opus 5.5` in `Claude Code` to `GLM-5.3` in `pi` or to
-  `Qwen3.8 27B` in `ollama`.
+- **Your agents** get a CLI and a skill, so an orchestrator picks a model for each subtask by itself:
+  your favorite, or the recommended one for its price tier. It can hand the subtask to a cheaper model
+  in another harness, or to a local one. For example, `Opus 5.5` in `Claude Code` can hand work to
+  `GLM-5.3` in `pi` or to `Qwen3.8 27B` in `ollama`.
 
 [![Stop picking AI models by hand](https://github.com/user-attachments/assets/e4dbc8b8-f1b7-4b9c-85af-2196eed4a782)](https://www.youtube.com/watch?v=JN2O32m3spE)
 
@@ -46,7 +46,7 @@ It works with:
 
 ## Install
 
-Linux and macOS are supported.
+`modelcmp` runs on Linux and macOS.
 
 With Homebrew:
 
@@ -60,7 +60,7 @@ With Cargo, which builds it and needs Rust 1.89 or later:
 cargo install --locked --git https://github.com/danctorres/modelcmp
 ```
 
-Or download a binary from the [releases](https://github.com/danctorres/modelcmp/releases) page.
+Or download a binary from the [releases page](https://github.com/danctorres/modelcmp/releases).
 
 The TUI says when a newer version is out, and `UU` upgrades to it.
 
@@ -80,7 +80,7 @@ npx skills add https://github.com/danctorres/modelcmp/releases/latest/download/S
 modelcmp   # start the TUI
 ```
 
-Navigate with vim keys, the arrow keys or the mouse. `R` recommends, `/` filters, `space` selects
+Move with vim keys, the arrow keys or the mouse. `R` recommends, `/` filters, `space` selects
 models and `C` compares them. `enter` shows everything about a model, `f` makes it your favorite
 for a task and `x` starts it in a harness, or downloads and runs a local one. `?` lists every key,
 and `qq` quits.
@@ -93,7 +93,7 @@ In recommend, `h` `l` move along a tier's line, and `enter` changes its price ca
 its harness. To add a task of your own, pick `+ new task` there or in the grid `f` opens on a model.
 
 To get a local model, press `a` to list every model, then `x` on one and pick its
-`download and run` entry. Via shows how big each download is.
+`download and run` entry. The Via column shows how big each download is.
 Models on your machine show as free.
 
 ### CLI
@@ -111,7 +111,7 @@ modelcmp get gemma-3-4b-it                 # download a model and run it on your
 ### How recommendations work
 
 Recommendations come from each task's Pareto frontier of price and score. Coding is the model's
-FrontierSWE score and Agentic its Arena agent score, each the same measure for every model.
+FrontierSWE score and Agentic is its Arena agent score, each the same measure for every model.
 Overall is Epoch AI's ECI. A model with no score for a task is never
 recommended for it, but you can still make it your favorite.
 
@@ -123,8 +123,8 @@ up last in recommend, ranked by a benchmark you pick or made of your favorites a
 ## For agents
 
 The [skill](skills/modelcmp/SKILL.md), set up in [Install](#install), lets an orchestrator agent run a
-multi-agent workflow without being told which models to use: it picks a model for each subtask, hands
-the subtask to it and has another model review the work.
+multi-agent workflow without being told which models to use. It picks a model for each subtask, hands
+the subtask to that model and has another model review the work.
 
 ![An agent using the modelcmp skill to pick a model for a deadlock fix and a different one for the review](https://github.com/user-attachments/assets/19fb06aa-d46c-4184-9a6d-ea315ba61973)
 
@@ -145,7 +145,7 @@ None needs an API key. Data is cached for 24 hours.
 ## More
 
 - [KEYS.md](KEYS.md): every key and mouse action in the TUI.
-- [REFERENCE.md](REFERENCE.md): detailed information about the TUI and CLI.
+- [REFERENCE.md](REFERENCE.md): the columns, scores, commands, files and JSON fields.
 - `modelcmp --help`: available options.
 
 ## License
