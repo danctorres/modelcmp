@@ -79,8 +79,8 @@ pub const MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 /// How old a cache without Arena's scores, or some of Epoch's, may be when they did not come
 /// (`Data::arena_missed`, `Data::missed`): tried again long before `MAX_AGE`.
 const RETRY: Duration = Duration::from_secs(3600);
-/// How old a stale cache a command still answers from, with its refresh behind (`refresh_behind`).
-/// Past it the command waits, as where nothing outlives a command no refresh behind ever ends.
+/// Past this age a command waits for the refresh instead of answering from the cache: a sandbox that
+/// kills background processes would otherwise never get new data.
 const MAX_BEHIND: Duration = Duration::from_secs(48 * 3600);
 /// Bumped when the cached fields change meaning, so an older cache refreshes.
 /// 2: `Offer::unpriced`, where a missing price used to read as free. 3: `Model::aa`.
@@ -1002,7 +1002,6 @@ impl Data {
         self.fetched > now() || self.format != FORMAT || self.benches != crate::fit::task_benches()
     }
 
-    /// Whether a command answers from it, stale, rather than wait for a refresh.
     fn answers_stale(&self) -> bool {
         self.age() <= MAX_BEHIND && !self.unfit()
     }
