@@ -1,0 +1,437 @@
+/// The scores: Epoch's zip, Cognition's page of FrontierCode and OpenRouter's speed runs.
+namespace modelcmp.epoch
+
+/// Why a refresh cannot use what a site sent.
+pub struct Problem { why: str }
+
+/// A CSV file with a header row.
+pub struct Table {
+    heads: Vec<str> = []
+    rows: Vec<Vec<str>> = []
+}
+
+/// Where the column `name` is: the last one of that name.
+pub fn Table.find(t: Table, name: str) -> Option<u64> {
+    let at: Option<u64> = .None
+    for i in 0..t.heads.len() { if t.heads[i] == name { at = .Some(i) } }
+    at
+}
+
+/// A column that must be there: an upstream schema change must fail the refresh (and leave the
+/// cache alone), never panic.
+fn Table.need(t: Table, name: str) -> u64 fails { Problem } {
+    let .Some(i) = t.find(name) else { fail Problem { why: "epoch csv: missing column '$name'" } }
+    i
+}
+
+fn fields(rec: csv.OwnedRecord) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for i in 0..rec.len() {
+        let .Ok(s) = try std.text.from_utf8_slice(rec.field(i)) else { return .None }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+/// The rows of `data`, without the ones that are no text or not as long as the header. None when
+/// there is no header, and what was read when the rest is no CSV.
+pub fn table(data: [u8]) -> Option<Table> {
+    let c = csv.Cursor.new(0, 1)
+    let o = csv.Options.rfc4180()
+    let rec = csv.OwnedRecord.new()
+    let t = Table {}
+    let headed = false
+    loop {
+        let .Ok(next) = try c.next_record(data, o, mut rec) else { break }
+        if next.is_none() { break }
+        let .Some(row) = fields(rec) else {
+            if headed { continue }
+            return .None
+        }
+        if !headed {
+            t.heads = row
+            headed = true
+        } else if row.len() == t.heads.len() {
+            t.rows.push(row)
+        }
+    }
+    if headed { .Some(t) } else { .None }
+}
+
+/// A finite number: "nan" and "inf" are none.
+fn number(s: str) -> Option<f64> {
+    let .Ok(x) = try std.num.parse_f64(s) else { return .None }
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+/// A model as Epoch groups its releases.
+pub struct Group {
+    /// `norm` of its name.
+    key: str
+    name: str
+    /// The Epoch Capabilities Index.
+    eci: Option<f64> = .None
+    /// Benchmark -> its best score.
+    scores: std.BTreeMap<str, f64> = std.BTreeMap.new()
+    /// The model ids Epoch benchmarked, which say what release its scores are of: those the scores
+    /// are of, else those of any result. Empty when it has none.
+    versions: std.BTreeSet<str> = std.BTreeSet.new()
+}
+
+/// Epoch's models, as the merge joins them to models.dev's. A group is named by its place in
+/// `groups`.
+pub struct Scores {
+    /// By key, in its order once parsed, so that merge results are deterministic.
+    groups: Vec<Group> = []
+    at: std.Map<str, u64> = std.Map.new()
+    /// "Gemini 2.5 Pro (Jun 2025)" is reachable as "gemini25pro"; newest dated version wins.
+    alias: std.Map<str, u64> = std.Map.new()
+    /// Epoch's model ids, for a model it names otherwise: `grok-4.3` is "Grok 4.3 Beta". Apart
+    /// from `alias`, as an id only finds the scores: it does not choose which row keeps its key.
+    ids: std.Map<str, u64> = std.Map.new()
+    /// Group key -> organization.
+    org: std.Map<str, str> = std.Map.new()
+    /// Developer (`orgs.dev_key`) -> its country.
+    country: std.Map<str, str> = std.Map.new()
+    /// The task benchmarks no row scored.
+    missed: Vec<str> = []
+}
+
+/// The group a models.dev key joins: its own, or the one it is an alias of.
+pub fn Scores.group(ep: Scores, key: str) -> Option<u64> {
+    let own = ep.at.get_cloned(key)
+    if own.is_some() { own } else { ep.alias.get_cloned(key) }
+}
+
+/// Epoch's benchmark names too long for a column's dropdown, and what modelcmp calls them. Its
+/// FrontierCode is the version before the one Cognition's page has.
+fn short_name(bench: str) -> str {
+    if bench == "FrontierMath-Tiers-1-3-v2-Private" { return "FrontierMath T1-3" }
+    if bench == "FrontierMath-Tier-4-v2-Private" { return "FrontierMath T4" }
+    if bench == "FrontierCode" { return "FrontierCode 1.1" }
+    bench.clone()
+}
+
+struct Unfitted { bench: str, file: str, col: str }
+
+/// Benchmarks outside Epoch's index, whose rows its zip has though its metadata names no file.
+/// With no curve they are in no ECI, but in a dropdown.
+const UNFITTED: [Unfitted; 4] = [
+    Unfitted { bench: "CursorBench", file: "cursorbench_external.csv", col: "Score" },
+    Unfitted { bench: "DeepSWE", file: "deepswe_external.csv", col: "Pass@1" },
+    Unfitted { bench: "ALE-Bench", file: "ale_bench_external.csv", col: "Performance" },
+    Unfitted { bench: "Blueprint-Bench 2", file: "blueprint_bench_2_external.csv", col: "Score" },
+]
+
+fn unzip(z: zip.Archive, name: str) -> Option<Table> {
+    let .Ok(b) = try z.bytes(name, limits()) else { return .None }
+    table(b)
+}
+
+fn limits() -> zip.Options {
+    zip.Options { max_entry_bytes: 209_715_200, max_inflated_bytes: 838_860_800, max_inflate_bytes: 209_715_200 }
+}
+
+/// A model id without the setting it ends in, `grok-4.3` of `grok-4.3_high`. What follows a `_` is
+/// a setting only at the end, as a word or a budget: `InternVL2_5-78B` is whole.
+fn base(version: str) -> str {
+    let v = modelcmp.names.slug(version)
+    let .Ok(p) = try std.text.rsplit_once(v, "_") else { return v }
+    let s = p.after.clone()
+    if s.is_empty() { return v }
+    let word = true
+    for i in 0..s.len() { if !std.text.is_ascii_lower(s.byte(i)) { word = false } }
+    let budget = s.len() > 1 && s.ends_with("k") && modelcmp.names.all_digits(s[..s.len() - 1])
+    if word || budget { p.before.clone() } else { v }
+}
+
+/// Whether an id says it is another kind of model than its group: Epoch files `gpt-5-chat` under
+/// "GPT-5" and `Qwen2.5-VL-72B-Instruct` under "Qwen2.5-72B".
+// ponytail: the two words seen; a list of the words an id may add, if more turn up.
+fn other_kind(version: str, group: str) -> bool {
+    let v = modelcmp.names.words(version)
+    let g = modelcmp.names.words(group)
+    for w in ["chat", "vl"] { if modelcmp.names.among(v, w) && !modelcmp.names.among(g, w) { return true } }
+    false
+}
+
+/// How well a group stands for a name several have: one with an index wins, then one scored on a
+/// task, then (`bare`) the one filed under the bare id, then the newer.
+struct Rank { eci: bool, scored: bool, bare: bool, date: str }
+
+fn above(a: Rank, b: Rank) -> bool {
+    if a.eci != b.eci { return a.eci }
+    if a.scored != b.scored { return a.scored }
+    if a.bare != b.bare { return a.bare }
+    a.date > b.date
+}
+
+/// A group an id reaches, and whether the id was cut of a setting (`base`).
+struct Reach { group: u64, cut: bool, rank: Rank }
+
+/// The place of the group `name`, made when there is none.
+fn place(mut ep: Scores, name: str) -> u64 {
+    let key = modelcmp.text.norm(name)
+    if ep.at.get_cloned(key) is .Some(i) { return i }
+    let i = ep.groups.len()
+    ep.groups.push(Group { key: key.clone(), name: name.clone() })
+    ep.at.insert(key, i)
+    i
+}
+
+pub fn parse(bytes: [u8]) -> Scores fails { Problem } {
+    let z = zip.Archive.from_bytes_with(bytes, limits()) catch { e => fail Problem { why: "epoch zip: $e" } }
+    let .Some(meta) = unzip(z, "model_metadata.csv") else { fail Problem { why: "epoch zip: missing model_metadata.csv" } }
+    let ep = Scores {}
+    let dates: std.Map<str, str> = std.Map.new()
+    let version_group: std.Map<str, str> = std.Map.new()
+    // The groups Epoch files the bare id under: `gemini-2.5-flash` is "Gemini 2.5 Flash (Jun 2025)".
+    let bare: std.Set<str> = std.Set.new()
+    let version_at = meta.need("model_version")?
+    let group_at = meta.need("model_group")?
+    let date_at = meta.need("date")?
+    let org_at = meta.find("organization")
+    let country_at = meta.find("country")
+    for r in meta.rows {
+        let version = r[version_at].clone()
+        let group = r[group_at].clone()
+        if version.is_empty() || group.is_empty() { continue }
+        let key = modelcmp.text.norm(group)
+        if modelcmp.text.norm(modelcmp.names.slug(version)) == modelcmp.text.norm(modelcmp.names.clean_name(group)) { bare.insert(key.clone()) }
+        dates.insert(key.clone(), r[date_at].clone())
+        version_group.insert(version, group)
+        let .Some(oa) = org_at else { continue }
+        let org = r[oa].clone()
+        if org.is_empty() { continue }
+        if !ep.org.contains(key) { ep.org.insert(key, org.clone()) }
+        // A model of several countries is of several organizations, and does not say which is whose.
+        let .Some(ca) = country_at else { continue }
+        let country = r[ca].clone()
+        if country.is_empty() || country.contains(",") { continue }
+        // An organization with no name left is no developer: a model with none takes no country.
+        for o in org.split(",") {
+            let k = modelcmp.orgs.dev_key(modelcmp.orgs.short_org(o))
+            if !k.is_empty() && !ep.country.contains(k) { ep.country.insert(k, modelcmp.orgs.short_country(country)) }
+        }
+    }
+
+    // The benchmarks Epoch's ECI is fit to, by their long names: those with a curve, a difficulty
+    // and a slope.
+    let curves: std.Set<str> = std.Set.new()
+    if unzip(z, "epoch_capabilities_index/edi_scores.csv") is .Some(t) {
+        if t.find("edi") is .Some(edi) {
+            if t.find("estimated_slope_scaled") is .Some(slope) {
+                let name = t.need("benchmark_name")?
+                for r in t.rows {
+                    if (try std.num.parse_f64(r[edi])).is_ok() && (try std.num.parse_f64(r[slope])).is_ok() { curves.insert(r[name].clone()) }
+                }
+            }
+        }
+    }
+    // Group key -> the ids of results that score nothing.
+    let unscored: std.Map<str, Vec<str>> = std.Map.new()
+    let .Some(benches) = unzip(z, "benchmark_metadata.csv") else { fail Problem { why: "epoch zip: missing benchmark_metadata.csv" } }
+    let file_at = benches.need("source_file")?
+    let score_at = benches.need("score_column")?
+    let bench_at = benches.need("benchmark")?
+    let in_eci_at = benches.need("in_eci")?
+    let scale_at = benches.need("scale")?
+    for b in benches.rows {
+        let file = b[file_at].clone()
+        let col = b[score_at].clone()
+        let long = b[bench_at].clone()
+        let unfitted = false
+        for u in UNFITTED {
+            if u.bench != long { continue }
+            unfitted = true
+            file = u.file.clone()
+            col = u.col.clone()
+        }
+        if !unfitted && (file.is_empty() || col.is_empty() || b[in_eci_at] != "True") { continue }
+        let scale = number(b[scale_at]) ?? 1.0
+        // One in the index but with no curve, as SuperGLUE, scores nothing.
+        let scores = unfitted || curves.contains(long)
+        let bench = short_name(long)
+        let .Some(t) = unzip(z, file) else { continue }
+        let .Some(va) = t.find("Model version") else { continue }
+        let .Some(sa) = t.find(col) else { continue }
+        for r in t.rows {
+            // A row without a version is no model's: together they would be one that outscores most.
+            let v = r[va].clone()
+            if v.is_empty() { continue }
+            let text = r[sa].clone()
+            while text.ends_with("%") { text = text[..text.len() - 1].clone() }
+            let .Some(s) = number(text) else { continue }
+            let name = version_group.get_cloned(v) ?? modelcmp.text.before_first(v, "_")
+            // Any benchmark result may give the model a page on Epoch, only one with a curve or
+            // `UNFITTED` scores it.
+            let g = place(mut ep, name)
+            if !scores {
+                unscored.push_entry(ep.groups[g].key.clone(), v)
+                continue
+            }
+            ep.groups[g].versions.insert(v)
+            let best = ep.groups[g].scores.get_cloned(bench) ?? 0.0
+            ep.groups[g].scores.insert(bench.clone(), best.max(s * scale))
+        }
+    }
+    for i in 0..ep.groups.len() {
+        if !ep.groups[i].versions.is_empty() { continue }
+        for v in unscored.get_cloned(ep.groups[i].key) ?? [] { ep.groups[i].versions.insert(v.clone()) }
+    }
+    for b in modelcmp.fit.task_benches() {
+        let scored = false
+        for g in ep.groups { if g.scores.contains(b) { scored = true } }
+        if !scored { ep.missed.push(b.clone()) }
+    }
+    if unzip(z, "epoch_capabilities_index/eci_scores.csv") is .Some(t) {
+        let eci_at = t.need("eci")?
+        let model_at = t.need("Model")?
+        for r in t.rows {
+            let .Some(eci) = number(r[eci_at]) else { continue }
+            let g = place(mut ep, r[model_at])
+            let key = ep.groups[g].key.clone()
+            if !dates.contains(key) { dates.insert(key.clone(), if t.find("date") is .Some(d) { r[d].clone() } else { "" }) }
+            if t.find("Organization") is .Some(o) {
+                if !r[o].is_empty() && !ep.org.contains(key) { ep.org.insert(key, r[o].clone()) }
+            }
+            ep.groups[g].eci = .Some(eci)
+        }
+    }
+    let some = false
+    for g in ep.groups { if g.eci.is_some() || !g.scores.is_empty() { some = true } }
+    if !some { fail Problem { why: "epoch zip: no benchmark data found" } }
+
+    ep.groups.sort_by({ a, b => a.key.cmp(b.key) })
+    for i in 0..ep.groups.len() { ep.at.insert(ep.groups[i].key.clone(), i) }
+    let ranks: Vec<Rank> = []
+    for g in ep.groups {
+        ranks.push(Rank { eci: g.eci.is_some(), scored: !g.scores.is_empty(), bare: bare.contains(g.key), date: dates.get_cloned(g.key) ?? "" })
+    }
+    // On ties the first in key order keeps the name. A newer one with no index yet is scored on
+    // little, and would leave the row out of what is recommended.
+    for i in 0..ep.groups.len() {
+        let short = modelcmp.text.norm(modelcmp.names.clean_name(ep.groups[i].name))
+        if short == ep.groups[i].key { continue }
+        let better = if ep.alias.get_cloned(short) is .Some(j) { above(ranks[i], ranks[j]) } else { true }
+        if better { ep.alias.insert(short, i) }
+    }
+    // A model's id reaches its group too, where the names differ: `grok-4.3_high` is "Grok 4.3
+    // Beta" and `gemini-3-pro-preview` "Gemini 3 Pro". The id without a setting first, then the
+    // group `alias` would keep, then in order; one without a digit ("deepseek-chat") is whichever
+    // release it points to, and none.
+    let reached: std.Map<str, Reach> = std.Map.new()
+    for e in version_group.entries() {
+        let .Some(g) = ep.at.get_cloned(modelcmp.text.norm(e.1)) else { continue }
+        let id = modelcmp.text.norm(base(e.0))
+        if !modelcmp.names.has_digit(id) || other_kind(e.0, e.1) { continue }
+        let mine = Reach { group: g, cut: base(e.0) != modelcmp.names.slug(e.0), rank: ranks[g].clone() }
+        mine.rank.bare = false
+        let better = if reached.get_view(id) is .Some(r) { sooner(mine, r) } else { true }
+        if better { reached.insert(id, mine) }
+    }
+    reached.for_each({ id, r => ep.ids.insert(id.clone(), r.group) })
+    ep
+}
+
+/// Whether an id is `a`'s before it is `b`'s. Groups are in key order.
+fn sooner(a: Reach, b: Reach) -> bool {
+    if a.cut != b.cut { return b.cut }
+    if above(a.rank, b.rank) { return true }
+    !above(b.rank, a.rank) && a.group < b.group
+}
+
+/// A model as Cognition names it, "Opus 5.6", and its score from 0 to 1.
+pub struct Coded { name: str, score: f64 }
+
+/// The texts of each cell of `row`: the name, then its reasoning setting.
+fn cells(row: str, tag: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let parts = row.split(tag)
+    for i in 1..parts.len() {
+        let texts: Vec<str> = []
+        for t in parts[i].split("<") {
+            if !t.contains(">") { continue }
+            let text = modelcmp.text.after_last(t, ">").trim()
+            if !text.is_empty() { texts.push(text.clone()) }
+        }
+        out.push(texts)
+    }
+    out
+}
+
+/// FrontierCode's leaderboard in Cognition's `page`: each model with the score of its best
+/// reasoning setting. None when the page has no such table.
+// ponytail: splits the one table on its tags, no HTML parser. A page drawn otherwise gives no
+// row, which the refresh warns of and the daily CI check fails on.
+pub fn frontiercode(page: str) -> Vec<Coded> {
+    let out: Vec<Coded> = []
+    let after = modelcmp.text.after_first(page, "<table")
+    if !after.contains("</table>") { return out }
+    let table = modelcmp.text.before_first(after, "</table>")
+    let name_at: Option<u64> = .None
+    let score_at: Option<u64> = .None
+    let heads = cells(modelcmp.text.before_first(table, "<tbody"), "<th ")
+    for i in 0..heads.len() {
+        if heads[i].is_empty() { continue }
+        if heads[i][0] == "Model" && name_at.is_none() { name_at = .Some(i) }
+        if heads[i][0] == "Score" && score_at.is_none() { score_at = .Some(i) }
+    }
+    let .Some(n) = name_at else { return out }
+    let .Some(s) = score_at else { return out }
+    let rows = modelcmp.text.after_first(table, "<tbody").split("<tr")
+    for i in 1..rows.len() {
+        let c = cells(rows[i], "<td")
+        if n >= c.len() || s >= c.len() || c[n].is_empty() || c[s].is_empty() || !c[s][0].ends_with("%") { continue }
+        let .Some(pct) = number(c[s][0][..c[s][0].len() - 1]) else { continue }
+        let score = pct / 100.0
+        if score >= 0.0 && score <= 1.0 { out.push(Coded { name: c[n][0].clone(), score }) }
+    }
+    out
+}
+
+/// The median of `xs`, none of an empty list.
+fn median(mut xs: Vec<f64>) -> Option<f64> {
+    if xs.is_empty() { return .None }
+    xs.sort()
+    let n = xs.len()
+    if n % 2 == 1 { .Some(xs[n / 2]) } else { .Some((xs[n / 2 - 1] + xs[n / 2]) / 2.0) }
+}
+
+struct Runs { speeds: Vec<f64> = [], auto: Option<f64> = .None }
+
+/// The output tokens a second of OpenRouter's GPQA diamond runs by model slug, from its benchmark
+/// leaderboard `data`: the tokens a task took over its duration, end to end, the median over the
+/// providers that ran it, or the auto-routing row's when no provider has one. Not its accuracy:
+/// GPQA is too easy for today's best models to tell them apart. Nor its tau-bench rows.
+pub fn speeds(data: [u8]) -> std.Map<str, f64> {
+    let out: std.Map<str, f64> = std.Map.new()
+    let .Some(t) = table(data) else { return out }
+    let .Some(bench) = t.find("benchmark") else { return out }
+    let .Some(slug) = t.find("model_slug") else { return out }
+    let .Some(provider) = t.find("provider_name") else { return out }
+    let .Some(accuracy) = t.find("accuracy") else { return out }
+    let at: std.Map<str, u64> = std.Map.new()
+    let runs: Vec<Runs> = []
+    for r in t.rows {
+        // A row with no accuracy is no run.
+        if r[bench] != "gpqa_diamond" || r[slug].is_empty() || number(r[accuracy]).is_none() { continue }
+        let tps: Option<f64> = .None
+        if t.find("avg_output_tokens_per_task") is .Some(ta) {
+            if t.find("avg_duration_per_task_ms") is .Some(ma) {
+                if number(r[ta]) is .Some(tokens) {
+                    if number(r[ma]) is .Some(ms) { if ms > 0.0 { tps = .Some(tokens / (ms / 1000.0)) } }
+                }
+            }
+        }
+        let i = at.ensure(r[slug].clone(), runs.len())
+        let run = at.values_view()[i]
+        if run == runs.len() { runs.push(Runs {}) }
+        if r[provider] == "auto-routing" { runs[run].auto = tps } else if tps is .Some(x) { runs[run].speeds.push(x) }
+    }
+    for e in at.entries() {
+        let tps = if runs[e.1].speeds.is_empty() { runs[e.1].auto } else { median(mut runs[e.1].speeds) }
+        if tps is .Some(x) { out.insert(e.0.clone(), x) }
+    }
+    out
+}

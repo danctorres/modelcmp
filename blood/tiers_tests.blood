@@ -1,0 +1,14 @@
+namespace modelcmp.tiers
+
+test "levels and caps" {
+    assert level(0.0) == 0
+    assert level(0.5) == 1
+    assert level(2.01) == 3
+    assert level(99.0) == 5
+    assert level_label(0) == "free"
+    assert level_label(1) == "≤$$0.5"
+    assert level_label(4) == "≤$$15"
+    assert level_label(5) == ">$$15"
+    assert capped("low") && capped("mid")
+    assert !capped("free") && !capped("high") && !capped("x")
+}

@@ -1,0 +1,46 @@
+/// How numbers and ages are written, in the CLI and the TUI alike.
+namespace modelcmp.fmt
+
+/// `x` with as many decimals as it needs, `2` and `0.5`, as Rust's `{}` writes it.
+pub fn plain(x: f64) -> str {
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, x)
+    s
+}
+
+/// `x` to `decimals`, a half to even. A negative that rounds to 0 keeps its sign, as Rust's does.
+pub fn fixed(x: f64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, decimals)
+}
+
+pub fn money(x: f64) -> str {
+    if x == 0.0 { return "free" }
+    // Under a cent is not free: a cache read at 0.0036.
+    let decimals: u64 = if x < 0.01 { 3 } else if x < 1.0 { 2 } else if x < 10.0 { 1 } else { 0 }
+    fixed(x, decimals)
+}
+
+/// How long ago the data was fetched: `5m`, `3h`, `2d`.
+pub fn age(secs: u64) -> str {
+    if secs < 3600 { "${secs / 60}m" } else if secs < 172_800 { "${secs / 3600}h" } else { "${secs / 86_400}d" }
+}
+
+pub fn ctx(n: u64) -> str {
+    if n == 0 { return "-" }
+    if n >= 1_000_000 { return "${plain((n.to_f64() / 1.0e6 * 10.0).round() / 10.0)}M" }
+    if n >= 1000 { "${n / 1000}k" } else { "$n" }
+}
+
+pub fn score(x: Option<f64>) -> str {
+    match x {
+        .Some(v) => fixed(v, 0),
+        .None => "-",
+    }
+}
+
+/// An Arena score, "+8.7" or "-1.2", and "0.0" with no sign.
+pub fn signed(v: f64) -> str {
+    if v == 0.0 { return "0.0" }
+    let s = fixed(v, 1)
+    if v > 0.0 { "+$s" } else { s }
+}

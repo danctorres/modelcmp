@@ -1,0 +1,148 @@
+namespace modelcmp.model
+
+fn mk(key: str, mine: bool) -> Model { Model { key: key.clone(), available: mine } }
+
+fn at(provider: str, price: f64, mine: bool) -> Offer {
+    Offer { provider: provider.clone(), input: price, output: price, available: mine }
+}
+
+fn sells(provider: str, id: str) -> Offer { Offer { provider: provider.clone(), id: id.clone() } }
+
+/// The key found, or how many candidates there were.
+fn found(models: Vec<Model>, q: str) -> str {
+    match find(models, q) {
+        .Ok(i) => models[i].key.clone(),
+        .Err(v) => "${v.len()} candidates",
+    }
+}
+
+fn payer(m: Model, cached: f64) -> str {
+    match m.price(cached) { .Some(i) => m.offers[i].provider.clone(), .None => "" }
+}
+
+test "find prefers the shortest" {
+    let granite = Model { key: "granite40micro", offers: [sells("openrouter", "ibm-granite/granite-4.0-h-micro")] }
+    let d: Vec<Model> = [mk("claudeopus45thinking", false), mk("claudeopus45", false), mk("gpt55", false), move granite]
+    assert found(d, "opus-4.5") == "claudeopus45"
+    assert found(d, "GPT 5.5") == "gpt55"
+    assert found(d, "granite-4.0-h-micro") == "granite40micro"
+    assert found(d, "openrouter/ibm-granite/granite-4.0-h-micro") == "granite40micro"
+    assert found(d, "ibm-granite/granite-4.0-h-micro") == "granite40micro"
+    assert found(d, "nope") == "0 candidates"
+    assert found(d, "--") == "0 candidates"
+    assert found([mk("claudesonnet55", false), mk("claudesonnet5", false)], "sonnet-5") == "claudesonnet5"
+    // A version is whole: 5 is not 5.5.
+    assert found([mk("claudesonnet55", false)], "sonnet-5") == "0 candidates"
+    assert found([mk("claudesonnet55", false)], "sonnet") == "claudesonnet55"
+}
+
+test "find goes by yours first" {
+    let d: Vec<Model> = [mk("claudesonnet4", false), mk("claudesonnet45", false), mk("claudesonnet5", true), mk("claudesonnet5thinking", true)]
+    assert found(d, "sonnet") == "claudesonnet5"
+    assert found(d, "sonnet4") == "claudesonnet4"
+    assert found(d, "claudesonnet45") == "claudesonnet45"
+    assert found([mk("claudeopus5", true), mk("claudefable5", true)], "claude") == "2 candidates"
+}
+
+test "find by the name shown and by pi's provider" {
+    let gpt = Model { key: "gpt55", name: "GPT-5.5 (Apr 2026)", offers: [sells("openai", "gpt-5.5")] }
+    let d: Vec<Model> = [move gpt]
+    assert found(d, "GPT-5.5 (Apr 2026)") == "gpt55"
+    assert found(d, "openai-codex/gpt-5.5") == "gpt55"
+}
+
+test "a whole provider id names its model before another provider's bare id" {
+    let pro = Model { key: "gemini31pro", available: true, offers: [sells("nano-gpt", "google/gemini-3.1-pro-preview-customtools")] }
+    let tools = Model { key: "gemini31propreviewcustomtools", offers: [sells("google", "gemini-3.1-pro-preview-customtools")] }
+    let d: Vec<Model> = [move pro, move tools]
+    assert found(d, "google/gemini-3.1-pro-preview-customtools") == "gemini31propreviewcustomtools"
+    assert found(d, "nano-gpt/google/gemini-3.1-pro-preview-customtools") == "gemini31pro"
+}
+
+test "find reads a plus" {
+    let d: Vec<Model> = [Model { key: "commandr", name: "Cmd R+", offers: [sells("cohere", "cohere/Command-R+")] }]
+    assert found(d, "command-r+") == "commandr"
+    assert found(d, "COHERE/cohere/command-r+") == "commandr"
+    assert found(d, "cmd r+") == "commandr"
+    assert found(d, "cohere/command") == "0 candidates"
+}
+
+test "price prefers available then list" {
+    let m = Model { offers: [at("a", 5.0, false), at("b", 5.0, false), at("c", 1.0, false)] }
+    assert payer(m, AGENT_CACHED) == "a"
+    m.offers[1].available = true
+    m.offers.push(at("d", 4.0, true))
+    assert payer(m, AGENT_CACHED) == "d"
+    // Tied counts: the cheaper price wins, whatever the offer order.
+    assert payer(Model { offers: [at("x", 9.0, false), at("y", 2.0, false)] }, AGENT_CACHED) == "y"
+}
+
+test "cached input is billed at the cache price" {
+    let cached = Offer { provider: "c", input: 5.0, output: 25.0, cache_read: .Some(0.5), available: true }
+    let plain = Offer { provider: "p", input: 4.0, output: 20.0, available: true }
+    assert (cached.blended(0.9) - 6.9625).abs() < 1.0e-9
+    assert plain.blended(0.9) == 8.0
+    let m = Model { offers: [move plain, move cached] }
+    assert payer(m, 0.9) == "c"
+    assert payer(m, 0.0) == "p"
+}
+
+test "an unknown price is not free" {
+    let unknown = Offer { provider: "u", unpriced: true, available: true }
+    let free = Offer { provider: "f", available: true }
+    let one = Model { offers: [unknown.clone()] }
+    assert payer(one, 0.9) == "u"
+    assert one.cost(0.9).is_none() && one.quoted(0.9).is_none()
+    let two = Model { offers: [unknown.clone(), free.clone()] }
+    assert payer(two, 0.9) == "f"
+    assert two.cost(0.9) == .Some(0.0)
+    let paid = Offer { provider: "p", input: 1.0, output: 3.0, available: true }
+    assert payer(Model { offers: [move paid, move free] }, 0.9) == "f"
+    let listed = Model { offers: [move unknown, at("a", 5.0, false), at("b", 5.0, false), at("c", 1.0, false)] }
+    assert payer(listed, 0.9) == "u"
+    assert listed.cost(0.9) == .Some(5.0)
+    assert listed.quoted(0.9) == .Some((1, true))
+}
+
+test "a harness runs the cloud offer before your machine's copy" {
+    let here = Offer { provider: "ollama", via: ["opencode"], local: true }
+    let cloud = Offer { provider: "cloud", via: ["opencode"], input: 1.0, available: true }
+    let m = Model { offers: [move here, move cloud] }
+    assert m.offer_via("opencode", 0.9) == .Some(1)
+    assert m.offer_via("pi", 0.9).is_none()
+}
+
+fn local(provider: str, id: str) -> Model {
+    Model { offers: [Offer { provider: provider.clone(), id: id.clone(), local: true }] }
+}
+
+test "links to each site that has the model" {
+    let m = Model { openrouter: .Some("anthropic/claude-opus-5.5"), md: .Some("anthropic/claude-opus-5-5"), epoch: .Some("claude-opus-5-5"), aa: .Some("claude-opus-5-5") }
+    assert m.links() == [
+        Link { site: "models.dev", url: "https://models.dev/models/anthropic/claude-opus-5-5/" },
+        Link { site: "epoch.ai", url: "https://epoch.ai/models/claude-opus-5-5" },
+        Link { site: "artificialanalysis.ai", url: "https://artificialanalysis.ai/models/claude-opus-5-5" },
+        Link { site: "openrouter.ai", url: "https://openrouter.ai/anthropic/claude-opus-5.5" },
+    ]
+    assert Model {}.links().is_empty()
+    let ranked = Model { arena: .Some(8.7), hf: .Some("a/b") }.links()
+    assert ranked[1] == Link { site: "arena.ai", url: "https://arena.ai/leaderboard/agent" }
+}
+
+test "the repo a local copy was pulled from" {
+    assert local(LLAMA, "unsloth/Qwen3.5-4B-GGUF:Q4_K_M").hf_repo() == .Some("unsloth/Qwen3.5-4B-GGUF")
+    assert local(OLLAMA, "hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M").hf_repo() == .Some("unsloth/Qwen3.5-4B-GGUF")
+    assert local(OLLAMA, "qwen3.5:4b").hf_repo().is_none()
+    assert local(OLLAMA, "someone/qwen3.5:4b").hf_repo().is_none()
+    assert local(LLAMA, "models/qwen.gguf").hf_repo().is_none()
+    let own = local(LLAMA, "models/gemma-3-4b-it-Q4_K_M.gguf")
+    own.offers.push(sells("huggingface", "google/gemma-3-4b-it"))
+    assert own.hf_repo() == .Some("google/gemma-3-4b-it")
+}
+
+test "the page of the price you'd pay" {
+    let m = Model { md: .Some("anthropic/claude-opus-5-5"), offers: [at("anthropic", 5.0, true), at("302ai", 1.0, true)] }
+    assert m.price_page(0.9) == .Some("https://models.dev/models/anthropic/claude-opus-5-5/")
+    m.md = .None
+    assert m.price_page(0.9) == .Some("https://models.dev/providers/302ai/")
+}

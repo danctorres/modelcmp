@@ -1,0 +1,455 @@
+/// Pick the right AI model for each agent: the arguments, and the command each runs.
+namespace modelcmp
+
+const VERSION: str = "0.8.0"
+
+/// A name out of a list the arguments take, which `--help` and an error say.
+fn one_of(texts: Vec<str>, from_: Vec<str>) -> str fails { cli.ValueError } {
+    let t = texts[texts.len() - 1].clone()
+    if from_.contains(t) { t } else { fail cli.ValueError { text: t, expected: "one of ${std.text.join(from_, ", ")}" } }
+}
+
+/// `--tier`.
+pub struct TierName { name: str }
+
+impl cli.Value for TierName {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { TierName { name: one_of(texts, tier_names(false))? } }
+    fn choices() -> Vec<str> { tier_names(false) }
+}
+
+/// `modelcmp tier`'s, one whose cap is yours to set.
+pub struct CappedTier { name: str }
+
+impl cli.Value for CappedTier {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { CappedTier { name: one_of(texts, tier_names(true))? } }
+    fn choices() -> Vec<str> { tier_names(true) }
+}
+
+fn tier_names(capped: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in modelcmp.tiers.TIERS { if t.capped || !capped { out.push(t.name.clone()) } }
+    out
+}
+
+/// `--sort`: an index into `cols.COLS`.
+pub struct Column { at: u64 }
+
+impl cli.Value for Column {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { Column { at: modelcmp.cols.by_id(one_of(texts, col_ids())?) ?? 0 } }
+    fn choices() -> Vec<str> { col_ids() }
+}
+
+fn col_ids() -> Vec<str> {
+    let out: Vec<str> = []
+    for c in modelcmp.cols.COLS { out.push(c.id.clone()) }
+    out
+}
+
+/// A task's name (`store.task_name`).
+pub struct TaskName { name: str }
+
+impl cli.Value for TaskName {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        let t = texts[texts.len() - 1].clone()
+        match modelcmp.store.task_name(t) {
+            .Ok(name) => TaskName { name: name.clone() },
+            .Err(e) => fail cli.ValueError { text: t, detail: e.clone() },
+        }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// `--min`: `coding=60`.
+pub struct AtLeast { limit: modelcmp.commands.Limit }
+
+impl cli.Value for AtLeast {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { AtLeast { limit: bound(texts[texts.len() - 1], false)? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// `--max`: `price=2`.
+pub struct AtMost { limit: modelcmp.commands.Limit }
+
+impl cli.Value for AtMost {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { AtMost { limit: bound(texts[texts.len() - 1], true)? } }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// `coding=60` for --min and --max.
+fn bound(s: str, max: bool) -> modelcmp.commands.Limit fails { cli.ValueError } {
+    let ids = std.text.join(col_ids(), ", ")
+    if !s.contains("=") { fail cli.ValueError { text: s.clone(), detail: "expected column=value, e.g. coding=60, columns: $ids" } }
+    let id = modelcmp.text.before_first(s, "=")
+    let v = modelcmp.text.after_first(s, "=")
+    let .Some(col) = modelcmp.cols.by_id(id) else { fail cli.ValueError { text: s.clone(), detail: "no column '$id', columns: $ids" } }
+    let .Some(x) = modelcmp.cols.read(col, v, max) else { fail cli.ValueError { text: s.clone(), detail: "'$v' is not a valid value for $id" } }
+    modelcmp.commands.Limit { col, lo: if max { std.f64.NEG_INFINITY } else { x }, hi: if max { x } else { std.f64.INFINITY } }
+}
+
+@derive(cli.Command)
+@cli.Command(
+    name: "modelcmp",
+    about: "Pick the right AI model for each agent: prices from models.dev and benchmarks from Epoch AI, for the models you can already use. Those are the models opencode, pi and omp list, Anthropic's for claude, OpenAI's for codex, Google's for gemini, the ones your Copilot plan includes, and the ones ollama and llama-cli have on your machine. The Via column shows which harness has each model. Run without a command for the interactive TUI.",
+    version: "modelcmp 0.8.0",
+    after_help: "Data: models.dev (prices), Epoch AI (benchmarks, CC-BY), OpenRouter (speed, CC BY 4.0), Arena (agent, chat and WebDev leaderboards, CC-BY). Cached for 24h.",
+)
+pub enum Cmd {
+    @cli.Command(root: true)
+    Tui,
+    @cli.Command(help: "List the models you have access to (every model with --all), filtered, sorted or ranked for a task", alias: "ls")
+    List {
+        @cli.Command(help: "The best model at each price level for a task (overall, coding, agentic, vision), cheapest first: each row costs more and scores higher than the one before (`R` then `enter` on a task in the TUI). Excluded models are left out. A task of your own (see `fav`) lists the favorites you gave it", short: "t", conflicts: "sort")
+        task: Option<TaskName>,
+        @cli.Command(help: "Print one model from the task's list: your favorite for the tier, if it costs no more than the tier's cap. Otherwise the best model the tier allows: free = only free models, low = up to $$2 per 1M tokens, mid = up to $$5 (`modelcmp tier` changes these), high = any price. It fails when no model fits the tier. When that model is not your favorite, a model your machine runs replaces it if it scores higher, since it runs for free. A task of your own gives the tier's favorite", require: "task")
+        tier: Option<TierName>,
+        @cli.Command(help: "Sort by a column, best first: cheapest, or highest score (`s` in the TUI)", short: "s")
+        sort: Option<Column>,
+        @cli.Command(help: "Keep models at or above a value, e.g. --min coding=60. It takes the columns --sort takes. ctx is in thousands of tokens (or in tokens from 10000 up) and release is a date (2026-06). Repeatable. It replaces a `>` bound set in the TUI on the same column")
+        min: Vec<AtLeast>,
+        @cli.Command(help: "Keep models at or below a value, e.g. --max price=2. A release date includes its whole month or year. Repeatable. It replaces a `<` bound set in the TUI on the same column, and --max price also replaces the Price level picked there")
+        max: Vec<AtMost>,
+        @cli.Command(help: "Include models you have no access to", short: "a")
+        all: bool,
+        @cli.Command(help: "Only the selected models, your shortlist (`S` in the TUI)", short: "m", alias: "marked")
+        selected: bool,
+        @cli.Command(help: "Only these developers or countries, e.g. --dev anthropic --dev china. It replaces what is picked in the TUI's Dev dropdown (`d`)")
+        dev: Vec<str>,
+        @cli.Command(help: "Only models you have through these harnesses (opencode, pi, omp, claude, codex, gemini, copilot, ollama, llama-cli), at the price they charge, which Price, --max price and --tier go by. Repeatable. It replaces what is picked in the TUI's Via dropdown (`d`)")
+        via: Vec<str>,
+        @cli.Command(help: "Max rows, 0 = no limit", short: "n", default: "0")
+        limit: u64,
+        @cli.Command(help: "Machine-readable output")
+        json: bool,
+        @cli.Command(help: "Print only each model's id, one per line. With --via, the id that harness takes, or an error when it does not have the model: `opencode -m $$(modelcmp list --task coding --tier mid --via opencode --id)`. Without --via, the id for the harness --cmd starts on it, else the model's own id", conflicts: "json")
+        id: bool,
+        @cli.Command(help: "Ignore your favorites and print the tier's best model, for when the favorite is on no harness you can start", require: "tier")
+        no_fav: bool,
+        @cli.Command(help: "Leave aside the entries picked in the TUI's Dev, Price and Via dropdowns and the bounds typed there with `>` and `<`, for a script whose answer should not depend on what you last browsed. The entries left out of a dropdown with `e` still hold, as do excluded models")
+        no_picks: bool,
+        @cli.Command(help: "Print only the command that starts a harness on each model, one per line: `$$(modelcmp list --task coding --tier mid --cmd)`. The harness is the one set on the model (`modelcmp harness <harness> <model>`), else your preferred harness, else the model's developer's own (claude for a Claude model), else the harness running modelcmp, as an agent's, else the first one that has the model, out of the --via ones when given. With --tier, only one whose own price fits the tier counts", conflicts: "json id")
+        cmd: bool,
+    },
+    @cli.Command(help: "For agents, in one call: every task with what it is for, and the model for each of its tiers. Each tier (free, low, mid, high) gets one model, with its context size and your note. It is your favorite if that fits the tier's price, else the best model at that price")
+    Pick {
+        @cli.Command(help: "The harness you will start (opencode, pi, omp, claude, codex, gemini, copilot, ollama, llama-cli): prints the ids it takes, picked at the price it charges. A favorite it does not have comes after the tier's pick, with the command that runs it elsewhere. Without --via, prints the command that runs a prompt on each model, on a harness that has it at the tier's price")
+        via: Vec<str>,
+        @cli.Command(help: "Only models at or above a value, favorites included, e.g. --min ctx=600 for a prompt of 600,000 tokens")
+        min: Vec<AtLeast>,
+        @cli.Command(help: "Leave out a model, even a favorite, e.g. one your note rules out for this work. Takes its name or the printed id. Repeatable", value_name: "MODEL")
+        not: Vec<str>,
+        @cli.Command(help: "Only this task, when you have already chosen one", short: "t")
+        task: Option<TaskName>,
+        @cli.Command(help: "Only this tier")
+        tier: Option<TierName>,
+    },
+    @cli.Command(help: "Run a command that `pick` printed, for agents: its stderr (the harness's progress) is hidden, and its last 20 lines are shown if it fails")
+    Quiet {
+        @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true)
+        cmd: Vec<str>,
+    },
+    @cli.Command(help: "Everything about one model")
+    Show {
+        @cli.Command(positional: true)
+        model: str,
+        @cli.Command(help: "The price at every provider, not only the ones you have a harness for", short: "a")
+        all: bool,
+        @cli.Command(help: "Machine-readable output")
+        json: bool,
+    },
+    @cli.Command(help: "Compare models side by side, starting with a verdict: cheapest, and per task the best then each cheaper one worth paying for")
+    Compare {
+        @cli.Command(positional: true)
+        models: Vec<str>,
+        @cli.Command(help: "Machine-readable output")
+        json: bool,
+    },
+    @cli.Command(help: "Open the model's web page (`o` in the TUI)")
+    Open {
+        @cli.Command(positional: true)
+        model: str,
+        @cli.Command(help: "The site: models.dev, epoch.ai, artificialanalysis.ai (or aa), openrouter.ai, huggingface.co (or hf) or arena.ai (its agent leaderboard). A prefix is enough. Without it, the first of these with a page for the model")
+        on: Option<str>,
+    },
+    @cli.Command(help: "Download a copy of the model to your machine and run it there (`x` in the TUI). It runs the copy you already have, or downloads the model's GGUF copy from Hugging Face with `llama-cli -hf` or `ollama run`. When neither is installed, it asks before installing one")
+    Get {
+        @cli.Command(positional: true)
+        model: str,
+        @cli.Command(help: "What runs it: ollama or llama-cli. Without it, the one you have")
+        via: Option<str>,
+        @cli.Command(help: "Wait for enter after an error, which a terminal opened for this would close on", hidden: true)
+        pause: bool,
+    },
+    @cli.Command(help: "Select a model to add it to your shortlist, which `list --selected` shows (space in the TUI)", alias: "mark")
+    Select {
+        @cli.Command(positional: true)
+        model: str,
+        @cli.Command(help: "Deselect it instead")
+        rm: bool,
+    },
+    @cli.Command(help: "Exclude a model you have but cannot use, so --task, pick and recommend leave it out (`e` in the TUI)")
+    Exclude {
+        @cli.Command(positional: true)
+        model: str,
+        @cli.Command(help: "Include it again")
+        rm: bool,
+    },
+    @cli.Command(help: "Show or set a model's note (`i` in the TUI). Agents read it when choosing a model")
+    Note {
+        @cli.Command(positional: true)
+        model: str,
+        @cli.Command(positional: true, conflicts: "rm")
+        text: Option<str>,
+        @cli.Command(help: "Delete the note")
+        rm: bool,
+    },
+    @cli.Command(help: "Show or set your preferred harness, or the harness a model runs on (`P` and `H` in the TUI). One of opencode, pi, omp, claude, codex, gemini, copilot, ollama, llama-cli. `list --cmd`, `list --id` and `pick` run a model on the harness you gave it, else on your preferred harness, else on its developer's own (claude for a Claude model), else on the harness running modelcmp, else on the first that has it. `modelcmp harness claude opus-5.5 sonnet-5` runs those two on claude")
+    Harness {
+        @cli.Command(positional: true)
+        name: Option<str>,
+        @cli.Command(help: "The models to run on it, else it is your preferred harness", positional: true)
+        models: Vec<str>,
+        @cli.Command(help: "Clear your preferred harness, or the harness of the models named")
+        rm: bool,
+    },
+    @cli.Command(help: "Show every tier's price cap, or set the low or mid tier's. A tier picks the best model at or under its cap. By default low is up to $$2 per 1M tokens and mid up to $$5. free takes only free models and high any price")
+    Tier {
+        @cli.Command(positional: true)
+        name: Option<CappedTier>,
+        @cli.Command(help: "The highest price it allows, in $$ per 1M tokens", positional: true, conflicts: "rm", require: "name")
+        usd: Option<f64>,
+        @cli.Command(help: "Reset it to its default", require: "name")
+        rm: bool,
+    },
+    @cli.Command(help: "Show or set the folder of the `.gguf` files you downloaded. llama.cpp runs the models in it, and a refresh lists them. `LLAMA_ARG_MODELS_DIR` is used instead when it is set")
+    ModelsDir {
+        @cli.Command(positional: true, conflicts: "rm")
+        dir: Option<str>,
+        @cli.Command(help: "Clear it")
+        rm: bool,
+    },
+    @cli.Command(help: "Show or set the memory local models run in, in GB: your GPU's, or a Mac's RAM. On the TUI's all and selected tabs, a tier takes the best model your machine can download when it scores higher than the tier's pick. A download fits when it takes at most 80% of this memory, leaving the rest for its context, and a size that does not is grey in Via. When not set, it is the memory of your NVIDIA GPUs, else the RAM")
+    Memory {
+        @cli.Command(positional: true, conflicts: "rm")
+        gb: Option<f64>,
+        @cli.Command(help: "Go back to the memory found on this machine")
+        rm: bool,
+    },
+    @cli.Command(help: "Show or set your favorite model for a tier of a task (`f` in the TUI). It must fit the tier's price. `list --tier` and `pick` choose it, and `recommend` marks it ★. With no task, shows every favorite")
+    Fav {
+        @cli.Command(help: "overall, coding, agentic or vision. Any other name is a task of your own, e.g. debugging, whose only models are the favorites you give it", positional: true)
+        task: Option<TaskName>,
+        @cli.Command(positional: true, conflicts: "rm", require: "task tier")
+        model: Option<str>,
+        @cli.Command(help: "The tier it is the favorite for, e.g. a cheap model for low and a strong one for high", require: "task")
+        tier: Option<TierName>,
+        @cli.Command(help: "Clear the task's favorites, or only the tier's with --tier. A task of your own is deleted with its last favorite, unless it has an --about text or a --bench (\"\" clears either)", require: "task")
+        rm: bool,
+        @cli.Command(help: "Rename a task of your own. Its favorites stay", value_name: "NAME", conflicts: "model tier rm", require: "task")
+        rename: Option<TaskName>,
+        @cli.Command(help: "Describe a task of your own in your words. Agents choose the task by this text, even over a built-in task that also fits. It can create a task before it has a model, but agents only see the task once it has a model or a --bench. \"\" clears it", value_name: "TEXT", conflicts: "rm rename", require: "task")
+        about: Option<str>,
+        @cli.Command(help: "Rank a task of your own by a benchmark, as a built-in task is by its score: each tier then picks the best model at its price, your favorite first. One of the task columns' dropdowns, e.g. \"FrontierMath T4\" (a wrong name lists them). \"\" clears it, back to your favorites alone", value_name: "BENCHMARK", conflicts: "rm rename", require: "task")
+        bench: Option<str>,
+    },
+    @cli.Command(help: "The best model at each price for each task, and when to use each task (`R` in the TUI)")
+    Recommend {
+        @cli.Command(help: "Machine-readable output")
+        json: bool,
+    },
+}
+
+/// The commands that `--refresh` and `--cache` go after too.
+const COMMANDS: [str; 16] = ["list", "pick", "quiet", "show", "compare", "open", "get", "select", "exclude", "note", "harness", "tier", "models-dir", "memory", "fav", "recommend"]
+
+/// What every command takes.
+struct Global { refresh: bool, cache: u64 }
+
+struct Asked { cmd: Cmd, all: Global }
+
+fn parse(args: Vec<str>) -> Asked fails { cli.Usage } {
+    let s = cli.describe<Cmd>("modelcmp")
+    let on: Vec<cli.CmdId> = [cli.ROOT_CMD]
+    for name in COMMANDS { if s.find_child(cli.ROOT_CMD, name) is .Some(c) { on.push(c) } }
+    for c in on {
+        let _ = cli.arg(mut s, c, "refresh", .Flag, cli.Attrs { role: .Flag { long: "refresh" }, help: "Re-download data now instead of using the cache" })
+        let _ = cli.arg(mut s, c, "cache", .Maybe, cli.Attrs { role: .Option { long: "cache", value_name: "PERCENT" }, help: "The percent of input tokens read from the prompt cache, for the Price column: 90 suits an agent session, 0 a one-off prompt (`%` in the TUI) [default: 90]" })
+    }
+    let m = cli.matches(s, args)?
+    let all = Global { refresh: false, cache: 90 }
+    for c in on {
+        if cli.count_hits(m, c, "refresh") > 0 { all.refresh = true }
+        for t in cli.texts(m, c, "cache") {
+            all.cache = std.num.parse_u64(t) ?? 101
+            if all.cache > 100 { fail cli.invalid(m, c, "cache", t, "0 to 100", "") }
+        }
+    }
+    let cmd = cli.Command.decode<Cmd>(m, cli.ROOT_CMD)?
+    let short: Option<str> = match cmd {
+        .Quiet { cmd } => if cmd.is_empty() { .Some("<CMD>...") } else { .None },
+        .Compare { models, .. } => if models.len() < 2 { .Some("<MODELS> <MODELS>...") } else { .None },
+        _ => .None,
+    }
+    if short is .Some(x) { fail cli.refuse("error: the following required arguments were not provided:\n  $x\n\n${cli.usage(m.spec, cli.chosen(m, cli.ROOT_CMD))}\n\nFor more information, try '--help'.") }
+    Asked { cmd, all }
+}
+
+/// One line per warning: a refresh joins its warnings with `refresh.SEP`, which the TUI lists as
+/// bullets. Not the ones in `silenced` (`z` in the TUI).
+fn warn(w: str, silenced: std.BTreeSet<str>) needs { std.sys.Stdio } {
+    let last = w.starts_with(modelcmp.refresh.LAST_REFRESH)
+    let text = if last { w[modelcmp.refresh.LAST_REFRESH.len()..].clone() } else { w.clone() }
+    let from_ = if last { modelcmp.refresh.LAST_REFRESH.clone() } else { "" }
+    for one in text.split(modelcmp.refresh.SEP) {
+        if !silenced.contains(one) { std.sys.Stdio.eprintln("warning: $from_$one") }
+    }
+}
+
+fn failed(e: modelcmp.commands.Exit) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("modelcmp: ${e.msg}")
+    e.code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, http.Client.Redirects(http.RedirectConfig {}) } {
+        try {
+            let a = parse(std.os.args())?
+            run(a)?
+            0
+        } catch {
+            modelcmp.commands.Exit { code, msg } => failed(modelcmp.commands.Exit { code, msg }),
+            u => cli.report(u),
+        }
+    }
+}
+
+/// Whether the command names no model: it neither waits for a download nor fails without one.
+fn bare(cmd: Cmd) -> bool {
+    match cmd {
+        // `--rm` takes every name as a model's.
+        .Harness { name, models, rm } => models.is_empty() && !(rm && name.is_some()),
+        .Tier { .. } | .ModelsDir { .. } | .Memory { .. } | .Quiet { .. } => true,
+        .Fav { rename, .. } => rename.is_some(),
+        _ => false,
+    }
+}
+
+/// Whether the command saves the settings, so it holds their lock from load to save.
+fn saves(cmd: Cmd) -> bool {
+    match cmd {
+        .Select { .. } | .Exclude { .. } | .Note { .. } | .Fav { .. } | .Harness { .. } | .Tier { .. } | .ModelsDir { .. } | .Memory { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether the command prints the one model to use.
+fn picks_one(asked: Cmd) -> bool {
+    match asked {
+        .Pick { .. } => true,
+        .List { tier, id, cmd, .. } => tier.is_some() || id || cmd,
+        _ => false,
+    }
+}
+
+fn run(a: Asked)
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, http.Client, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+    fails { modelcmp.commands.Exit }
+{
+    if a.cmd is .Tui { return modelcmp.shell.run(VERSION, a.all.refresh, a.all.cache.to_f64() / 100.0)? }
+    let at_start = modelcmp.store.load()
+    if at_start.warning is .Some(w) {
+        warn(w, std.BTreeSet.new())
+        // The one model to use, chosen without the exclusions and favorites the file held:
+        // a failure, as the warning is said once and a `$$(...)` shows it to nobody.
+        if picks_one(a.cmd) { fail modelcmp.commands.Exit { msg: "no model picked, as your favorites and exclusions may not apply: see the warning above, then run again" } }
+    }
+    let data = modelcmp.cache.Data {}
+    if !bare(a.cmd) {
+        match modelcmp.refresh.load(a.all.refresh) {
+            .Ok(l) => {
+                if l.warning is .Some(w) { warn(w, at_start.silenced) }
+                data = l.data.clone()
+            }
+            .Err(e) => fail modelcmp.commands.Exit { msg: e.clone() },
+        }
+        if !modelcmp.refresh.any_available(data) { std.sys.Stdio.eprintln("note: ${modelcmp.view.NO_ACCESS}") }
+    }
+    let v = modelcmp.view.View {
+        any: modelcmp.refresh.any_available(data)
+        data
+        store: modelcmp.store.Store {}
+        cached: a.all.cache.to_f64() / 100.0
+        here: modelcmp.harness.machine()
+    }
+    if !saves(a.cmd) {
+        // Loaded after the download, which can take a minute: what the TUI or an agent saved meanwhile is kept.
+        v.store = modelcmp.store.load()
+        return act(a.cmd, mut v)?
+    }
+    let path = modelcmp.store.path()
+    let fd = modelcmp.files.lock(path) catch { e => fail modelcmp.commands.Exit { msg: "cannot lock $path: ${e.kind.message()}" } }
+    v.store = modelcmp.store.load()
+    let done = try act(a.cmd, mut v)
+    std.sys.Fs.close_quiet(move fd)
+    if done is .Err(e) { fail e.clone() }
+}
+
+fn named(t: Option<TierName>) -> Option<str> { if t is .Some(x) { .Some(x.name.clone()) } else { .None } }
+
+fn task_named(t: Option<TaskName>) -> Option<str> { if t is .Some(x) { .Some(x.name.clone()) } else { .None } }
+
+fn act(cmd: Cmd, mut v: modelcmp.view.View)
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, http.Client }
+    fails { modelcmp.commands.Exit }
+{
+    match cmd {
+        .Tui => {}
+        .List { task, tier, sort, min, max, all, selected, dev, via, limit, json, id, no_fav, no_picks, cmd } => {
+            let bounds = min.map({ b => b.limit })
+            for b in max { bounds.push(b.limit) }
+            modelcmp.commands.on_via(mut v, via)
+            modelcmp.commands.list(mut v, modelcmp.commands.ListOpts {
+                task: task_named(task), tier: named(tier), sort: if sort is .Some(c) { .Some(c.at) } else { .None }, bounds, all, selected
+                dev: dev.clone(), via: via.clone(), limit, json, id, cmd, no_fav, no_picks
+            })?
+        }
+        .Pick { via, min, not, task, tier } => {
+            modelcmp.commands.on_via(mut v, via)
+            modelcmp.commands.pick(mut v, modelcmp.commands.ListOpts { task: task_named(task), tier: named(tier), bounds: min.map({ b => b.limit }), via: via.clone() }, not)?
+        }
+        .Quiet { cmd } => modelcmp.commands.quiet(cmd)?,
+        .Show { model, all, json } => modelcmp.commands.show(v, model, json, all)?,
+        .Compare { models, json } => modelcmp.commands.compare(v, models, json)?,
+        .Open { model, on } => modelcmp.commands.open(v, model, on)?,
+        .Get { model, via, pause } => {
+            let done = try modelcmp.commands.get(v, model, via, pause)
+            if done is .Err(e) {
+                if !pause { fail e.clone() }
+                std.sys.Stdio.eprintln("modelcmp: ${e.msg}")
+                std.sys.Stdio.eprintln("press enter to close")
+                let _ = modelcmp.commands.read_line()
+                std.sys.Process.exit(e.code)
+            }
+        }
+        .Select { model, rm } => modelcmp.commands.select(mut v, model, rm)?,
+        .Exclude { model, rm } => modelcmp.commands.exclude(mut v, model, rm)?,
+        .Note { model, text, rm } => modelcmp.commands.note(mut v, model, text, rm)?,
+        .Harness { name, models, rm } => modelcmp.commands.harness(mut v, name, models, rm)?,
+        .Tier { name, usd, rm } => modelcmp.commands.tier(mut v.store, if name is .Some(x) { .Some(x.name.clone()) } else { .None }, usd, rm)?,
+        .ModelsDir { dir, rm } => modelcmp.commands.models_dir(mut v.store, dir, rm)?,
+        .Memory { gb, rm } => {
+            v.memory = modelcmp.local.memory()
+            modelcmp.commands.memory(mut v, gb, rm)?
+        }
+        .Fav { task, model, tier, rm, rename, about, bench } => {
+            if rename is .Some(new) { return modelcmp.commands.rename(mut v.store, task_named(task) ?? "", new.name)? }
+            modelcmp.commands.fav(mut v, modelcmp.commands.FavOpts { task: task_named(task), tier: named(tier), model: model.clone(), rm, about: about.clone(), bench: bench.clone() })?
+        }
+        .Recommend { json } => modelcmp.commands.recommend(v, json)?,
+    }
+}

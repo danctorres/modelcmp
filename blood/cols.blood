@@ -1,0 +1,277 @@
+/// The table's columns: what each shows, what its bounds read, and the benchmark picked in it.
+/// Shared by the CLI and the TUI.
+namespace modelcmp.cols
+
+/// A numeric column. The text columns (model name, developer) come first and are not listed here.
+pub struct Col {
+    name: str
+    /// The column's name on the command line: `--sort`, `--min`, `--max`.
+    id: str
+    /// What the column means, for the top border and `?`.
+    about: str
+    lower_better: bool = false
+    /// Whether one end of its values is the better one: a release date has no best or worst.
+    ranked: bool = true
+    /// It hangs on the price, so a list price shows in it after a `~`.
+    price: bool = false
+}
+
+fn whole(v: f64) -> str { modelcmp.fmt.fixed(v, 0) }
+
+pub fn number(s: str) -> Option<f64> {
+    let .Some(v) = (try std.num.parse_f64(s)).ok() else { return .None }
+    if v.is_nan() { .None } else { .Some(v) }
+}
+
+/// "2026-09-18" as 20260918 and "2026-09" as 20260900, typed with `-` or `.` and with or without
+/// leading zeros; none when it is not a date.
+fn ymd(text: str) -> Option<u64> {
+    let parts = text.replace(".", "-").split("-")
+    if parts.len() > 3 { return .None }
+    let .Some(date) = (try std.num.parse_u64(parts[0])).ok() else { return .None }
+    if date >= 10_000 { return .None }
+    for i in 1..3 {
+        let n: u64 = 0
+        if i < parts.len() {
+            let .Some(typed) = (try std.num.parse_u64(parts[i])).ok() else { return .None }
+            if typed < 1 || typed > (if i == 1 { 12 } else { 31 }) { return .None }
+            n = typed
+        }
+        date = date * 100 + n
+    }
+    .Some(date)
+}
+
+/// "2026-09-18" as 2026.0918: sorted by the day, shown by the month (`month`).
+fn released(m: modelcmp.model.Model) -> Option<f64> {
+    ymd(m.release).map({ move d => d.to_f64() / 1.0e4 })
+}
+
+/// A bound on Released, typed as the column reads: a maximum runs to the end of the year or
+/// the month it names, so `<` `2026-06` keeps June's models.
+fn release_bound(text: str, max: bool) -> Option<f64> {
+    let .Some(d) = ymd(text) else { return .None }
+    let end: u64 = if !max { 0 } else if d / 100 % 100 == 0 { 1231 } else if d % 100 == 0 { 31 } else { 0 }
+    .Some((d + end).to_f64() / 1.0e4)
+}
+
+/// 2026.0918 as "2026-09", and a bound on the year alone, 2026, as "2026".
+pub fn month(v: f64) -> str {
+    let date = (v * 1.0e4).round().to_u64()
+    let m = date / 100 % 100
+    if m == 0 { return "${date / 10_000}" }
+    let zero: str = if m < 10 { "0" } else { "" }
+    "${date / 10_000}-$zero$m"
+}
+
+/// The release, beside Dev, then prices from the offer you'd pay and context, the ECI and
+/// Arena's score, the two overall scores side by side, then the task scores, then the speed.
+pub const COLS: [Col; 10] = [
+    Col { name: "Released", id: "release", about: "release date, year and month", ranked: false },
+    Col { name: "Price", id: "price", about: "USD per 1M tokens, blended", lower_better: true, price: true },
+    Col { name: "$$in", id: "in", about: "USD per 1M input tokens, cheapest available provider", lower_better: true, price: true },
+    Col { name: "$$cache", id: "cache", about: "USD per 1M cached input tokens ($$in when the provider has no discount)", lower_better: true, price: true },
+    Col { name: "$$out", id: "out", about: "USD per 1M output tokens, cheapest available provider", lower_better: true, price: true },
+    Col { name: "Ctx", id: "ctx", about: "context window, in tokens" },
+    Col { name: "ECI", id: "eci", about: "Epoch AI's overall index" },
+    Col { name: "Coding", id: "coding", about: "FrontierCode, % scored for code good enough to merge" },
+    Col { name: "Agentic", id: "agentic", about: "Arena's agent score, %" },
+    Col { name: "Tok/s", id: "tps", about: "output tokens per second, median" },
+]
+
+/// The value of `COLS[i]` for `m`, with the share `cached` of its input tokens read from the cache.
+pub fn get(i: u64, m: modelcmp.model.Model, cached: f64) -> Option<f64> {
+    let id = COLS[i].id
+    if id == "release" { return released(m) }
+    if id == "price" { return m.cost(cached) }
+    if id == "ctx" { return if m.context == 0 { .None } else { .Some(m.context.to_f64() / 1000.0) } }
+    if id == "tps" { return m.tps }
+    if col_task(i) is .Some(t) { return modelcmp.fit.fit(m, modelcmp.fit.TASKS[t]) }
+    let .Some(o) = m.priced_offer(cached) else { return .None }
+    let input = m.offers[o].input
+    if id == "in" { return .Some(input) }
+    if id == "cache" { return .Some(m.offers[o].cache_read.unwrap_or(input)) }
+    .Some(m.offers[o].output)
+}
+
+/// A bound on `COLS[i]` as typed, a maximum when `max`; none when it is not a value of the column.
+pub fn read(i: u64, s: str, max: bool) -> Option<f64> {
+    if COLS[i].id == "release" { return release_bound(s, max) }
+    let .Some(v) = number(s) else { return .None }
+    // Typed in thousands, or in tokens as an agent does: no window is 10M tokens wide.
+    .Some(if COLS[i].id == "ctx" && v >= 10_000.0 { v / 1000.0 } else { v })
+}
+
+/// Text columns before the numbers: 0 is the model name, 1 its developer. `VIA` follows them.
+pub const TEXT: u64 = 2
+/// Column index of the blended price, the frontier's sort.
+pub const PRICE: u64 = 3
+pub const ECI: u64 = 8
+/// Column index of Agentic, Arena's agent score.
+pub const AGENTIC: u64 = 10
+/// Column index of Tok/s, what a run measured: speed.
+pub const MEASURED: u64 = 11
+/// Column index of where you have access.
+pub const VIA: u64 = 12
+/// Column index of your note, the last one.
+pub const NOTES: u64 = 13
+pub const NCOLS: u64 = 14
+/// First column of each group: names and release, price and context, scores, measured, your own.
+pub const GROUPS: [u64; 5] = [0, PRICE, ECI, MEASURED, VIA]
+
+/// Whether `b` is one of `ARENA_BOARDS`, rated and not in percent.
+pub fn arena_board(b: str) -> bool {
+    for s in modelcmp.model.ARENA_BOARDS { if s.name == b { return true } }
+    false
+}
+
+/// Whether `b` is Arena's: its agent score, one of its signals or another of its leaderboards.
+pub fn arena_bench(b: str) -> bool {
+    for s in modelcmp.model.ARENA_MORE { if s == b { return true } }
+    b == modelcmp.model.ARENA_AGENT || arena_board(b)
+}
+
+/// A benchmark's entry in a task column's dropdown: its name and the source that runs it.
+pub fn bench_label(b: str) -> str {
+    let source: str = if b == modelcmp.model.FRONTIERCODE { "Cognition" } else if arena_bench(b) { "Arena" } else { "Epoch AI" }
+    "$b · $source"
+}
+
+/// The index in `COLS` of the column `id` names on the command line.
+pub fn by_id(id: str) -> Option<u64> {
+    for i in 0..COLS.len() { if COLS[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The task, an index in `fit.TASKS`, the column `COLS[c]` scores, when it scores one: ECI is
+/// overall's.
+pub fn col_task(c: u64) -> Option<u64> {
+    if c >= COLS.len() { return .None }
+    modelcmp.fit.task(if COLS[c].id == "eci" { "overall" } else { COLS[c].id })
+}
+
+/// The index in `COLS` of the column of the task `t` of `fit.TASKS`: ECI for overall, none for vision.
+pub fn task_col(t: u64) -> Option<u64> {
+    for c in 0..COLS.len() { if col_task(c) == .Some(t) { return .Some(c) } }
+    .None
+}
+
+/// How `COLS[i]` shows a value with `bench` picked in its dropdown: a task's score as its line
+/// shows it (`fit.tenths`), Arena's agent score and signals signed to a tenth, the other
+/// scores and Arena's ratings whole. After a `~` when it comes from a list price (`listed`).
+pub fn shown(i: u64, v: f64, listed: bool, bench: Option<str>) -> str {
+    let task = col_task(i)
+    if task.is_some() {
+        let r = modelcmp.fit.Ranking { task, bench: bench.clone() }
+        return if modelcmp.fit.tenths(r) { modelcmp.fmt.signed(v) } else { whole(v) }
+    }
+    if COLS[i].id == "release" { return month(v) }
+    if COLS[i].id == "ctx" { return modelcmp.fmt.ctx((v * 1000.0).to_u64()) }
+    if !COLS[i].price { return whole(v) }
+    let s = modelcmp.fmt.money(v)
+    if listed { "~$s" } else { s }
+}
+
+/// The index in `COLS` of the numeric column at cursor index `col`, if it is one.
+pub fn numeric(col: u64) -> Option<u64> {
+    if col >= TEXT && col < VIA { .Some(col - TEXT) } else { .None }
+}
+
+/// The column at cursor index `col` as the settings' `hide` names it. Model always shows.
+pub fn col_id(col: u64) -> str {
+    if col == 1 { return "dev" }
+    if col == VIA { return "via" }
+    if col == NOTES { return "notes" }
+    match numeric(col) { .Some(c) => COLS[c].id.clone(), .None => "" }
+}
+
+/// Whether the column at cursor index `col` shows, and a bound or a pick on it applies: not while
+/// it is in `hide`, left out with `|`, which keeps them for when it is back.
+pub fn applies(col: u64, hide: std.BTreeSet<str>) -> bool { !hide.contains(col_id(col)) }
+
+@derive(Copy, Eq)
+pub struct Sort { col: u64, best_first: bool }
+
+/// The sort the table starts with, and that `c` and leaving a task go back to: Arena's agent
+/// score, best first, or ECI while Agentic is left out (`hide`), or names A-Z with both out.
+pub fn shown_sort(hide: std.BTreeSet<str>) -> Sort {
+    if applies(AGENTIC, hide) { return Sort { col: AGENTIC, best_first: true } }
+    if applies(ECI, hide) { return Sort { col: ECI, best_first: true } }
+    Sort { col: 0, best_first: false }
+}
+
+/// The first shown column of each of `GROUPS`.
+pub fn group_starts(hide: std.BTreeSet<str>) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for i in 0..GROUPS.len() {
+        let end = if i + 1 < GROUPS.len() { GROUPS[i + 1] } else { NCOLS }
+        for c in GROUPS[i]..end {
+            if applies(c, hide) {
+                v.push(c)
+                break
+            }
+        }
+    }
+    v
+}
+
+/// Header of the column at cursor index `col`.
+pub fn col_name(col: u64) -> str {
+    if col == 0 { return "Model" }
+    if col == 1 { return "Dev" }
+    if col == VIA { return "Via" }
+    if col == NOTES { return "Notes" }
+    match numeric(col) { .Some(c) => COLS[c].name.clone(), .None => "" }
+}
+
+/// Whether the column at cursor index `col` is one `fit.benched` has benchmarks for.
+pub fn is_task(col: u64) -> bool { col >= ECI && col <= AGENTIC }
+
+/// Whether the header of the column at cursor index `col` opens a dropdown with `d`.
+pub fn has_menu(col: u64) -> bool { col == 1 || col == PRICE || col == VIA || is_task(col) }
+
+/// What the column at cursor index `col` means.
+pub fn col_about(col: u64, cached: f64) -> str {
+    if col == 0 { return "model name (dimmed if Via is empty)" }
+    if col == 1 { return "company that trained the model" }
+    if col == VIA { return "harnesses listing it (↓ can be downloaded, grey if too big for your memory)" }
+    if col == NOTES { return "your own note on the model" }
+    let .Some(c) = numeric(col) else { return "" }
+    // The share cached is said, as `%` changes it.
+    if col == PRICE { return "${COLS[c].about}, ${whole(cached * 100.0)}% cached, ~ = list price" }
+    COLS[c].about.clone()
+}
+
+/// The benchmark picked in `bench` (column id -> benchmark) for the column at cursor index `col`,
+/// when its dropdown lists it.
+pub fn stored_bench(bench: std.BTreeMap<str, str>, col: u64) -> Option<str> {
+    let id = col_id(col)
+    let .Some(b) = bench.get_cloned(id) else { return .None }
+    let .Some(listed) = modelcmp.fit.benched(id) else { return .None }
+    if listed.more.contains(b) { .Some(b) } else { .None }
+}
+
+/// Whether `bench` has a pick for the column at cursor index `col` that its dropdown no longer
+/// lists, as one Epoch dropped: the bounds typed for it go with it, and are not put on the
+/// column's own value. Not one that is now the column's own benchmark: the column shows it.
+pub fn pick_gone(bench: std.BTreeMap<str, str>, col: u64) -> bool {
+    let id = col_id(col)
+    let .Some(b) = bench.get_cloned(id) else { return false }
+    if modelcmp.fit.benched(id) is .Some(listed) && listed.own == b { return false }
+    stored_bench(bench, col).is_none()
+}
+
+/// What `COLS[at]` shows for `m` with the picks of `bench`: a benchmark picked in its dropdown,
+/// else its own value. Bounds go by it.
+pub fn col_value(m: modelcmp.model.Model, at: u64, bench: std.BTreeMap<str, str>, cached: f64) -> Option<f64> {
+    if stored_bench(bench, TEXT + at) is .Some(b) { return m.picked(b) }
+    get(at, m, cached)
+}
+
+/// Whether `v`, a value of `COLS[at]`, is within a bound from `lo` to `hi`. A score counts as
+/// its cell shows it (`fit.line_rounded`), so a model shown at 64 meets a minimum of 64.
+pub fn meets(at: u64, bench: Option<str>, v: f64, lo: f64, hi: f64) -> bool {
+    let task = col_task(at)
+    let x = if task.is_some() { modelcmp.fit.line_rounded(modelcmp.fit.Ranking { task, bench: bench.clone() }, v) } else { v }
+    x >= lo && x <= hi
+}

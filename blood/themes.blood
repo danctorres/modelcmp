@@ -1,0 +1,111 @@
+/// `t` in the TUI: the terminal's own colours, or one of these palettes in their place.
+namespace modelcmp.themes
+
+/// A theme's colours, as 24-bit numbers. Every one is drawn as text on the background, so each has
+/// to read on it, and what a colour says stays apart from what another says: red, green, `text`
+/// and the muted `ansi[8]` as a worst, a best, a plain and a greyed value, the six task colours from
+/// each other, and every accent from the muted one.
+pub struct Palette {
+    name: str
+    ansi: [u32; 16]
+    text: u32
+    /// Painted under everything, so a dark theme stays dark on a light terminal and the other way round.
+    bg: u32
+    /// The share of the mark colour in a marked row's fill, in percent: 12, but on sepia's cream,
+    /// where that much blue is the grey of the cursor's fill.
+    wash: u32
+    /// Space-separated hex colours, as a table of tables of different lengths is no constant.
+    accents: str
+}
+
+/// The name of the terminal's own colours, the first entry of `t`'s list, before `THEMES`.
+pub const TERMINAL: str = "terminal"
+
+/// The dark ones, then the light ones, then the retro machines. Left out as twins of one that is
+/// in: everforest (nord, the same slate), rose-pine (catppuccin, the same dark plum), paper
+/// (github-light, the same white) and gruvbox-light (sepia, the same cream). A theme's own palette is
+/// only the starting point: a light theme keeps the darker half of a pair and a monochrome one
+/// drifts in hue as it ramps.
+pub const THEMES: [Palette; 18] = [
+    Palette { name: "gruvbox", text: 0xebdbb2, bg: 0x282828, wash: 12,
+        ansi: [0x282828, 0xea6962, 0x98971a, 0xd79921, 0x458588, 0xb16286, 0x689d6a, 0xa89984, 0x928374, 0xfb4934, 0xb8bb26, 0xfabd2f, 0x9ecfe0, 0xd3869b, 0x8ec07c, 0xebdbb2],
+        accents: "fb4934 b8bb26 fabd2f d3869b fe8019 ea6962 98971a d79921 458588 b16286 689d6a d65d0e a89984 7daea3" },
+    Palette { name: "nord", text: 0xd8dee9, bg: 0x2e3440, wash: 12,
+        ansi: [0x3b4252, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x6f9bd6, 0xb48ead, 0x88c0d0, 0xe5e9f0, 0x7b88a1, 0xd08770, 0xc0dba2, 0xf0d399, 0xa3d0e8, 0xc895bf, 0x8fbcbb, 0xeceff4],
+        accents: "bf616a d08770 ebcb8b a3be8c b48ead 88c0d0 81a1c1 e5e9f0 d6c1d2 5fa8a0" },
+    Palette { name: "catppuccin", text: 0xcdd6f4, bg: 0x1e1e2e, wash: 12,
+        ansi: [0x45475a, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xbac2de, 0x7f849c, 0xeba0ac, 0xd0f0a0, 0xfae3c0, 0x74c7ec, 0xf7d0ee, 0xa8e8dd, 0xa6adc8],
+        accents: "f5e0dc f5c2e7 cba6f7 f38ba8 fab387 f9e2af a6e3a1 94e2d5 89b4fa bac2de" },
+    Palette { name: "dracula", text: 0xf8f8f2, bg: 0x282a36, wash: 12,
+        ansi: [0x21222c, 0xff5555, 0x50fa7b, 0xf1fa8c, 0xbd93f9, 0xff79c6, 0x8be9fd, 0xf8f8f2, 0x7f8bb8, 0xff6e6e, 0x8affa6, 0xffffa5, 0xd6acff, 0xff92df, 0xa4ffff, 0xffffff],
+        accents: "ff5555 50fa7b f1fa8c bd93f9 ff79c6 8be9fd ffb86c f8f8f2 6a9fe8 d6acff" },
+    Palette { name: "tokyonight", text: 0xc0caf5, bg: 0x1a1b26, wash: 12,
+        ansi: [0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6, 0x565f89, 0xff7a93, 0xb9f27c, 0xff9e64, 0x2ac3de, 0xc7a9ff, 0x8ddfff, 0xc0caf5],
+        accents: "f7768e 9ece6a e0af68 7aa2f7 bb9af7 7dcfff 2ac3de 73daca c0caf5 ff007c" },
+    Palette { name: "kanagawa", text: 0xdcd7ba, bg: 0x1f1f28, wash: 12,
+        ansi: [0x16161d, 0xc34043, 0x98bb6c, 0xc0a36e, 0x7e9cd8, 0x957fb8, 0x6a9589, 0xc8c093, 0x727169, 0xe82424, 0x76946a, 0xe6c384, 0xa3d4d5, 0x938aa9, 0x7aa89f, 0xdcd7ba],
+        accents: "e46876 98bb6c e6c384 957fb8 ffa066 dcd7ba 7fb4ca c0a36e d27e99 6a9589" },
+    Palette { name: "monokai", text: 0xf8f8f2, bg: 0x272822, wash: 12,
+        ansi: [0x272822, 0xf92672, 0xa6e22e, 0xf4bf75, 0x66d9ef, 0xae81ff, 0xa1efe4, 0xf8f8f2, 0x75715e, 0xff5c9b, 0xc3ee5e, 0xfd971f, 0x8ee7fa, 0xc9a6ff, 0xc4f7f0, 0xf9f8f5],
+        accents: "f92672 a6e22e f4bf75 66d9ef ae81ff a1efe4 fd971f f8f8f2 cc7833 ff5c9b" },
+    Palette { name: "github", text: 0xe6edf3, bg: 0x0d1117, wash: 12,
+        ansi: [0x484f58, 0xff7b72, 0x3fb950, 0xd29922, 0x58a6ff, 0xbc8cff, 0x39c5cf, 0xb1bac4, 0x6e7681, 0xffa198, 0x56d364, 0xe3b341, 0x79c0ff, 0xd2a8ff, 0x56d4dd, 0xf0f6fc],
+        accents: "ff7b72 3fb950 58a6ff bc8cff 39c5cf f0883e db61a2 b1bac4 a5d6ff e3b341" },
+    Palette { name: "solarized", text: 0x93a1a1, bg: 0x002b36, wash: 12,
+        ansi: [0x073642, 0xdc322f, 0x859900, 0xb58900, 0x268bd2, 0xd33682, 0x2aa198, 0xeee8d5, 0x657b83, 0xcb4b16, 0xa4b81c, 0xd4a520, 0x6c9fd8, 0x6c71c4, 0x48c4b8, 0xfdf6e3],
+        accents: "dc322f d33682 6c71c4 268bd2 2aa198 859900 d4a520 48c4b8 93a1a1 6c9fd8" },
+    Palette { name: "synthwave", text: 0xf0eff1, bg: 0x241b2f, wash: 12,
+        ansi: [0x262335, 0xfe4450, 0x72f1b8, 0xfede5d, 0x2de2e6, 0xff7edb, 0x36f9f6, 0xffffff, 0x848bbd, 0xf97e72, 0x9cf7cf, 0xfff08a, 0x6be8ff, 0xffa3e8, 0x8ffcfa, 0xffffff],
+        accents: "ff7edb fede5d f97e72 72f1b8 fe4450 b893ce 2de2e6 6be8ff 9cf7cf ff8b39" },
+    Palette { name: "cyberpunk", text: 0x0abdc6, bg: 0x000b1e, wash: 12,
+        ansi: [0x000b1e, 0xff0055, 0x00ff9c, 0xfcee0c, 0x0abdc6, 0xea00d9, 0x00e8ff, 0xd7d7d5, 0x5a6a8a, 0xff3377, 0x5fffb8, 0xfff35c, 0x3dd8ff, 0xff5cf0, 0x7cf3ff, 0xffffff],
+        accents: "fcee0c ff0055 00ff9c ea00d9 ff8a00 b14aeb 3dd8ff ff5cf0 5fffb8 d7d7d5" },
+    Palette { name: "github-light", text: 0x1f2328, bg: 0xffffff, wash: 12,
+        ansi: [0xffffff, 0xca212d, 0x116329, 0x8f5f00, 0x0550ae, 0x7b4cd3, 0x0f6b5f, 0x6e7781, 0x57606a, 0xa40e26, 0x4d6f00, 0x633c01, 0x0865d3, 0xb53682, 0x1a6e96, 0x1f2328],
+        accents: "ca212d 8f5f00 187834 0865d3 7b4cd3 b53682 197379 953800 6639ba 4d2d00" },
+    Palette { name: "sepia", text: 0x5b4636, bg: 0xf4ecd8, wash: 16,
+        ansi: [0xf4ecd8, 0xa33a2a, 0x2f6a1a, 0x7e5600, 0x2f5f8a, 0x7b4a7a, 0x1f6b55, 0x5b4636, 0x8a7660, 0xaa2e57, 0x5a5c00, 0x8b4513, 0x24506f, 0x8a3a6a, 0x33605c, 0x3b2d22],
+        accents: "a33a2a 7e5600 7b4a7a 376662 5b4636 1f4f8f 4c631f aa2e57 6b4f9e 3b2d22" },
+    Palette { name: "catppuccin-light", text: 0x4c4f69, bg: 0xeff1f5, wash: 12,
+        ansi: [0xeff1f5, 0xc10d34, 0x296e1b, 0x795b00, 0x1957d2, 0x7b33d9, 0x106a6f, 0x6c6f85, 0x7a7d91, 0xae343f, 0x546600, 0xa34207, 0x07669a, 0x9a3c7f, 0x4858b7, 0x4c4f69],
+        accents: "c10d34 a34207 795b00 296e1b 106a6f 1957d2 7b33d9 9a3c7f 4858b7 8b5042" },
+    Palette { name: "amber", text: 0xffb000, bg: 0x1a1000, wash: 12,
+        ansi: [0x1a1000, 0xcc5500, 0xffd966, 0xffcc00, 0xe07b00, 0xff9900, 0xffe8a3, 0xffb000, 0x8f6200, 0xc9a227, 0xff7700, 0xffee99, 0xffe8a3, 0xffb84d, 0xfff8e7, 0xfffbf0],
+        accents: "ffcc00 ffe8a3 ff9900 cc5500 fff3d0 b87333 ff7700 e0c080 ffe066 ffffff" },
+    Palette { name: "phosphor", text: 0x33ff66, bg: 0x0a0f0a, wash: 12,
+        ansi: [0x0a0f0a, 0x00cc44, 0xccffcc, 0x99ffaa, 0x33ccaa, 0x66ff99, 0xccffcc, 0x33ff66, 0x1a7f33, 0x2fbf55, 0x66ff99, 0xccff66, 0xe6ffe6, 0x99ffaa, 0xffffff, 0xffffff],
+        accents: "33ff66 99ffaa ccffcc ccff66 66ff99 2ecc71 00cc44 a0d8a0 ffffff 7fbf8f" },
+    Palette { name: "c64", text: 0xb8b0ff, bg: 0x40318d, wash: 12,
+        ansi: [0x40318d, 0xe8958c, 0xa9ff9f, 0xedf171, 0x9a97ff, 0xd08ad3, 0x75cec8, 0xb8b0ff, 0x9a8fd8, 0xffb3ab, 0xcfffc9, 0xf8fbb0, 0xffffff, 0xe4b3e6, 0xa8e6e2, 0xffffff],
+        accents: "edf171 a9ff9f 75cec8 b2b2b2 ffffff d08ad3 e8958c b8b0ff cfffc9 f8fbb0" },
+    Palette { name: "gameboy", text: 0x0f380f, bg: 0x9bbc0f, wash: 12,
+        ansi: [0x9bbc0f, 0x553311, 0x046800, 0x6b4a00, 0x0d4f3c, 0x3b2d0c, 0x073b26, 0x0f380f, 0x306230, 0x0b2b0b, 0x5c3a10, 0x4a5a10, 0x00355f, 0x46360a, 0x7a2e0e, 0x0b2b0b],
+        accents: "0f380f 5a5a00 3b2d0c 13463a 704214 046800 8a1c00" },
+]
+
+/// The palette of a saved name; none for the terminal's, as an unknown or an empty one is.
+pub fn palette(name: str) -> Option<u64> {
+    for i in 0..THEMES.len() { if THEMES[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The names `t` lists.
+pub fn names() -> Vec<str> {
+    let v: Vec<str> = [TERMINAL.clone()]
+    for t in THEMES { v.push(t.name.clone()) }
+    v
+}
+
+/// The accents of `THEMES[i]`.
+pub fn accents(i: u64) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for w in THEMES[i].accents.split(" ") {
+        let x: u32 = 0
+        for b in 0..w.len() {
+            let c = w.byte(b)
+            x = x * 16 + (if c >= 'a' { c - 'a' + 10 } else { c - '0' }).to_u32()
+        }
+        v.push(x)
+    }
+    v
+}

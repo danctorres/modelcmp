@@ -1,0 +1,58 @@
+/// Files as modelcmp keeps them.
+namespace modelcmp.files
+
+/// What the file at `p` is, through a link to it: `std.sys.Fs.stat` tells of the link itself.
+pub fn stat(p: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))).ok()
+}
+
+/// `p` with its last extension replaced: `user.json` and `lock` is `user.lock`.
+pub fn with_ext(p: str, ext: str) -> str { std.path.with_extension(p, ext) ?? "$p.$ext" }
+
+/// Hold it from reading the file to saving it, so two writers (parallel `modelcmp select`s,
+/// the TUI and an agent) cannot both change the same old copy and drop one's change. The file and
+/// the kind of lock are the Rust version's, which may run beside this one. Closing it lets go.
+pub fn lock(p: str) -> std.os.Fd from {} needs { std.sys.Fs } fails { std.sys.IoError } { locked(p, .Exclusive)? }
+
+fn locked(p: str, how: std.os.FlockMode) -> std.os.Fd from {} needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(p) ?? ".")?
+    let fd = std.sys.Fs.open(with_ext(p, "lock"), .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, how)?
+    fd
+}
+
+/// Whether another process holds the lock of `p` now.
+pub fn is_locked(p: str) -> bool needs { std.sys.Fs } {
+    match try locked(p, .ExclusiveNonBlocking) {
+        .Ok(fd) => {
+            std.sys.Fs.close_quiet(move fd)
+            false
+        }
+        .Err(e) => e.kind is .WouldBlock,
+    }
+}
+
+/// Writes `text` to the file `p` names, through a link to the file it points to, so a dotfiles
+/// repo's copy is the one written: on disk before it takes the name, and with its mode kept.
+pub fn write(p: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(p) ?? ".")?
+    let real = std.sys.Fs.resolve(p) ?? p.clone()
+    std.sys.Fs.write(real, std.bytes.of_str(text))?
+}
+
+/// A file of modelcmp's cache folder.
+pub fn cached(name: str) -> str needs { std.sys.Env } { "${std.sys.cache_dir() ?? "/tmp"}/modelcmp/$name" }
+
+/// The JSON object kept in modelcmp's cache folder from one run to the next, an empty one when
+/// there is none.
+pub fn kept(name: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let v = std.json.Value.parse_bytes(std.sys.Fs.read(cached(name)) ?? []) ?? .Null
+    if v.is_object() { v } else { std.json.object().finish() }
+}
+
+/// Keeps `json` for `kept`. Not being able to is no error: what it holds is asked for again.
+pub fn keep(name: str, json: str) needs { std.sys.Fs, std.sys.Env } { write(cached(name), json) ?? () }
+
+/// Seconds since 1970.
+pub fn now() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000000).to_u64() }

@@ -1,0 +1,374 @@
+/// The harnesses, what each says it can use, and which offers that makes yours.
+namespace modelcmp.harness
+
+/// models.dev's provider for the models GitHub Copilot serves.
+pub const COPILOT: str = "github-copilot"
+
+/// How a harness tells which models it can use.
+@derive(Copy, Eq)
+pub enum Probe {
+    /// A command that prints the `provider/model` ids it has access to, one per line.
+    List
+    /// A command that prints a table with a header row, then provider and model as the first two columns.
+    Table
+    /// A command that prints JSON: `models`, each with its `provider/model` id as `selector`.
+    Json
+    /// A command that prints a table of the models it runs on this machine under a `NAME ...`
+    /// header, the name first (`name_ids`).
+    Names
+    /// A command that prints a numbered list of the models it has downloaded to this machine
+    /// (`cache_ids`), with the files downloaded by hand to its folder.
+    Cache
+    /// No such command: being installed means access to every model of this provider, unless
+    /// the shell line given exits 0, which it does only when sure that it is logged out.
+    Provider
+    /// No such command either, but its CLI lists what the account may use to an Agent Client
+    /// Protocol client (`copilot_enabled`).
+    Copilot
+}
+
+pub struct Harness {
+    name: str
+    probe: Probe
+    /// What it is asked with, its arguments apart by a space, or for `Provider` the shell line.
+    ask: str
+    /// `Provider`'s, as models.dev names it.
+    provider: str
+}
+
+/// Exits 0 when codex is logged out: `login status` says so, and there is no key in
+/// CODEX_API_KEY, which `codex exec` takes, nor a provider of its own, which needs no login.
+const CODEX_OUT: str = r#"[ -z "$CODEX_API_KEY" ] && ! grep -qs model_provider "${CODEX_HOME:-$HOME/.codex}/config.toml" && codex login status 2>&1 | grep -q 'Not logged in'"#
+
+/// Exits 0 when gemini, which has no status command, is logged out: no Google login saved,
+/// which signing out deletes, no other auth type in its settings, and no variable it takes one
+/// from, set or in its `.env` at home. A project's own `.env`, in a folder unknown here, is not seen.
+const GEMINI_OUT: str = r#"h=${GEMINI_CLI_HOME:-$HOME} && [ ! -f "$h/.gemini/oauth_creds.json" ] && ! grep -sE '"selected(Auth)?Type"' "$h/.gemini/settings.json" | grep -qv oauth-personal && [ -z "$GEMINI_API_KEY$GOOGLE_GEMINI_BASE_URL$GOOGLE_GENAI_USE_GCA$GOOGLE_GENAI_USE_VERTEXAI$CLOUD_SHELL$GEMINI_CLI_USE_COMPUTE_ADC$GEMINI_FORCE_ENCRYPTED_FILE_STORAGE" ] && ! grep -qs -e GEMINI_API_KEY -e GOOGLE_GEMINI_BASE_URL -e GOOGLE_GENAI_USE -e CLOUD_SHELL -e COMPUTE_ADC -e FORCE_ENCRYPTED "$h/.gemini/.env" "$h/.env""#
+
+const CLAUDE_OUT: str = r#"claude auth status | grep -q '"loggedIn": false'"#
+
+pub const HARNESSES: [Harness; 9] = [
+    Harness { name: "opencode", probe: .List, ask: "models", provider: "" },
+    Harness { name: "pi", probe: .Table, ask: "--list-models", provider: "" },
+    Harness { name: "omp", probe: .Json, ask: "models --json", provider: "" },
+    Harness { name: "claude", probe: .Provider, ask: CLAUDE_OUT, provider: "anthropic" },
+    Harness { name: "codex", probe: .Provider, ask: CODEX_OUT, provider: "openai" },
+    Harness { name: "gemini", probe: .Provider, ask: GEMINI_OUT, provider: "google" },
+    Harness { name: "copilot", probe: .Copilot, ask: "", provider: "" },
+    Harness { name: "ollama", probe: .Names, ask: "list", provider: "" },
+    Harness { name: "llama-cli", probe: .Cache, ask: "--cache-list", provider: "" },
+]
+
+/// Every name the Via column can show: the harnesses.
+pub fn vias() -> Vec<str> {
+    let out: Vec<str> = []
+    for h in HARNESSES { out.push(h.name.clone()) }
+    out
+}
+
+/// The harnesses that have only their developer's models (claude, codex, gemini): the one of a
+/// model's own developer runs it, before a harness of anyone's models.
+pub fn first_party() -> Vec<str> {
+    let out: Vec<str> = []
+    for h in HARNESSES { if h.probe == .Provider { out.push(h.name.clone()) } }
+    out
+}
+
+// ---------- what they print ----------
+
+/// The `provider/model` ids of a table under a `provider model ...` header, as `pi --list-models`
+/// prints; `None` without that header. Only lines with as many columns as the header are rows.
+pub fn table_ids(out: str) -> Option<Vec<str>> {
+    let cols: u64 = 0
+    let ids: Vec<str> = []
+    for l in out.lines() {
+        let f = std.text.split_whitespace(l)
+        if cols > 0 {
+            if f.len() == cols { ids.push("${f[0]}/${f[1]}") }
+        } else if f.len() > 1 && f[0] == "provider" && f[1] == "model" {
+            cols = f.len()
+        }
+    }
+    if cols > 0 { .Some(ids) } else { .None }
+}
+
+/// The `ollama/tag` ids of a table under a `NAME ...` header, as `ollama list` prints; `None`
+/// without that header.
+pub fn name_ids(out: str) -> Option<Vec<str>> {
+    let headed = false
+    let ids: Vec<str> = []
+    for l in out.lines() {
+        let f = std.text.split_whitespace(l)
+        if f.is_empty() { continue }
+        if headed { ids.push("ollama/${f[0]}") } else if f[0] == "NAME" { headed = true }
+    }
+    if headed { .Some(ids) } else { .None }
+}
+
+/// The `llama-cli/repo:quant` ids of the numbered list under `number of models in cache`, as
+/// `llama-cli --cache-list` prints; `None` without that line.
+pub fn cache_ids(out: str) -> Option<Vec<str>> {
+    let headed = false
+    let ids: Vec<str> = []
+    for l in out.lines() {
+        if headed {
+            let f = std.text.split_whitespace(l)
+            if f.len() > 1 { ids.push("llama-cli/${f[1]}") }
+        } else if l.starts_with("number of models in cache") {
+            headed = true
+        }
+    }
+    if headed { .Some(ids) } else { .None }
+}
+
+/// The `provider/model` ids of `{"models": [{"selector": ...}]}`, as `omp models --json` prints;
+/// `None` when it is not that. Lines around the JSON are skipped, a brace in one too.
+// ponytail: the JSON runs to the last brace, so a brace in a line after it hides it. Read to
+// the end of the value if omp ever prints one there.
+pub fn selector_ids(out: str) -> Option<Vec<str>> {
+    let .Ok(end) = try std.text.rfind(out, "}") else { return .None }
+    let at: u64 = 0
+    while (try out.find_from("{", at)) is .Ok(from_) && from_ < end {
+        at = from_ + 1
+        let .Ok(v) = try std.json.Value.parse(out[from_..end + 1]) else { continue }
+        let .Some(models) = v.get_view("models") else { continue }
+        if !models.is_array() { continue }
+        let ids: Vec<str> = []
+        for i in 0..models.len() {
+            let .Some(m) = models.at_view(i) else { continue }
+            if m.get_view("selector") is .Some(s) { if s.as_str() is .Some(id) { ids.push(id) } }
+        }
+        return .Some(ids)
+    }
+    .None
+}
+
+/// A field of a field of `v`, by its path.
+fn at(v: std.json.Value, path: [str]) -> Option<std.json.Value> {
+    let x = v.clone()
+    for p in path {
+        let .Some(next) = x.get_view(p) else { return .None }
+        x = next.to_owned()
+    }
+    .Some(x)
+}
+
+/// The ids of a new session's answer that Copilot's CLI takes, under models.dev's provider
+/// for them: the ones no policy keeps off, switched off or not yet on. A CLI not logged in takes
+/// none: it opens a session without models, or answers the protocol's `auth_required`. None for
+/// any other error.
+pub fn copilot_enabled(answer: std.json.Value) -> Option<Vec<str>> {
+    if at(answer, ["error", "code"]) is .Some(c) { if c.as_i64() == .Some(-32000) { return .Some([]) } }
+    let .Some(session) = at(answer, ["result", "sessionId"]) else { return .None }
+    if !session.is_str() { return .None }
+    let ids: Vec<str> = []
+    let .Some(models) = at(answer, ["result", "models", "availableModels"]) else { return .Some(ids) }
+    if !models.is_array() { return .Some(ids) }
+    for i in 0..models.len() {
+        let .Some(m) = models.at_view(i) else { continue }
+        if at(m, ["_meta", "copilotEnablement"]) is .Some(state) { if !state.is_null() && state.as_str() != .Some("enabled") { continue } }
+        if m.get_view("modelId") is .Some(id) { if id.as_str() is .Some(s) { ids.push("$COPILOT/$s") } }
+    }
+    .Some(ids)
+}
+
+// ---------- the models of this machine ----------
+
+fn digit(s: str) -> bool { modelcmp.names.starts_digit(s) }
+
+/// Whether `p` of a tag says how it is quantized or its context, and not what it is.
+fn is_extra(p: str, hub: bool) -> bool {
+    // unsloth's dynamic quantizations start with `ud`, `UD-Q4_K_XL`.
+    if p == "qat" || p == "ud" || (hub && p == "latest") || (digit(p) && p.ends_with("k")) { return true }
+    for q in ["q", "iq", "tq", "mxfp", "fp", "bf", "f"] { if p.starts_with(q) && digit(p[q.len()..]) { return true } }
+    false
+}
+
+fn on_hub(tag: str) -> bool { tag.starts_with("hf.co/") || tag.starts_with("huggingface.co/") }
+
+/// The key of the model an ollama tag names, `qwen3.5:4b` or `llama3.2:1b-instruct-Q4_K_M-128k`:
+/// without its quantization or a context size after it. A tag that says no size
+/// (`llama3.2:latest`) names none.
+// ponytail: by the tag alone; read the size from `ollama show` if `:latest` tags should match.
+pub fn local_key(full: str) -> str {
+    // A Hugging Face repo says the size in its name, so ollama's `:latest` for it is no part of it.
+    let hub = on_hub(full)
+    // Whoever it was pulled from, `hf.co/bartowski/Qwen3.5-4B-GGUF:Q4_K_M` or `someone/qwen3.5:4b`.
+    let tag = modelcmp.names.lower_ascii(modelcmp.text.after_last(full, "/"))
+    // A file split in parts, `x-Q4_K_M-00001-of-00002.gguf`, by the name they share.
+    if modelcmp.names.split_stem(tag) is .Some(stem) { tag = "$stem.gguf" }
+    let name = tag.clone()
+    let variant = ""
+    if tag.ends_with(".gguf") {
+        // A file downloaded by hand, `gemma-3-4b-it-Q4_K_M.gguf`: its name, then its quantization.
+        name = tag[..tag.len() - 5].clone()
+        let i = name.len()
+        while i > 0 && name.byte(i - 1) != '-' && name.byte(i - 1) != '.' { i -= 1 }
+        if i > 0 {
+            variant = name[i..].clone()
+            name = name[..i - 1].clone()
+        }
+    } else if tag.contains(":") {
+        name = modelcmp.text.before_first(tag, ":")
+        variant = modelcmp.text.after_first(tag, ":")
+    }
+    while name.ends_with("-gguf") { name = name[..name.len() - 5].clone() }
+    while name.ends_with("-ud") { name = name[..name.len() - 3].clone() }
+    for p in variant.split("-") { if !is_extra(p, hub) { name.push(p) } }
+    modelcmp.text.norm(name)
+}
+
+/// The Hugging Face repo a tag of ollama's or llama.cpp's was pulled from, in lower case:
+/// `unsloth/qwen3.5-4b-gguf` of `hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M`.
+fn tag_repo(tag: str) -> str {
+    let repo = if on_hub(tag) { modelcmp.text.after_first(tag, "/") } else { tag.clone() }
+    modelcmp.names.lower_ascii(modelcmp.text.before_first(repo, ":"))
+}
+
+struct Tag { harness: str, tag: str }
+
+/// Model key -> the tag that runs it, of the `ollama/tag` or `llama-cli/repo:quant` ids `listed`:
+/// the shortest tag naming a model, so the one ollama pulls by default, whatever was pulled last.
+/// One naming no model in `keys` names its instruct one, which is what ollama's plain tags hold:
+/// a tag of ollama's own library names that one first, even with the base one in `keys`.
+/// One that says `it` names the instruction-tuned model, never the base one beside it: under
+/// that name, else as the instruct one, else as the only one there is. A tag pulled from a repo
+/// of `repos`, model key -> repo, names that model too, whatever the repo is called.
+pub fn local_tags(listed: Vec<str>, keys: std.Set<str>, repos: std.Map<str, str>) -> std.Map<str, str> {
+    let tags: Vec<Tag> = []
+    for i in listed { if i.contains("/") { tags.push(Tag { harness: modelcmp.text.before_first(i, "/"), tag: modelcmp.text.after_first(i, "/") }) } }
+    tags.sort_by({ a, b => if a.tag.len() != b.tag.len() { a.tag.len().cmp(b.tag.len()) } else { a.tag.cmp(b.tag) } })
+    let by_key: std.Map<str, str> = std.Map.new()
+    for t in tags {
+        let key = local_key(t.tag)
+        let named: Vec<str> = []
+        // A tag of ollama's own library, `llama3.2:1b`: the instruct model, not the base one beside it.
+        if t.harness == modelcmp.model.OLLAMA && !t.tag.contains("/") {
+            named.push("${key}instruct")
+            named.push("${key}it")
+        }
+        named.push(key.clone())
+        if key.ends_with("it") {
+            named.push("${key[..key.len() - 2]}instruct")
+            named.push(key[..key.len() - 2].clone())
+        }
+        let to = "${key}instruct"
+        for k in named {
+            if !keys.contains(k) { continue }
+            to = k.clone()
+            break
+        }
+        if !by_key.contains(to) { by_key.insert(to, t.tag.clone()) }
+        let from_ = tag_repo(t.tag)
+        for e in repos.entries() { if e.1 == from_ && keys.contains(e.0) && !by_key.contains(e.0) { by_key.insert(e.0.clone(), t.tag.clone()) } }
+    }
+    by_key
+}
+
+/// Mark offers the user can use, and where: listed by an installed harness. A model ollama
+/// or llama.cpp runs here gets an offer of its own from each, free, for the tag that names it
+/// (`local_key`). `repos` has the ones `modelcmp get` downloaded, model key -> repo.
+pub fn apply_available(mut d: modelcmp.cache.Data, repos: std.Map<str, str>) {
+    let keys: std.Set<str> = std.Set.new()
+    for m in d.models { keys.insert(m.key.clone()) }
+    let ollama = local_tags(d.harness.get_cloned(modelcmp.model.OLLAMA) ?? [], keys, repos)
+    let llama = local_tags(d.harness.get_cloned(modelcmp.model.LLAMA) ?? [], keys, repos)
+    // Each id listed, `provider/*` too, with the harnesses that list it: one search per offer,
+    // not one per harness.
+    let listing: std.Map<str, Vec<str>> = std.Map.new()
+    let names = d.harness.keys_cloned()
+    for h in names {
+        for i in d.harness.get_cloned(h) ?? [] {
+            let id = modelcmp.model.canonical(h, i)
+            let on = listing.get_cloned(id) ?? []
+            if !on.contains(h) { listing.push_entry(id, h.clone()) }
+        }
+    }
+    for i in 0..d.models.len() {
+        // Made anew each time, as the cache does not hold it.
+        let offers = d.models[i].offers.filter({ o => !o.local })
+        let key = d.models[i].key.clone()
+        // The scores are the full weights', which a quantized copy falls short of.
+        if ollama.get_cloned(key) is .Some(id) { offers.push(modelcmp.model.Offer { provider: "ollama", provider_name: "Ollama (local quant)", id, local: true }) }
+        if llama.get_cloned(key) is .Some(id) { offers.push(modelcmp.model.Offer { provider: "llama-cli", provider_name: "llama.cpp (local quant)", id, local: true }) }
+        let via: Vec<str> = []
+        for j in 0..offers.len() {
+            let named = listing.get_cloned("${offers[j].provider}/${offers[j].id}") ?? []
+            let all = listing.get_cloned("${offers[j].provider}/*") ?? []
+            offers[j].via = []
+            // In the harnesses' order, as one listing it both ways counts once.
+            if !named.is_empty() || !all.is_empty() { for h in names { if named.contains(h) || all.contains(h) { offers[j].via.push(h.clone()) } } }
+            offers[j].available = !offers[j].via.is_empty()
+            for v in offers[j].via { if !via.contains(v) { via.push(v.clone()) } }
+        }
+        d.models[i].offers = offers
+        d.models[i].available = !via.is_empty()
+        d.models[i].via = via
+    }
+}
+
+/// What this machine has, looked for once: a search of `PATH`, slow where it holds Windows's
+/// folders under WSL.
+pub struct Machine {
+    /// llama.cpp's CLI as this machine has it: `llama-cli`, else the one binary of newer builds,
+    /// else its server, which lists and loads the same models. Empty with none.
+    llama: Vec<str> = []
+    /// The harness running modelcmp, as an agent's `pick` does; empty when none does.
+    ours: str = ""
+    /// The runners installed here, ollama then llama.cpp.
+    have: Vec<str> = []
+    /// The ones that are not and can be installed.
+    install: Vec<str> = []
+}
+
+/// Whether `bin` is in a folder of `PATH`. One that cannot run is not installed: a harness found
+/// by its file alone has every model of its provider.
+pub fn installed(bin: str) -> bool needs { std.sys.Fs, std.sys.Env } { in_path(bin, std.sys.Env.var("PATH") ?? "") }
+
+fn in_path(bin: str, path: str) -> bool needs { std.sys.Fs } { found_in(bin, path).is_some() }
+
+fn found_in(bin: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in path.split(":") {
+        let .Some(st) = modelcmp.files.stat("$dir/$bin") else { continue }
+        if st.kind is .File && st.mode & 0o111 != 0 { return .Some("$dir/$bin") }
+    }
+    .None
+}
+
+/// Where the program `bin` is.
+pub fn path_of(bin: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } { found_in(bin, std.sys.Env.var("PATH") ?? "") }
+
+/// The harness a command starting with `bin` runs: llama.cpp's starts with the binary this machine
+/// has, which is not its name.
+pub fn harness_of(bin: str) -> str { if bin == "llama" || bin == "llama-server" { modelcmp.model.LLAMA.clone() } else { bin.clone() } }
+
+/// Whether `harness` is installed here.
+pub fn has(harness: str, here: Machine) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if harness == modelcmp.model.LLAMA { !here.llama.is_empty() } else { installed(harness) }
+}
+
+/// The command that installs `runner`, ollama or llama.cpp, where one is known to: Homebrew's
+/// formula, or on Linux ollama's own script. Empty where it is yours to install.
+pub fn install_cmd(runner: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    if runner == modelcmp.model.OLLAMA && std.os.target() is .Linux { return ["sh", "-c", "curl -fsSL https://ollama.com/install.sh | sh"] }
+    if !installed("brew") { return [] }
+    ["brew", "install", if runner == modelcmp.model.LLAMA { "llama.cpp" } else { "ollama" }]
+}
+
+pub fn machine() -> Machine needs { std.sys.Fs, std.sys.Env } {
+    let out = Machine { ours: orchestrator() }
+    if installed("llama-cli") { out.llama = ["llama-cli"] } else if installed("llama") { out.llama = ["llama", "cli"] } else if installed("llama-server") { out.llama = ["llama-server"] }
+    if installed("ollama") { out.have.push("ollama") }
+    if !out.llama.is_empty() { out.have.push("llama-cli") }
+    for h in ["llama-cli", "ollama"] { if !out.have.contains(h) && !install_cmd(h).is_empty() { out.install.push(h.clone()) } }
+    out
+}
+
+/// The harness running modelcmp, as an agent's `pick` does, told by a variable it sets for
+/// its commands. Copilot sets none, and omp's goes before pi's as it is pi's fork.
+fn orchestrator() -> str needs { std.sys.Env } {
+    let vars = ["CLAUDECODE", "OPENCODE", "OMPCODE", "PI_CODING_AGENT", "CODEX_THREAD_ID", "GEMINI_CLI"]
+    let names = ["claude", "opencode", "omp", "pi", "codex", "gemini"]
+    for i in 0..6 { if !(std.sys.Env.var(vars[i]) ?? "").is_empty() { return names[i].clone() } }
+    ""
+}

@@ -1,0 +1,124 @@
+/// The TUI's keys: what `?` lists, and which of them can be moved to another key.
+namespace modelcmp.keys
+
+pub struct Help {
+    group: str
+    keys: str
+    does: str
+}
+
+/// The keys, in groups, each with what it does, the keys it names between backticks. A row
+/// whose key is one letter or sign is that key's action, which enter in `?` moves to another
+/// key, and the rest keep theirs.
+pub const HELP: [Help; 69] = [
+    Help { group: "General", keys: "?", does: "this list of keys, `enter` on one sets a new key for it, `/` finds one" },
+    Help { group: "General", keys: "Z", does: "in `?`, put every key back to its default, asks first" },
+    Help { group: "General", keys: "esc", does: "back: close the panel, then drop the highlight, filter, `S` `F` `E`, task" },
+    Help { group: "General", keys: "q", does: "quit, asks first" },
+    Help { group: "General", keys: "K", does: "all keys of the status bar in a list, `enter` presses one" },
+    Help { group: "General", keys: "r", does: "refresh data now (auto at a day's first start, and after 24h)" },
+    Help { group: "General", keys: "!", does: "list warnings from the last refresh, or click the ⚠" },
+    Help { group: "General", keys: "z", does: "silence those warnings until a new one, again brings them back" },
+    Help { group: "General", keys: "U", does: "upgrade modelcmp when a newer version is out, asks first" },
+    Help { group: "General", keys: "O", does: "open modelcmp's GitHub page, or click the version's ↗" },
+    Help { group: "Move", keys: "j", does: "down (or `↓`), a count repeats it, `3j` goes down 3 rows" },
+    Help { group: "Move", keys: "k", does: "up (or `↑`)" },
+    Help { group: "Move", keys: "h", does: "column left (or `←`), in recommend along the line" },
+    Help { group: "Move", keys: "l", does: "column right (or `→`)" },
+    Help { group: "Move", keys: "_", does: "first column (or `0`)" },
+    Help { group: "Move", keys: "$$", does: "last column" },
+    Help { group: "Move", keys: "w", does: "next group of columns" },
+    Help { group: "Move", keys: "b", does: "previous group of columns" },
+    Help { group: "Move", keys: "g", does: "`gg` goes to the top, `3gg` to row 3" },
+    Help { group: "Move", keys: "G", does: "bottom" },
+    Help { group: "Move", keys: "(", does: "half a page up (or `^u`)" },
+    Help { group: "Move", keys: ")", does: "half a page down (or `^d`)" },
+    Help { group: "Move", keys: "]", does: "next selected model, or the next ticked entry in a list" },
+    Help { group: "Move", keys: "[", does: "previous selected model, or the previous ticked entry in a list" },
+    Help { group: "Move", keys: "}", does: "next available model" },
+    Help { group: "Move", keys: "{", does: "previous available model" },
+    Help { group: "Move", keys: "v", does: "highlight a range, `space` `e` `C` act on all of it" },
+    Help { group: "Move", keys: "V", does: "highlight the selected models, then `e` excludes them all" },
+    Help { group: "Filter and sort", keys: "s", does: "sort by the column, press again to reverse" },
+    Help { group: "Filter and sort", keys: "/", does: "filter the models, or search in a panel or a list" },
+    Help { group: "Filter and sort", keys: "n", does: "next match in a panel or a list, also `↓` while typing" },
+    Help { group: "Filter and sort", keys: "N", does: "previous match in a panel or a list, also `↑` while typing" },
+    Help { group: "Filter and sort", keys: ">", does: "minimum for the column, e.g. `>` 60 `enter`" },
+    Help { group: "Filter and sort", keys: "<", does: "maximum for the column, or a tier's price cap in recommend" },
+    Help { group: "Filter and sort", keys: "d", does: "dropdown on a ▾: a header, or a tier or task in recommend, `space` `enter` toggle" },
+    Help { group: "Filter and sort", keys: "B", does: "find a benchmark of any task column and show it in its column" },
+    Help { group: "Filter and sort", keys: "|", does: "columns to show, `space` `enter` toggle" },
+    Help { group: "Filter and sort", keys: "a", does: "all models, including ones you have no access to" },
+    Help { group: "Filter and sort", keys: "m", does: "mine only" },
+    Help { group: "Filter and sort", keys: "tab", does: "next tab, `shift+tab` back" },
+    Help { group: "Filter and sort", keys: "%", does: "switch Price between no input cached and the share modelcmp started with" },
+    Help { group: "Filter and sort", keys: "c", does: "clear filters, bounds, dropdowns, task and `S` `F` `E`, selected models stay" },
+    Help { group: "Selected ✓, favorite ★, excluded ✗", keys: "✓", does: "selected: your shortlist, kept until you deselect it" },
+    Help { group: "Selected ✓, favorite ★, excluded ✗", keys: "★", does: "favorite: your choice for a task's tier, always in its recommendation" },
+    Help { group: "Selected ✓, favorite ★, excluded ✗", keys: "✗", does: "excluded: you have it but cannot use it, and recommendations skip it" },
+    Help { group: "Selected ✓, favorite ★, excluded ✗", keys: "space", does: "select the model, `C` compares the selected" },
+    Help { group: "Selected ✓, favorite ★, excluded ✗", keys: "f", does: "favorite the model for a task's tier, or for a task you add" },
+    Help { group: "Selected ✓, favorite ★, excluded ✗", keys: "T", does: "edit a task you added in `R` or `f`: its name and its description" },
+    Help { group: "Selected ✓, favorite ★, excluded ✗", keys: "R: D", does: "delete a task you added, asks first" },
+    Help { group: "Selected ✓, favorite ★, excluded ✗", keys: "e", does: "exclude the model" },
+    Help { group: "Selected ✓, favorite ★, excluded ✗", keys: "u", does: "deselect every model" },
+    Help { group: "Selected ✓, favorite ★, excluded ✗", keys: "D", does: "unfavorite every model, asks first" },
+    Help { group: "Selected ✓, favorite ★, excluded ✗", keys: "X", does: "unexclude every model, asks first" },
+    Help { group: "Selected ✓, favorite ★, excluded ✗", keys: "S", does: "selected only" },
+    Help { group: "Selected ✓, favorite ★, excluded ✗", keys: "F", does: "favorites only" },
+    Help { group: "Selected ✓, favorite ★, excluded ✗", keys: "E", does: "excluded or hidden only" },
+    Help { group: "Model under the cursor", keys: "i", does: "write a note on the model, agents read it" },
+    Help { group: "Model under the cursor", keys: "y", does: "copy the model name" },
+    Help { group: "Model under the cursor", keys: "Y", does: "copy the model id" },
+    Help { group: "Model under the cursor", keys: "o", does: "open the model's page on a site, or several" },
+    Help { group: "Model under the cursor", keys: "x", does: "open a harness on the model in a new terminal" },
+    Help { group: "Model under the cursor", keys: "H", does: "choose this model's own harness, for `x`, `Y`, --cmd and agents" },
+    Help { group: "Model under the cursor", keys: "P", does: "choose your preferred harness, for the models with none of their own" },
+    Help { group: "Panels", keys: "enter", does: "details: every benchmark, price per provider" },
+    Help { group: "Panels", keys: "C", does: "compare the selected models" },
+    Help { group: "Panels", keys: "R", does: "recommend: the model for each task at each price tier" },
+    Help { group: "Panels", keys: "t", does: "theme" },
+    Help { group: "Input and mouse", keys: "typing", does: "`^a` `^e` `^←` `^→` move, `^w` `^u` `^k` delete" },
+    Help { group: "Input and mouse", keys: "mouse", does: "click highlights, double click opens, right click selects" },
+]
+
+/// Whether `c` can be a key of an action: a letter or a sign. Space, enter, esc, tab, the
+/// arrows and the digits keep theirs, and with them `0`, as `_` is its own.
+pub fn bindable_byte(c: u8) -> bool { c > ' ' && c < 127 && !std.text.is_ascii_digit(c) }
+
+/// The key of a row of `HELP` you can move to another: one letter or sign (`bindable_byte`).
+pub fn bindable(keys: str) -> Option<u8> {
+    if keys.len() == 1 && bindable_byte(keys.byte(0)) { .Some(keys.byte(0)) } else { .None }
+}
+
+/// The default keys of the actions you can move, in `HELP`'s order.
+pub fn actions() -> Vec<u8> {
+    let v: Vec<u8> = []
+    for r in HELP { if bindable(r.keys) is .Some(c) { v.push(c) } }
+    v
+}
+
+/// What the action of the default key `d` does, as `?` says it.
+pub fn action(d: u8) -> str {
+    for r in HELP { if bindable(r.keys) == .Some(d) { return r.does.clone() } }
+    ""
+}
+
+/// `keys`, the keys of a hint or of `?`, as `bound` has them (default key -> yours): each word
+/// that is a key, `s`, `gg`, `3gg` or `f:`, and not `^u`, `enter` or `↓`.
+// ponytail: a key named in a status message (`c clears`) is still its default, run those
+// through this too if a bound key there misleads.
+pub fn bound_keys(keys: str, bound: std.BTreeMap<u8, u8>) -> str {
+    let words = keys.split(" ")
+    for w in mut words {
+        let from = w.skip_bytes(0, { b => std.text.is_ascii_digit(b) })
+        let to = w.len()
+        while to > from && w.byte(to - 1) == ':' { to -= 1 }
+        if from == to { continue }
+        let c = w.byte(from)
+        let same = true
+        for i in from..to { if w.byte(i) != c { same = false } }
+        if same && bound.get_cloned(c) is .Some(k) { w = std.text.replace_ascii_byte(w, c, k) }
+    }
+    std.text.join(words, " ")
+}

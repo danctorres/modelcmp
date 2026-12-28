@@ -1,0 +1,1833 @@
+/// The TUI's state: which models its table shows and in what order, what is open over it, and
+/// what each key and click does to that. Nothing here draws (`modelcmp.tui`) or leaves the
+/// program: what a key asks for beyond the state is an `Effect` the shell carries out.
+namespace modelcmp.app
+
+pub const REPO: str = "https://github.com/danctorres/modelcmp"
+
+/// The first entry of `H`'s list when no harness the model is on fits: what a model runs on then (`launch.command`).
+const ANY_HARNESS: str = "any harness (its developer's default)"
+/// The first entry of `P`'s list: no preferred harness, so a model runs on its developer's own first, the rest on the first that has them.
+pub const NO_PREFERENCE: str = "none (each model on its developer's default harness)"
+
+/// A tab above the table: its name, its key and its hint in the status bar while it is cut off.
+pub struct Tab { name: str, key: u32, hint: str }
+
+/// Mine, all, the selected, favorite and excluded only, then the panels, recommend and compare,
+/// and the theme list. The help is no tab: `? help` is in the status bar.
+pub const TABS: [Tab; 8] = [
+    Tab { name: "mine", key: 'm', hint: "m mine" },
+    Tab { name: "all", key: 'a', hint: "a all" },
+    Tab { name: "✓ selected", key: 'S', hint: "S selected only" },
+    Tab { name: "★ favorites", key: 'F', hint: "F favorites only" },
+    Tab { name: "✗ excluded", key: 'E', hint: "E excluded only" },
+    Tab { name: "recommend", key: 'R', hint: "R recommend" },
+    Tab { name: "compare", key: 'C', hint: "C compare" },
+    Tab { name: "theme", key: 't', hint: "t theme" },
+]
+/// Where each tab is in `TABS`; the panels' are from recommend's on.
+pub const MINE: u64 = 0
+pub const ALL: u64 = 1
+pub const MARKED: u64 = 2
+pub const FAV: u64 = 3
+pub const EXCLUDED: u64 = 4
+pub const RECOMMEND: u64 = 5
+pub const COMPARE: u64 = 6
+pub const THEME: u64 = 7
+/// `App.among` on recommend's preferred harness line, under its `from` line, past every tab.
+pub const PREFERRED: u64 = 99
+/// No column, for `filtered` to skip none.
+pub const NONE: u64 = 99
+/// The columns of recommend's cursor along a line (`App.rec_col`): a task's name or a tier's
+/// cap, what a task of your own is about or a tier's model, and the harness the tier starts it on.
+pub const NAME_CELL: u64 = 0
+pub const MODEL_CELL: u64 = 1
+pub const HARNESS_CELL: u64 = 2
+
+/// The last entry of `f`'s grid: it asks the name of a task of your own.
+pub const NEW_TASK: str = "+ new task"
+/// The boxes along a row of `f`'s grid: one per tier.
+pub const BOXES: u64 = 4
+
+@derive(Copy, Eq)
+pub enum Code { Char(u32), Enter, Esc, Tab, BackTab, Backspace, Delete, Left, Right, Up, Down, Home, End, PageUp, PageDown, Null }
+
+@derive(Copy, Eq)
+pub struct Key { code: Code, ctrl: bool = false, alt: bool = false }
+
+@derive(Copy, Eq)
+pub struct Rect { x: u64 = 0, y: u64 = 0, w: u64 = 0, h: u64 = 0 }
+
+pub fn Rect.has(r: Rect, x: u64, y: u64) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+/// What hides a model from the table (`App.failing`): the entries picked in the dropdown of
+/// column 1 (Dev), `PRICE` or `VIA`, or the bound at that index of `App.bounds`.
+@derive(Copy)
+enum Fail { Pick(u64), Bound(u64) }
+
+/// What fills the screen: the table, or a panel over it. `Issues` is what the last refresh warned
+/// of, one issue a line.
+@derive(Copy, Eq)
+pub enum Panel { Table, Detail, Compare, Help, Recommend, Issues }
+
+/// A bound typed with `>` or `<` on the column at cursor index `col`.
+@derive(Copy, Eq)
+pub struct Limit { col: u64, lo: f64, hi: f64 }
+
+/// Best and worst value of a column among the rows.
+@derive(Copy)
+pub struct Ext { best: f64, worst: f64 }
+
+/// What is being asked or typed.
+@derive(Copy, Eq)
+pub enum Mode {
+    None
+    /// Typing `App.query`, or a panel's search.
+    Search
+    /// Writing the note of the model `Input.key`, in its Notes cell in the table and on its
+    /// `note:` line in details, else in the status bar.
+    Note
+    /// Typing a minimum (`>`) or maximum (`<`) for column `Input.col`.
+    Bound
+    /// Typing the price cap of tier `Input.tier`, `low` or `mid`, on its line in recommend.
+    Cap
+    /// Naming a task of your own on recommend's `+ new task` row, then what it is about (`Input.edit`).
+    Task
+    /// The dropdown under a header: each entry and how many models it would show, "all" first.
+    Menu
+    /// A choice of what to do: `x` on a model several harnesses have launches one, `o` opens one
+    /// of the model's pages.
+    Choose
+    /// `q` asks before quitting.
+    Quit
+    /// `U` asks before upgrading.
+    Upgrade
+    /// `D` asks before unfavoriting every model.
+    Unfavorite
+    /// `X` asks before unexcluding every model.
+    Unexclude
+    /// `D` on a task of your own in recommend asks before deleting it, `Input.key`.
+    DeleteTask
+    /// `Z` in `?` asks before putting every key back.
+    Reset
+    /// Enter on a key in `?` waits for its new key, pressed on its row.
+    Bind
+}
+
+/// What a choice list chooses: the key that opened it.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// `f`: the tasks a model is the favorite for, a row each with a box per tier; space or
+    /// enter ticks the box under the cursor and the grid stays open.
+    Fav
+    /// `o`: the site to open the model on.
+    Open
+    /// `x`: the harness to open on the model, then the folder to open it in, written on its entry.
+    Launch
+    /// `H`: the harness the model runs on; picking one goes back to where it was opened.
+    Via
+    /// The same, opened on the model just picked with `d` or ticked in `f`'s grid, which esc skips.
+    PickedVia
+    /// `t`: the theme, previewed under the cursor.
+    Theme
+    /// `P`: your preferred harness.
+    Harness
+    /// `|`: the columns the table shows; space or enter ticks one and the list stays open.
+    Cols
+    /// `d` on a tier in recommend: the model it picks, your favorite there or the recommended one.
+    Pick
+    /// `B`: every benchmark of the task columns shown, picked in its column.
+    Bench
+    /// `K`: every key the status bar has, in a list, picked to press it where `K` was.
+    Keys
+}
+
+/// The cursor and the search of an open list, a dropdown or a choice list.
+pub struct List {
+    /// The cursor, among all the entries.
+    sel: u64 = 0
+    /// The first entry in view, kept by the draw as the table keeps its own.
+    top: u64 = 0
+    /// Search among the entries, typed after `/`.
+    query: str = ""
+    /// The cursor's byte offset in `query`.
+    cur: u64 = 0
+    /// Typing into `query`, after `/`.
+    typing: bool = false
+    /// The search `/` started from, which esc while typing puts back.
+    was: str = ""
+    /// The cursor when `/` started, which esc while typing goes back to.
+    from: u64 = 0
+    /// The entry under the cursor is being written in place (`Input.edit`).
+    editing: bool = false
+    /// The box under the cursor along a row of `f`'s grid: its tier's, in `tiers.TIERS` order.
+    col: u64 = 0
+    /// Entry where `v` started a range in the Dev or Via dropdown or `o`'s list; it runs to the cursor.
+    visual: Option<u64> = .None
+}
+
+/// Something written where it is: a task of your own being named, renamed or described, its name
+/// and what it is about together, in `f`'s grid or in recommend, or in `x`'s list the folder to
+/// open the harness in.
+pub struct Edit {
+    /// A folder (`dir_cmd`, `more`, `on`), else a task (`was`, `other`, `about`).
+    dir: bool = false
+    /// The task of your own it is of (`T`); none for a new one (`+ new task`).
+    was: Option<str> = .None
+    /// The field the cursor is not in: `text` is what the task is about when `about`, else its name.
+    other: str = ""
+    about: bool = false
+    /// The command to open in the folder.
+    dir_cmd: Vec<str> = []
+    /// The folders tab could not choose between, and the one of them tab is on, which the text ends with.
+    more: Vec<str> = []
+    on: Option<u64> = .None
+    text: str = ""
+    /// The cursor's byte offset in `text`.
+    cur: u64 = 0
+    /// Why enter did not take the text, said under the list.
+    err: Option<str> = .None
+}
+
+/// An entry of a dropdown, with how many models it would show, or of a choice list, with what it does.
+pub struct Item { label: str, n: u64 = 0, effect: Effect = .Keys }
+
+/// What is being asked, typed or chosen from. Only the fields `mode` names mean something.
+pub struct Input {
+    mode: Mode = .None
+    /// `Note`: the model it is for, as the rows can move under it. `DeleteTask`: the task.
+    key: str = ""
+    /// `Note`, `Bound`, `Cap`: what is typed, and the cursor's byte offset in it, in the query for `Search`.
+    text: str = ""
+    cur: u64 = 0
+    /// `Search`: the query esc goes back to.
+    was: str = ""
+    /// `Note`: the column and the sideways scroll enter and esc go back to, as `i` moves to Notes.
+    back_col: u64 = 0
+    back_scroll: u64 = 0
+    /// `Bound`, `Menu`: the column.
+    col: u64 = 0
+    min: bool = false
+    tier: u64 = 0
+    /// `Cap`: until a key changes it, the cap it had, which the first character typed replaces.
+    fresh: bool = false
+    /// `Task`, and an entry of `Choose` with `list.editing`.
+    edit: Edit = Edit {}
+    /// `Menu`, `Choose`.
+    items: Vec<Item> = []
+    list: List = List {}
+    title: str = ""
+    kind: Kind = .Keys
+    /// `Bind`: the default key of the action, and whether a key that cannot be was pressed.
+    bind: u32 = 0
+    wrong: bool = false
+}
+
+/// Where a panel was when `/` started its search: its match, scroll and recommend's cursor.
+@derive(Copy)
+struct SearchFrom {
+    hit: i64 = 0
+    scroll: u64 = 0
+    among: Option<u64> = .None
+    task_cur: u64 = 0
+    task_sel: u64 = 0
+    rec_col: u64 = 0
+    help_sel: u64 = 0
+}
+
+/// What help or the issues were opened over, with its scroll, search and match, to go back to.
+pub struct Under { panel: Panel = .Table, scroll: u64 = 0, query: str = "", hit: i64 = 0 }
+
+/// What the shell must do after a key.
+@derive(Eq)
+pub enum Effect {
+    Quit
+    /// Leave the TUI, upgrade modelcmp to the newer release and start that one.
+    Upgrade
+    Save
+    Open(str)
+    /// Several pages, a tab each: the range `v` highlighted in `o`'s list.
+    OpenAll(Vec<str>)
+    Copy(str)
+    Refresh
+    /// Run this command in a new terminal window.
+    Launch(Vec<str>)
+    /// Run it in this folder, the one written on the harness picked with `x`.
+    LaunchIn { dir: str, cmd: Vec<str> }
+    /// Ask Hugging Face the size of the download of the model `key`; `App.sized` takes the answer.
+    Size { key: str, repo: str }
+    /// A row of `f`'s grid: the model and a task, built in or your own, whose boxes favorite the
+    /// model for one tier of it; applied by `App` itself, as every one below.
+    Fav { key: str, task: str }
+    /// Run the model on this harness, or on none in particular; the items of `H`'s list. With the
+    /// slot of `f`'s grid it was opened from, which a pick or esc goes back to.
+    Via { key: str, harness: Option<str>, back: Option<str> }
+    /// Ask the name of a new task of your own for the model; the last of the `f` grid's items.
+    NewTask(str)
+    /// A theme's name.
+    Theme(str)
+    /// Your preferred harness, or none.
+    Harness(Option<str>)
+    /// The column at this cursor index.
+    Col(u64)
+    /// The benchmark of the task column at cursor index `col`, or none for its task's score.
+    Bench { col: u64, bench: Option<str> }
+    /// The benchmark that ranks the task of your own, or none for the models you give it alone;
+    /// the items of `d` on its name in recommend.
+    TaskBench { task: str, bench: Option<str> }
+    /// The slot's favorite, or none for the model recommended there; the `d` list's items.
+    Pick { slot: str, key: Option<str> }
+    /// A key of the status bar, pressed where `K` was, none for a hint of several keys.
+    Press(Option<Code>)
+    /// `K`: list the status bar's keys, which the drawing knows (`App.list_keys`).
+    Keys
+}
+
+/// A mouse action, already mapped to what is drawn by the shell.
+@derive(Copy, Eq)
+pub enum Mouse {
+    /// Wheel: rows to move, negative is up.
+    Scroll(i64)
+    /// Click on row `n` of the table (an index into `rows`), on its number: highlight it. On a
+    /// task's name in `f`'s grid: the cursor to its row, ticking nothing.
+    Row(u64)
+    /// A press on a cell of a row: the cursor goes to the row and the column.
+    At { row: u64, col: u64 }
+    /// Click on box `col` of a row of `f`'s grid: tick it, as space there does.
+    Tick { row: u64, col: u64 }
+    /// Double click on a cell: the name or the developer opens the details, a number its page in
+    /// the browser.
+    Cell { row: u64, col: u64 }
+    /// Right click on a row: mark it, as space does, without moving; a selection becomes marks.
+    Mark(u64)
+    /// A click on a row's checkbox: toggle its mark, as space does.
+    Box(u64)
+    /// A click on a row's ☆: pick the tasks it is the favorite for, as `f` does.
+    Star(u64)
+    /// A click on a row's ✗ box: exclude it or take the exclusion off, that row alone. On an entry
+    /// of the open dropdown's: leave it out or take it back, as `e` does.
+    Exclude(u64)
+    /// Double click on harness `j` of a row's Via: open it on the model, as `x` and picking it does.
+    Harness { row: u64, j: u64 }
+    /// Ctrl click on a row: toggle it in the selection on its own, keeping the rest.
+    Pick(u64)
+    /// Shift click or left drag to a row: extend the selection to it as a visual range.
+    Extend(u64)
+    /// Horizontal wheel: columns to move the cursor, negative is left.
+    Cols(i64)
+    /// Click on a scroll bar's `▲` `▼`, rows to move, a page each way, as `PgUp` `PgDn`, or on its
+    /// track, as many as take the cursor there. Under a prompt it is a click, which leaves it,
+    /// where the wheel is still.
+    Page(i64)
+    /// Click on a `◀` `▶` in compare or recommend: compare's columns to move, a screen of them
+    /// each way, or one of recommend's models. Or on the track of a columns' bar.
+    Across(i64)
+    /// Click on the table's `◀` `▶`: the `hscroll` and cursor column to page to.
+    ToCol { scroll: u64, col: u64 }
+    /// Click on the # header: the first row, as `gg` goes.
+    Top
+    /// Click on a tab: mine or all alone, and ✓ ★ ✗ on or off, as `S` `F` `E`.
+    Tab(u64)
+    /// Click on a column header.
+    Header(u64)
+    /// Click on a header's ▾: open its dropdown.
+    Menu(u64)
+    /// Click on an entry of the open dropdown or choice list.
+    Item(u64)
+    /// Click outside the open dropdown or choice list: close it. In compare and recommend, a
+    /// click on no model, which only clears the status as any click does.
+    Outside
+    /// Click outside the open panel: close it, as `esc` does.
+    Close
+    /// Click on a status bar hint: press its key.
+    Press(Code)
+    /// Click on a stop in compare or recommend: move the cursor to it.
+    Model(Stop)
+    /// Double click on it: do what `enter` does.
+    Open(Stop)
+    /// Right click on it: move the cursor to it and do what `space` does where it does anything.
+    MarkModel(Stop)
+    /// Click on a filter's × on the line after the tab that is on: drop that filter alone. With
+    /// the column clicked, which tells the second press of a double click there from a click on
+    /// another ×, whatever × the line has moved under it.
+    Unfilter { f: Filter, x: u64 }
+}
+
+/// A filter the line after the tab that is on says, which a click on its × drops.
+@derive(Copy, Eq)
+pub enum Filter {
+    /// The `/` search.
+    Query
+    /// The task picked in recommend.
+    Task
+    /// A pick or what is left out in a dropdown.
+    Pick(modelcmp.view.Pick)
+    /// Entry `i` of one of more than one.
+    Entry { pick: modelcmp.view.Pick, i: u64 }
+    /// The bound on a column, its minimum or its maximum: one of each a column has.
+    Bound { col: u64, min: bool }
+}
+
+/// Where the sideways cursor of compare or recommend can be.
+@derive(Copy, Eq)
+pub enum Stop {
+    /// A model in compare.
+    Compare(u64)
+    /// The label of a column in compare: a click sorts by it.
+    CompareCol(u64)
+    /// Stop `i` of a task in recommend: 0 its name and the rest of its row, else its tier `i - 1`.
+    Recommend { task: u64, i: u64 }
+    /// A tab on recommend's `from` line.
+    Among(u64)
+    /// Your preferred harness under it, or its ▾: a click opens its dropdown.
+    Preferred
+    /// The label of a tier on a task's line in recommend, `low` or `mid`: a click writes its
+    /// price cap there.
+    Cap { task: u64, tier: u64 }
+    /// The ▾ on a stop in recommend, as `Recommend`: a click opens its dropdown.
+    Menu { task: u64, i: u64 }
+    /// The ▾ after the harness in a tier's box in recommend: a click opens `H`'s list.
+    Harness { task: u64, i: u64 }
+    /// What a task of your own is about, on its line in recommend: a click writes it there.
+    About(u64)
+    /// A row of `HELP` in `?`.
+    Help(u64)
+    /// A filter's × on recommend's `from` line: a click drops the filter, as on the table's.
+    Unfilter(Filter)
+}
+
+/// What Hugging Face said of a model's download, which `x` offers.
+@derive(Copy, Eq)
+pub enum Download {
+    /// Asked, and no answer yet.
+    Awaited
+    /// No answer came: `x` asks again.
+    NoAnswer
+    /// There is no GGUF copy to download: `x` offers none. Kept from one run to the next, for a
+    /// week or until a refresh you ask for.
+    Gone
+    /// Its size in bytes, which `x` says: kept from one run to the next.
+    Size(u64)
+}
+
+/// A task's line as `rebuild` found it, and the best model for it your machine runs, on `all` one
+/// it can download too (`view.local_best`).
+struct Front { task: str, line: modelcmp.view.Line, local: Option<modelcmp.view.Entry> }
+
+/// Where something clickable was drawn, and the click on it.
+@derive(Copy)
+pub struct Spot { at: Rect, stop: Stop }
+@derive(Copy)
+pub struct More { x: u64, y: u64, act: Mouse }
+@derive(Copy)
+pub struct Unfilter { at: Rect, f: Filter }
+
+pub struct App {
+    /// The data and the settings, as every function the command line shares takes them.
+    v: modelcmp.view.View
+    /// The value of each of `cols.COLS` of each model, one model after another, computed once per
+    /// data load: a price is a search through the offers, too slow to repeat for every model on
+    /// every key.
+    vals: Vec<Option<f64>> = []
+    /// The benchmark each task's column shows, picked in its dropdown; none for the task's
+    /// score. `fill_col` puts the benchmark's scores in `vals`.
+    bench: Vec<Option<str>> = []
+    /// Whether each model's price is a list one, cached as `vals`.
+    listed: Vec<bool> = []
+    /// Widest shown value of each column over every model, so the layout holds when filtering.
+    widths: Vec<u64> = []
+    /// Of each column among `rows`; none when they all agree, or it is not ranked.
+    ext: Vec<Option<Ext>> = []
+    all: bool = false
+    /// Key of the model details show, held apart from the rows, which may drop it meanwhile.
+    detail: str = ""
+    /// Details were opened from compare, at this scroll, and esc goes back there.
+    detail_back: Option<u64> = .None
+    /// Column under the cursor: 0 is the name, 1 the developer, then `cols.COLS`.
+    col: u64 = 0
+    sort_col: u64 = 0
+    descending: bool = false
+    /// The filters set with `>` and `<`.
+    bounds: Vec<Limit> = []
+    /// Whether `keep_bounds` changed the store's bounds or benchmark picks since `take_bounds_changed`.
+    bounds_changed: bool = false
+    /// The size of each model's download, in bytes by key, and what is known of the rest
+    /// (`App.known`).
+    sizes: std.Map<str, u64> = std.Map.new()
+    asked: std.Map<str, Download> = std.Map.new()
+    /// The models you have access to, name by key, as `mine_news` last told them: the shell's to
+    /// load, and to keep while `mine_changed`.
+    mine: std.BTreeMap<str, str> = std.BTreeMap.new()
+    mine_changed: bool = false
+    /// The version running, its program and the folder it runs in, where `x` offers to open a
+    /// harness; the shell's to fill.
+    version: str = ""
+    exe: str = "modelcmp"
+    dir: str = ""
+    /// Task, of `fit.TASKS`, whose price frontier the table shows, picked in the recommend overlay.
+    task: Option<u64> = .None
+    /// Cursor in the recommend overlay: the task, and among its lines 0 for its name, else the
+    /// tier `task_sel - 1` of `TIERS`.
+    task_cur: u64 = 0
+    task_sel: u64 = 0
+    /// The column `h` `l` put recommend's cursor in along its line, kept as it moves to a line
+    /// without that cell, which has the cursor on its nearest (`rec_cell`).
+    rec_col: u64 = MODEL_CELL
+    /// The cursor on recommend's `from` line instead, the models it ranks: on this tab, one of
+    /// mine, all and selected. `PREFERRED` is the line under it, your preferred harness, whose
+    /// dropdown is `P`'s list.
+    among: Option<u64> = .None
+    query: str = ""
+    /// The query matched nothing as typed, so it is matched allowing a typo per word.
+    typos: bool = false
+    /// Indices into the data's models, in display order.
+    rows: Vec<u64> = []
+    /// Per task, the built-in ones and then your own with a benchmark, by name. Set by `rebuild`,
+    /// as each is a pass over every model and recommend draws them all.
+    fronts: Vec<Front> = []
+    /// The row under the cursor and the first one drawn.
+    sel: u64 = 0
+    offset: u64 = 0
+    /// How many marks are of models the data has: the ones `S`, `C` and `u` act on, as a
+    /// refresh can drop a selected model while its mark stays. Set by `rebuild`.
+    marked_shown: u64 = 0
+    /// How many of them are out of reach whatever `a`, which mine shows too: its tab's `+N`.
+    marked_out: u64 = 0
+    /// Whether `F` and `E` have a model to show, set by `rebuild` as the marks' count is.
+    fav_shown: bool = false
+    excluded_shown: bool = false
+    /// The one of `S` `F` `E` that is on, as its tab in `TABS`: its models only.
+    only: Option<u64> = .None
+    /// Row where `v` started a visual range; the range runs to the cursor.
+    visual: Option<u64> = .None
+    /// Rows picked one by one with ctrl click; selected along with the visual range.
+    picked: Vec<u64> = []
+    panel: Panel = .Table
+    input: Input = Input {}
+    /// A task being written that an agent renamed or deleted meanwhile, ended on the reload
+    /// before a key: that key was typed for it, and is no command.
+    ended: bool = false
+    /// Scroll offset of the detail, compare and help views. The renderer clamps it.
+    scroll: u64 = 0
+    /// The row of `HELP` under the cursor in `?`.
+    help_sel: u64 = 0
+    /// The model under the cursor in the compare view, a row, moved with `j k`, and the column,
+    /// moved with `h l`.
+    compare_sel: u64 = 0
+    compare_col: u64 = 0
+    /// The label of the column compare is sorted by, and whether highest first, as `descending`.
+    /// None keeps the order the models were selected in.
+    compare_sort: Option<str> = .None
+    compare_desc: bool = false
+    /// First column the compare view shows, set by the renderer so the cursor's stays in view,
+    /// and how many it shows, a screen for a click on `◀` `▶`.
+    compare_x: u64 = 0
+    compare_shown: u64 = 0
+    /// Where the renderer drew each model of the compare or recommend overlay.
+    spots: Vec<Spot> = []
+    /// Where the last draw put each `◀` `▶` `▲` `▼`, and the scroll a click on it does.
+    more: Vec<More> = []
+    /// What `K` listed the keys over, which picking a key or esc goes back to.
+    keys_from: Input = Input {}
+    /// Where the status bar has the key that confirms the question asked, as last drawn: where
+    /// the hint that asked it was, so a second click there confirms.
+    asked_at: Option<u64> = .None
+    /// The box of the open panel as last drawn, for a click outside it to close it.
+    box: Option<Rect> = .None
+    /// The columns of the frame's `⚠ issues` as last drawn, which a click opens.
+    issues_at: Option<Rect> = .None
+    /// Where the last frame drew the text being written in its place, so the status bar does not
+    /// and a click there leaves it be.
+    written_at: Option<Rect> = .None
+    /// The cells the last frame drew each filter in on the line after the tab that is on or a
+    /// line under it, its × and the space either side of it the last three.
+    unfilter_at: Vec<Unfilter> = []
+    /// The lines the last frame gave the filters under the line after the tab that is on, which
+    /// push the table's header and rows down.
+    filter_lines: u64 = 0
+    /// Search of the open panel, compare, help, details or recommend, typed with `/` in any.
+    overlay_query: str = ""
+    /// The search of the panel details were opened from and the match it was on, for esc to
+    /// bring back.
+    back_query: str = ""
+    back_hit: i64 = 0
+    /// What help and the issues were opened over.
+    help_back: Option<Under> = .None
+    issues_back: Option<Under> = .None
+    /// Which match of a panel's search `n` `N` are on, and whether the renderer has yet to
+    /// scroll to it, as it alone knows which lines match. Recommend moves its own cursor.
+    hit: i64 = 0
+    hit_jump: bool = false
+    search_from: SearchFrom = SearchFrom {}
+    /// Rows visible in the body, set by the renderer; drives page movement.
+    page: u64 = 20
+    /// First of the columns right of Model shown, 0 being Dev, when they do not all fit; the
+    /// renderer keeps the selected one in view.
+    hscroll: u64 = 0
+    count: u64 = 0
+    /// The count before a first `g`, waiting for the second one of `gg`.
+    g_pending: Option<u64> = .None
+    status: str = ""
+    /// The status is an error, shown in red.
+    failed: bool = false
+    /// The status says why a key or a click did nothing (`refuse`): red, but no error to keep.
+    refused: bool = false
+    refreshing: bool = false
+    /// How far the refresh under way is, for the frame.
+    progress: str = ""
+    /// The last refresh failed; stays in the frame until one succeeds.
+    refresh_failed: bool = false
+    /// The share `%` turns back on: `--cache`, or an agent's when that was 0.
+    cache_on: f64 = 0.0
+    /// What `q` asked to quit from, which any key but a second `q` goes back to: an open list.
+    asked_from: Input = Input {}
+    /// How old the data is, in seconds: the shell's to fill before each frame.
+    data_age: u64 = 0
+    /// The terminal's background colour, when it told at start: with the terminal's own colours,
+    /// what a marked row's faint fill is mixed from.
+    term_bg: Option<u32> = .None
+    /// And its 16 colours: what a pill's faded fill behind a box is mixed from. Empty when not told.
+    term_ansi: Vec<u32> = []
+}
+
+const NCOL: u64 = 10
+
+pub fn new(move v: modelcmp.view.View) -> App {
+    let a = App { v }
+    a.cache_on = if a.v.cached > 0.0 { a.v.cached } else { modelcmp.model.AGENT_CACHED }
+    for _ in 0..NCOL {
+        a.bench.push(.None)
+        a.widths.push(0)
+        a.ext.push(.None)
+    }
+    a.default_sort()
+    a.col = a.sort_col
+    // Loading the bounds fills the columns of the data the app has yet to be given.
+    let data = std.mem.replace(mut a.v.data, modelcmp.cache.Data {})
+    a.load_bounds()
+    a.off_hidden()
+    a.set_data(move data)
+    a
+}
+
+fn App.default_sort(mut a: App) {
+    let s = modelcmp.cols.shown_sort(a.v.store.hide)
+    a.sort_col = s.col
+    a.descending = s.best_first
+}
+
+/// Whether the column at cursor index `col` is left out with `|`.
+pub fn App.hidden(a: App, col: u64) -> bool { !modelcmp.cols.applies(col, a.v.store.hide) }
+
+// ---------- moving along a list ----------
+
+/// The `n`th index after `cur` that `hit` says, before it for a negative `n`: as `step` does, a
+/// move stops at the last such one, and one that starts there wraps around to the first. None
+/// when that leaves the cursor where it is.
+fn nth_hit(cur: u64, n: i64, hit: Vec<bool>) -> Option<u64> {
+    let len = hit.len()
+    let left = n.abs().to_u64()
+    let to: Option<u64> = .None
+    if n > 0 {
+        for i in cur + 1..std.num.max(len, cur + 1) {
+            if left == 0 { break }
+            if hit[i] {
+                to = .Some(i)
+                left -= 1
+            }
+        }
+        if to.is_none() { for i in 0..len { if hit[i] { to = .Some(i); break } } }
+    } else {
+        let i = std.num.min(cur, len)
+        while i > 0 && left > 0 {
+            i -= 1
+            if hit[i] {
+                to = .Some(i)
+                left -= 1
+            }
+        }
+        if to.is_none() { for i in 0..len { if hit[i] { to = .Some(i) } } }
+    }
+    if to == .Some(cur) { .None } else { to }
+}
+
+/// The `n`th match on, `at` being the first one a move reaches: round again past either end as
+/// often as it takes, so a count costs one move.
+fn round(at: u64, n: i64, len: u64) -> u64 {
+    let l = len.to_i64()
+    let sign: i64 = if n > 0 { 1 } else if n < 0 { -1 } else { 0 }
+    (((at.to_i64() + n - sign) % l + l) % l).to_u64()
+}
+
+/// Index `i` moved by `n` in a list of `len`: a move stops at an end, and one that starts
+/// there wraps around to the other end.
+fn step(i: u64, n: i64, len: u64) -> u64 {
+    let last = len.saturating_sub(1)
+    if n > 0 && i >= last { return 0 }
+    if n < 0 && i == 0 { return last }
+    moved(i, n, len)
+}
+
+/// `step` without the wrap.
+fn moved(i: u64, n: i64, len: u64) -> u64 {
+    let last = len.saturating_sub(1)
+    let d = n.abs().to_u64()
+    if n < 0 { std.num.min(i.saturating_sub(d), last) } else { std.num.min(i + d, last) }
+}
+
+/// Cursor index `col` moved `n` shown columns right, or left when negative: a counted move,
+/// or the wheel stops at the last / first column, and one from there wraps.
+fn App.step_col(a: App, col: u64, n: i64) -> u64 {
+    let shown: Vec<bool> = []
+    for c in 0..modelcmp.cols.NCOLS { shown.push(!a.hidden(c)) }
+    nth_hit(col, n, shown) ?? col
+}
+
+// ---------- the data and its columns ----------
+
+/// Replace the data and recompute everything derived from it.
+pub fn App.set_data(mut a: App, move data: modelcmp.cache.Data) {
+    // The rows index the old data: point them at the same models in the new, so `rebuild`
+    // keeps the cursor and the highlight on them; a model gone points nowhere.
+    let at: std.Map<str, u64> = std.Map.new()
+    for i in 0..data.models.len() { at.insert(data.models[i].key.clone(), i) }
+    for r in 0..a.rows.len() {
+        let i = a.rows[r]
+        a.rows[r] = if i < a.v.data.models.len() { at.get_cloned(a.v.data.models[i].key) ?? std.u64.MAX } else { std.u64.MAX }
+    }
+    a.v.data = data
+    a.reprice()
+}
+
+/// Recompute everything that depends on the share of the input cached or on the harnesses Via
+/// keeps: the column values, and all after them.
+pub fn App.reprice(mut a: App) {
+    a.listed.clear()
+    for i in 0..a.v.data.models.len() {
+        // The price is the one paid on the harnesses Via keeps, as `--via` has it.
+        modelcmp.view.reach_kept(mut a.v.data.models[i], a.v.store)
+        a.listed.push(if a.v.data.models[i].quoted(a.v.cached) is .Some(q) { q.1 } else { false })
+    }
+    a.v.any = modelcmp.refresh.any_available(a.v.data)
+    a.off_hidden()
+    a.vals = Vec.filled(a.v.data.models.len() * NCOL, .None)
+    for c in 0..NCOL { a.fill_col(c) }
+    // A refresh that could not ask for the newest release leaves nothing to upgrade to.
+    if a.input.mode == .Upgrade && a.update().is_empty() { a.input = Input {} }
+    a.compare_sel = std.num.min(a.compare_sel, a.marked_models().len().saturating_sub(1))
+    a.rebuild()
+}
+
+/// The newer release there is to upgrade to, empty with none.
+pub fn App.update(a: App) -> str { modelcmp.refresh.update(a.v.data, a.version) }
+
+/// The values of `COLS[c]` and their width: a pick changes one column, and the prices are slow to
+/// search.
+fn App.fill_col(mut a: App, c: u64) {
+    let pick = a.bench[c].clone()
+    let widest: u64 = 0
+    for i in 0..a.v.data.models.len() {
+        let x = if pick is .Some(b) { a.v.data.models[i].picked(b) } else { modelcmp.cols.get(c, a.v.data.models[i], a.v.cached) }
+        a.vals[i * NCOL + c] = x
+        if x is .Some(n) { widest = std.num.max(widest, std.text.char_count(modelcmp.cols.shown(c, n, a.listed[i], pick))) }
+    }
+    a.widths[c] = widest
+}
+
+/// The benchmark picked for the task column at cursor index `col`, shown in place of its score.
+pub fn App.col_bench(a: App, col: u64) -> Option<str> {
+    if modelcmp.cols.numeric(col) is .Some(c) { a.bench[c].clone() } else { .None }
+}
+
+/// The benchmark picked in the column of task `t`, which ranks its line.
+pub fn App.task_bench(a: App, t: u64) -> Option<str> {
+    let .Some(c) = modelcmp.cols.task_col(t) else { return .None }
+    a.bench[c].clone()
+}
+
+/// What the sort, the bounds and the top border call the column at cursor index `col`: a
+/// picked benchmark, else its header.
+pub fn App.col_name(a: App, col: u64) -> str { a.col_bench(col) ?? modelcmp.cols.col_name(col) }
+
+/// What a bound on the column at cursor index `col` is on, as the status bar and the errors
+/// say it: `size` on Via, whose bound is the download's size, else `col_name`.
+pub fn App.bound_name(a: App, col: u64) -> str { if col == modelcmp.cols.VIA { "size" } else { a.col_name(col) } }
+
+/// What the column at cursor index `col` means.
+pub fn App.col_about(a: App, col: u64) -> str {
+    let .Some(b) = a.col_bench(col) else { return modelcmp.cols.col_about(col, a.v.cached) }
+    if modelcmp.cols.arena_board(b) { return "${std.text.lower(b)} rating from people's votes, higher is better, measured by arena.ai" }
+    if modelcmp.cols.arena_bench(b) { return "net improvement on this signal alone in real agent sessions, %, measured by arena.ai" }
+    if b == modelcmp.model.ALE_BENCH { return "rating against people in optimisation contests, up to about 3500, from Epoch AI" }
+    "Epoch AI, score on this benchmark alone, 0-100"
+}
+
+/// Value of the column at cursor index `col` for the model `i`.
+pub fn App.val(a: App, i: u64, col: u64) -> Option<f64> {
+    if modelcmp.cols.numeric(col) is .Some(c) { a.vals[i * NCOL + c] } else { .None }
+}
+
+/// Entry `i` of a task column's dropdown is what the column shows, the first or the picked
+/// one again the task's score. Bounds on it go, typed for what it showed; not when the
+/// entry is what it shows already.
+fn App.pick_bench(mut a: App, col: u64, i: u64) {
+    let .Some(c) = modelcmp.cols.numeric(col) else { return }
+    let .Some(b) = modelcmp.fit.benched(modelcmp.cols.col_id(col)) else { return }
+    if a.v.store.bench.remove(modelcmp.cols.col_id(col)).is_some() { a.bounds_changed = true }
+    let pick: Option<str> = if i > 0 && i <= b.more.len() { .Some(b.more[i - 1].clone()) } else { .None }
+    if pick == a.bench[c] {
+        if pick.is_none() { return }
+        pick = .None
+    }
+    a.bench[c] = pick
+    a.bounds.retain({ x => x.col != col })
+    a.fill_col(c)
+}
+
+/// Every task column back to its task's score, and the bounds typed for a picked benchmark gone.
+fn App.drop_benches(mut a: App) {
+    if !a.v.store.bench.is_empty() { a.bounds_changed = true }
+    a.v.store.bench.clear()
+    for c in 0..NCOL {
+        if a.bench[c].is_none() { continue }
+        a.bench[c] = .None
+        a.bounds.retain({ x => x.col != c + modelcmp.cols.TEXT })
+        a.fill_col(c)
+    }
+}
+
+/// The bounds and the benchmarks picked into the store, which keeps them for the CLI as the
+/// dropdowns' picks, before anything reads them there: `rebuild`. `take_bounds_changed` says
+/// when to save them.
+fn App.keep_bounds(mut a: App) {
+    let same = true
+    let kept: u64 = 0
+    for c in 0..NCOL {
+        if a.bench[c] is .Some(b) {
+            kept += 1
+            if a.v.store.bench.get_cloned(modelcmp.cols.COLS[c].id) != .Some(b.clone()) { same = false }
+        }
+    }
+    if !same || kept != a.v.store.bench.len() {
+        a.bounds_changed = true
+        a.v.store.bench.clear()
+        for c in 0..NCOL { if a.bench[c] is .Some(b) { a.v.store.bench.insert(modelcmp.cols.COLS[c].id.clone(), b.clone()) } }
+    }
+    let bounds: Vec<modelcmp.store.Bound> = []
+    for b in a.bounds {
+        let .Some(c) = modelcmp.cols.numeric(b.col) else { continue }
+        bounds.push(modelcmp.store.Bound {
+            col: modelcmp.cols.COLS[c].id.clone(),
+            min: if b.lo.is_finite() { .Some(b.lo) } else { .None },
+            max: if b.hi.is_finite() { .Some(b.hi) } else { .None },
+        })
+    }
+    if bounds != a.v.store.bounds {
+        a.bounds_changed = true
+        a.v.store.bounds = bounds
+    }
+}
+
+/// Whether the bounds the store keeps changed since asked last, to be saved.
+pub fn App.take_bounds_changed(mut a: App) -> bool { std.mem.replace(mut a.bounds_changed, false) }
+
+/// The bounds and the benchmarks picked the store has, at a start or after it is reloaded.
+pub fn App.load_bounds(mut a: App) {
+    for c in 0..NCOL {
+        let pick = modelcmp.cols.stored_bench(a.v.store.bench, c + modelcmp.cols.TEXT)
+        if pick == a.bench[c] { continue }
+        a.bench[c] = pick
+        a.fill_col(c)
+    }
+    // A size on Via is the session's own, which the store does not keep (`keep_bounds`).
+    a.bounds.retain({ b => b.col == modelcmp.cols.VIA })
+    for b in a.v.store.bounds {
+        let .Some(c) = modelcmp.cols.by_id(b.col) else { continue }
+        let col = c + modelcmp.cols.TEXT
+        if modelcmp.cols.pick_gone(a.v.store.bench, col) { continue }
+        a.bounds.push(Limit { col, lo: b.min ?? std.f64.NEG_INFINITY, hi: b.max ?? std.f64.INFINITY })
+    }
+}
+
+/// Leave out the columns the settings hide, as saved or as another modelcmp changed them: the
+/// cursor and the sort go off one. A bound on it stays, and applies again when it is back.
+pub fn App.off_hidden(mut a: App) {
+    if a.hidden(a.col) { a.col = modelcmp.cols.shown_sort(a.v.store.hide).col }
+    if a.hidden(a.sort_col) { a.default_sort() }
+}
+
+// ---------- the rows ----------
+
+pub fn App.selected(a: App) -> u64 { std.num.min(a.sel, a.rows.len().saturating_sub(1)) }
+
+fn App.select(mut a: App, i: u64) { a.sel = std.num.min(i, a.rows.len().saturating_sub(1)) }
+
+/// The model of `key`, by its index.
+pub fn App.at(a: App, key: str) -> Option<u64> { a.v.at(key) }
+
+pub fn App.key_at(a: App, i: u64) -> str { a.v.data.models[i].key.clone() }
+pub fn App.name_at(a: App, i: u64) -> str { a.v.data.models[i].name.clone() }
+
+/// The model under the cursor: the row in the table and details, the row in compare, the one a
+/// tier of the task picks in recommend, where a task's name has none.
+pub fn App.current(a: App) -> Option<u64> {
+    match a.panel {
+        .Compare => {
+            let shown = a.compare_models()
+            if shown.is_empty() { .None } else { .Some(shown[std.num.min(a.compare_sel, shown.len() - 1)]) }
+        },
+        .Recommend => {
+            if a.among.is_some() || a.task_sel == 0 { return .None }
+            let picks = a.tier_picks(a.task_cur)
+            if picks.len() < a.task_sel { .None } else { modelcmp.view.of(picks[a.task_sel - 1].pick) }
+        },
+        .Detail => a.at(a.detail),
+        _ => if a.rows.is_empty() { .None } else { .Some(a.rows[a.selected()]) },
+    }
+}
+
+/// Models passing every filter but the frontier, ignoring the ones on column `skip` except
+/// Price's minimum and Via's size (its dropdown only replaces Price's maximum, its picks no
+/// size, and a task's drops both bounds), so a dropdown can count what each of its entries would show.
+fn App.filtered(a: App, skip: u64) -> Vec<u64> { a.filtered_as(skip, a.only, true) }
+
+/// `filtered` with `only` in place of the tab's, and with `reach` false the models out of
+/// reach too, as a download is.
+fn App.filtered_as(a: App, skip: u64, only: Option<u64>, reach: bool) -> Vec<u64> {
+    // A selected model shows even out of reach, so it can be compared, and `S` `F` `E` show
+    // theirs whatever `a`: the same models from mine as from all.
+    // `E` shows the ones the filters exclude, so there they are not hidden.
+    let e = only == .Some(EXCLUDED)
+    // No search matches every model, with no fields to make for each.
+    let blank = a.query.trim().is_empty()
+    let out: Vec<u64> = []
+    for i in 0..a.v.data.models.len() {
+        let m = a.v.data.models[i]
+        if reach && only.is_none() && !a.in_reach(i) && !a.v.store.marked.contains(m.key) { continue }
+        if !blank && a.query_hits(i).is_none() { continue }
+        if only is .Some(tab) {
+            if tab == MARKED && !a.v.store.marked.contains(m.key) { continue }
+            if tab == FAV && !a.is_fav(m.key) { continue }
+            if tab == EXCLUDED && !a.in_excluded(i) { continue }
+        }
+        if !e {
+            if a.failing(i, skip).is_some() { continue }
+            if skip != 1 && a.dev_out(i) { continue }
+            if skip != modelcmp.cols.PRICE && modelcmp.view.price_out(a.val(i, modelcmp.cols.PRICE), a.v.store) { continue }
+            if skip != modelcmp.cols.VIA && a.via_out(i, a.downloads_keep(only)) { continue }
+        }
+        out.push(i)
+    }
+    out
+}
+
+/// Where the table's search is in the model `i`: its name, developer, Via and note.
+pub fn App.query_hits(a: App, i: u64) -> Option<Vec<modelcmp.search.Hit>> {
+    let m = a.v.data.models[i]
+    modelcmp.search.hits(a.query, [m.name.clone(), m.developer.clone(), modelcmp.view.via_text(m), a.note(m.key)], a.typos)
+}
+
+pub fn App.note(a: App, key: str) -> str { a.v.store.notes.get_cloned(key) ?? "" }
+
+/// Whether the developer of `i` or its country is left out in Dev.
+fn App.dev_out(a: App, i: u64) -> bool {
+    if a.v.store.dev_not.is_empty() { return false }
+    for d in a.v.data.models[i].devs() { if a.v.store.dev_not.contains(d) { return true } }
+    false
+}
+
+/// `view.via_out`, as only the TUI knows what `x` can download. `keep` is `downloads_keep`.
+fn App.via_out(a: App, i: u64, keep: bool) -> bool {
+    modelcmp.view.via_out(a.v.data.models[i], a.v.store, a.v.any, a.left_downloads(i, keep))
+}
+
+/// Whether a download keeps a model whose harnesses are all left out in Via, on tab `only`:
+/// on `all` and `✓ selected`, where it counts as a model you have, not on `mine`, `★` or `✗`,
+/// whatever `a`, so `E` lists every model `mine` hides.
+fn App.downloads_keep(a: App, only: Option<u64>) -> bool { only == .Some(MARKED) || (only.is_none() && (a.all || a.no_access())) }
+
+/// Whether `x` can download `i` and that, not its harnesses, decides what Via's entries left
+/// out do to it (`view.via_out`): with `↓ downloadable` left out, or with `keep`
+/// (`downloads_keep`). Asked only then, as it is slow to find for every model.
+fn App.left_downloads(a: App, i: u64, keep: bool) -> bool {
+    !a.v.store.via_not.is_empty() && (keep || modelcmp.view.left_out(a.v.store, modelcmp.launch.DOWNLOAD)) && a.download(i).is_some()
+}
+
+/// `view.excluded`, knowing what `x` can download as `via_out` does.
+fn App.excluded(a: App, i: u64, keep: bool) -> bool {
+    a.v.store.excluded.contains(a.v.data.models[i].key) || modelcmp.view.left_out_by(a.v, i, a.left_downloads(i, keep)).is_some()
+}
+
+/// Whether "↓ downloadable" is left out and `x` can download `i`.
+fn App.download_out(a: App, i: u64) -> bool { modelcmp.view.left_out(a.v.store, modelcmp.launch.DOWNLOAD) && a.download(i).is_some() }
+
+/// What of the picks of the Dev, Price and Via dropdowns and the bounds model `i` fails, the
+/// ones on column `skip` aside but Price's minimum and Via's size, as `filtered` has them. The picks are
+/// the CLI's (`view.picked`), the Price level by the price shown.
+fn App.failing(a: App, i: u64, skip: u64) -> Option<Fail> {
+    let s = a.v.store
+    if skip != 1 && !s.dev_pick.is_empty() && !modelcmp.view.picked(a.v, i, s.dev_pick, [], .None, .None) { return .Some(.Pick(1)) }
+    if skip != modelcmp.cols.PRICE && !a.hidden(modelcmp.cols.PRICE) && s.price_pick is .Some(l) {
+        let ok = if a.val(i, modelcmp.cols.PRICE) is .Some(x) { x <= modelcmp.tiers.LEVELS[l] } else { false }
+        if !ok { return .Some(.Pick(modelcmp.cols.PRICE)) }
+    }
+    // The download is asked only when Via has a pick, as it may be `DOWNLOAD`.
+    if skip != modelcmp.cols.VIA && !s.via_pick.is_empty() && !modelcmp.view.picked(a.v, i, [], s.via_pick, .None, .Some(a.download(i).is_some())) {
+        return .Some(.Pick(modelcmp.cols.VIA))
+    }
+    for n in 0..a.bounds.len() {
+        let b = a.bounds[n]
+        if b.col == skip && !(skip == modelcmp.cols.PRICE && b.lo.is_finite()) && skip != modelcmp.cols.VIA { continue }
+        if a.hidden(b.col) { continue }
+        if !a.meets(i, b) { return .Some(.Bound(n)) }
+    }
+    .None
+}
+
+/// Whether model `i` is within the bound `b`, on Via the size of its GGUF copy, in GB.
+fn App.meets(a: App, i: u64, b: Limit) -> bool {
+    if b.col == modelcmp.cols.VIA {
+        let .Some(size) = a.size(i) else { return false }
+        let gb = size.to_f64() / 1.0e9
+        return gb >= b.lo && gb <= b.hi
+    }
+    let .Some(x) = a.val(i, b.col) else { return false }
+    modelcmp.cols.meets(b.col - modelcmp.cols.TEXT, a.col_bench(b.col), x, b.lo, b.hi)
+}
+
+/// Whether Via sorts by the size of the download alone: `↓ downloadable` is its only pick,
+/// so every row is one `x` can download, unless `E` shows the ones it hides.
+pub fn App.by_size(a: App) -> bool {
+    a.sort_col == modelcmp.cols.VIA && a.only != .Some(EXCLUDED) && a.v.store.via_pick.len() == 1 && a.v.store.via_pick[0] == modelcmp.launch.DOWNLOAD
+}
+
+/// Whether a bound on Via's size is on, which asks the size of every model with a GGUF copy.
+fn App.size_bound(a: App) -> bool {
+    for b in a.bounds { if b.col == modelcmp.cols.VIA { return true } }
+    false
+}
+
+/// The rows as the search has them, with typos only when nothing matches exactly, so "codex"
+/// does not also show Codestral.
+fn App.matching(mut a: App) -> Vec<u64> {
+    a.typos = false
+    let rows = a.filtered(NONE)
+    if rows.is_empty() && !a.query.trim().is_empty() {
+        a.typos = true
+        rows = a.filtered(NONE)
+    }
+    rows
+}
+
+/// Recompute the visible rows after any filter or data change, in the sort's order, keeping
+/// the selection.
+pub fn App.rebuild(mut a: App) {
+    a.keep_bounds()
+    let marked: u64 = 0
+    let out: u64 = 0
+    // Unmarking the last marked model, or a refresh dropping it, leaves S (and unfavoriting
+    // the last, F) for every model rather than an empty table.
+    // One out of reach shows in them too, as `filtered` keeps it.
+    let fav = false
+    let excluded = false
+    for i in 0..a.v.data.models.len() {
+        if a.v.store.marked.contains(a.v.data.models[i].key) {
+            marked += 1
+            if !a.accessible(i) { out += 1 }
+        }
+        if !fav && a.is_fav(a.v.data.models[i].key) { fav = true }
+        if !excluded && a.in_excluded(i) { excluded = true }
+    }
+    a.marked_shown = marked
+    a.marked_out = out
+    a.fav_shown = fav
+    a.excluded_shown = excluded
+    if a.only is .Some(tab) { if !a.tab_has(tab) { a.only = .None } }
+    let rows = a.matching()
+    // A task of your own is gone with its model, from under recommend's cursor too, which
+    // is then on `+ new task`.
+    a.task_cur = std.num.min(a.task_cur, a.task_count())
+    if a.on_new_task() { a.task_sel = 0 }
+    // A task an agent added while one is being written leaves the cursor on the text, and
+    // one it renamed or deleted ends the writing.
+    if a.edit_row() is .Some(at) {
+        a.task_cur = at
+    } else if a.input.mode == .Task {
+        a.input = Input {}
+        a.ended = true
+        a.fail_with("the task was renamed or deleted meanwhile")
+    }
+    // Before a task keeps only its line: the models every task's line is drawn from. `F` and
+    // `E` narrow none, as a favorite already takes its own tier and an excluded model is never
+    // recommended.
+    let pool = rows.clone()
+    if a.only == .Some(FAV) || a.only == .Some(EXCLUDED) {
+        let only = a.only
+        let typos = a.typos
+        a.only = .None
+        a.typos = false
+        pool = a.filtered(NONE)
+        if pool.is_empty() && typos {
+            a.typos = true
+            pool = a.filtered(NONE)
+        }
+        a.only = only
+        a.typos = typos
+    }
+    a.set_fronts(pool)
+    // `F` and `E` keep theirs off the line too: one out of reach or excluded is on none.
+    if a.task is .Some(t) && a.only != .Some(FAV) && a.only != .Some(EXCLUDED) {
+        // The same line the recommend panel and `list --task` show.
+        let line = a.line(modelcmp.fit.TASKS[t].name)
+        rows = rows.filter({ i => line.has(i) })
+    }
+    a.sort_rows(rows)
+    a.set_ext()
+}
+
+/// Every task's line, drawn from the models `pool` the filters let through, plus the task's
+/// favorite whatever the filters, excluded ones left out.
+fn App.set_fronts(mut a: App, pool: Vec<u64>) {
+    // Once for every task, as it is slow to find.
+    let usable: Vec<u64> = []
+    let ok: Vec<bool> = []
+    for i in 0..a.v.data.models.len() {
+        let u = a.usable(i)
+        ok.push(u)
+        if u { usable.push(i) }
+    }
+    let shown = pool.filter({ i => ok[i] })
+    // The built-in tasks, then your own with a benchmark: one without has no line to find,
+    // only its few favorites (`line`).
+    let names: Vec<str> = []
+    for t in modelcmp.fit.TASKS { names.push(t.name.clone()) }
+    for t in a.v.store.custom_tasks() { if a.v.store.task_bench(t).is_some() { names.push(t.clone()) } }
+    // A download counts on `all` and among the `✓ selected`, not on `mine`: there a model not on
+    // your machine is not one you have.
+    let counts = a.downloads_count()
+    let kept = pool.filter({ i => !a.excluded(i, counts) })
+    let room: Option<u64> = if counts { a.v.room() } else { .None }
+    let fronts: Vec<Front> = []
+    for task in names {
+        let line = modelcmp.view.line(a.v, shown, usable, task)
+        let local = modelcmp.view.local_best(a.v, kept, modelcmp.view.ranking(a.v.store, task), a.sizes, room)
+        fronts.push(Front { task: task.clone(), line, local })
+    }
+    a.fronts = fronts
+}
+
+fn App.set_ext(mut a: App) {
+    // Among the models to use: a muted row is grey throughout, so it holds no extreme, nor
+    // does a list price.
+    let rows: Vec<u64> = []
+    for r in a.rows { if !a.muted(r) { rows.push(r) } }
+    for c in 0..NCOL {
+        a.ext[c] = .None
+        if !modelcmp.cols.COLS[c].ranked { continue }
+        let lo = std.f64.INFINITY
+        let hi = std.f64.NEG_INFINITY
+        for r in rows {
+            if a.listed[r] && modelcmp.cols.COLS[c].price { continue }
+            if a.vals[r * NCOL + c] is .Some(x) {
+                lo = lo.min(x)
+                hi = hi.max(x)
+            }
+        }
+        if lo < hi { a.ext[c] = .Some(if modelcmp.cols.COLS[c].lower_better { Ext { best: lo, worst: hi } } else { Ext { best: hi, worst: lo } }) }
+    }
+}
+
+/// A row in a text column's order.
+struct TextRow { i: u64, text: str, size: Option<u64>, name: str }
+
+fn text_order(a: TextRow, b: TextRow, desc: bool) -> Ordering {
+    // Blanks last either way, as with numbers.
+    if a.text.is_empty() != b.text.is_empty() { return if a.text.is_empty() == desc { .Less } else { .Greater } }
+    let by = a.text.cmp(b.text)
+    if by != .Equal { return by }
+    if a.size.is_none() != b.size.is_none() { return if a.size.is_none() == desc { .Less } else { .Greater } }
+    let by_size = (a.size ?? 0).cmp(b.size ?? 0)
+    if by_size != .Equal { by_size } else { a.name.cmp(b.name) }
+}
+
+struct NumRow { i: u64, key: modelcmp.view.Key }
+
+/// Puts `rows` in the sort's order as the table's, keeping the selection: all a sort changes,
+/// as its rows are the same models.
+fn App.sort_rows(mut a: App, rows: Vec<u64>) {
+    // The rows move, so the selection follows its models and drops the ones filtered out.
+    let n = a.v.data.models.len()
+    let keep: Vec<u64> = []
+    if a.selected() < a.rows.len() { keep.push(a.rows[a.selected()]) }
+    let anchor = std.u64.MAX
+    let range: Vec<u64> = []
+    if a.visual is .Some(x) {
+        if x < a.rows.len() { anchor = a.rows[x] }
+        for k in 0..a.rows.len() { if a.in_range(k) && a.rows[k] < n { range.push(a.rows[k]) } }
+    }
+    let picked: Vec<u64> = []
+    for k in a.picked { if k < a.rows.len() && a.rows[k] < n { picked.push(a.rows[k]) } }
+    let sorted: Vec<u64> = []
+    if modelcmp.cols.numeric(a.sort_col).is_some() {
+        // ECI then names breaking ties, so the models with no score keep the index's order. On
+        // a task's line its score, so the rows keep the line's order: each cheaper scores lower.
+        let score: Vec<Option<f64>> = Vec.filled(n, .None)
+        if a.task is .Some(t) {
+            for e in a.line(modelcmp.fit.TASKS[t].name).front { score[e.i] = .Some(e.score) }
+        } else {
+            for i in rows { score[i] = a.v.data.models[i].eci }
+        }
+        let v: Vec<NumRow> = []
+        for i in rows { v.push(NumRow { i, key: modelcmp.view.Key { value: a.val(i, a.sort_col), tie: score[i], name: a.name_at(i) } }) }
+        let desc = a.descending
+        v.sort_by({ x, y => modelcmp.view.ranked(x.key, y.key, desc) })
+        for r in v { sorted.push(r.i) }
+    } else {
+        let v: Vec<TextRow> = []
+        for i in rows {
+            // Under Via, the ones that read alike go by the size their `↓` says, all of them with
+            // `↓ downloadable` the only pick.
+            let size: Option<u64> = if a.sort_col == modelcmp.cols.VIA && a.gettable(i) { a.size(i) } else { .None }
+            v.push(TextRow { i, text: a.sort_text(i), size, name: std.text.lower(a.v.data.models[i].name) })
+        }
+        let desc = a.descending
+        v.sort_by({ x, y => text_order(x, y, desc) })
+        if desc { v.reverse() }
+        for r in v { sorted.push(r.i) }
+    }
+    a.rows = sorted
+    let at: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    for k in 0..a.rows.len() { at[a.rows[k]] = k }
+    let sel: u64 = 0
+    if !keep.is_empty() && keep[0] < n && at[keep[0]] != std.u64.MAX { sel = at[keep[0]] }
+    a.visual = if anchor < n && at[anchor] != std.u64.MAX { .Some(at[anchor]) } else { .None }
+    a.picked.clear()
+    for i in picked { if at[i] != std.u64.MAX { a.picked.push(at[i]) } }
+    // A sort or a refresh can part the range's models: then they are picked one by one, as a
+    // range between its two ends would take in models that were never highlighted.
+    let ks: Vec<u64> = []
+    for i in range { if at[i] != std.u64.MAX { ks.push(at[i]) } }
+    a.sel = sel
+    let run = a.visual.is_some()
+    if a.visual is .Some(x) {
+        if ks.len() != std.num.max(x, sel) - std.num.min(x, sel) + 1 { run = false }
+        for k in ks { if !a.in_range(k) { run = false } }
+    }
+    if !run {
+        a.visual = .None
+        for k in ks { if !a.picked.contains(k) { a.picked.push(k) } }
+    }
+}
+
+/// What a text column sorts model `i` by.
+fn App.sort_text(a: App, i: u64) -> str {
+    let m = a.v.data.models[i]
+    if a.sort_col == 1 { return std.text.lower(m.developer) }
+    if a.sort_col == modelcmp.cols.VIA && !a.by_size() { return std.text.join(modelcmp.view.shown_via(m, a.v.any).map({ h => modelcmp.view.short(h) }), " ") }
+    if a.sort_col == modelcmp.cols.NOTES { return std.text.lower(a.note(m.key)) }
+    ""
+}
+
+/// Rebuild after a selection or flag changes: a row that drops out, under `S` or for being
+/// out of reach, leaves the cursor where it was, as selecting never moves it.
+pub fn App.rebuild_in_place(mut a: App) {
+    let at = a.selected()
+    let row = if at < a.rows.len() { a.rows[at] } else { std.u64.MAX }
+    a.rebuild()
+    let now = if a.selected() < a.rows.len() { a.rows[a.selected()] } else { std.u64.MAX }
+    if now != row { a.select(at) }
+}
+
+// ---------- the selection ----------
+
+/// Whether row `k` is in the visual range.
+fn App.in_range(a: App, k: u64) -> bool {
+    let .Some(x) = a.visual else { return false }
+    let y = a.selected()
+    k >= std.num.min(x, y) && k <= std.num.max(x, y)
+}
+
+/// Whether rows are selected: a visual range, picked rows, or both.
+pub fn App.selecting(a: App) -> bool { a.visual.is_some() || !a.picked.is_empty() }
+
+/// Whether row `k` is in the selection.
+pub fn App.is_selected(a: App, k: u64) -> bool { a.in_range(k) || a.picked.contains(k) }
+
+fn App.deselect(mut a: App) {
+    a.visual = .None
+    a.picked.clear()
+}
+
+/// Keys of the models a command acts on: in the table the highlighted rows, else the current
+/// one alone, marked or not (`V` highlights the marked ones, to act on them all).
+pub fn App.targets(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    if a.panel == .Table && a.selecting() {
+        for k in 0..a.rows.len() { if a.is_selected(k) { out.push(a.key_at(a.rows[k])) } }
+        return out
+    }
+    if a.current() is .Some(i) { out.push(a.key_at(i)) }
+    out
+}
+
+/// `space` on several, or `e`: sets the flag on every target, or clears it when all of them have
+/// it. Ends the table's highlight when it acted on it, and says what happened when it was more
+/// than one model.
+fn App.flag(mut a: App, marks: bool) -> Option<Effect> {
+    let keys = a.targets()
+    let on = false
+    for k in keys { if !(if marks { a.v.store.marked.contains(k) } else { a.v.store.excluded.contains(k) }) { on = true } }
+    for k in keys {
+        if marks {
+            if a.v.store.marked.contains(k) != on { a.v.store.toggle_marked(k) }
+        } else if a.v.store.excluded.contains(k) != on { a.v.store.toggle_excluded(k) }
+    }
+    if keys.len() > 1 { a.status = "${if on { "" } else if marks { "de" } else { "un" }}${if marks { "selected" } else { "excluded" }} ${keys.len()} models" }
+    // A panel's model is not the highlight, which stays as `space` there leaves it.
+    if a.panel == .Table { a.deselect() }
+    a.rebuild_in_place()
+    if keys.is_empty() { .None } else { .Some(.Save) }
+}
+
+fn App.toggle_mark(mut a: App) {
+    let .Some(i) = a.current() else { return }
+    a.v.store.toggle_marked(a.key_at(i))
+    a.rebuild_in_place()
+}
+
+/// The selected models the data has, in the order they were selected.
+pub fn App.marked_models(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in a.v.store.marked { if a.at(k) is .Some(i) { out.push(i) } }
+    out
+}
+
+/// Compare's columns over the models `ms`: its rows (`view.compare_rows`) but the names'.
+pub fn App.compare_cols(a: App, ms: Vec<u64>) -> Vec<modelcmp.view.Row> {
+    let gets: Vec<str> = []
+    for i in ms { gets.push(a.download(i) ?? "") }
+    let rows = modelcmp.view.compare_rows(a.v, ms, gets)
+    let _ = try rows.remove(0)
+    rows
+}
+
+/// The models compare shows, sorted by its column.
+pub fn App.compare_models(a: App) -> Vec<u64> {
+    let ms = a.marked_models()
+    let .Some(label) = a.compare_sort else { return ms }
+    let cols = a.compare_cols(ms)
+    modelcmp.view.compare_order(ms.len(), cols, label, a.compare_desc).map({ k => ms[k] })
+}
+
+/// `s` in compare: sort by the cursor's column, best first, and again to reverse, the
+/// cursor staying on its model.
+fn App.sort_compare(mut a: App) {
+    let cols = a.compare_cols(a.marked_models())
+    if cols.is_empty() { return }
+    let c = cols[std.num.min(a.compare_col, cols.len() - 1)].clone()
+    let on = a.current()
+    // Best first: numbers by which is better, text A-Z.
+    a.compare_desc = if a.compare_sort == .Some(c.label.clone()) { !a.compare_desc } else { c.higher }
+    a.compare_sort = .Some(c.label.clone())
+    a.compare_sel = 0
+    let ms = a.compare_models()
+    for k in 0..ms.len() { if on == .Some(ms[k]) { a.compare_sel = k } }
+}
+
+// ---------- which models are yours ----------
+
+/// Whether the table row shows a ★, so `F` keeps it: `starred` without recommend's cursor,
+/// which the table ignores.
+fn App.is_fav(a: App, key: str) -> bool { a.v.store.is_favorite(task_name(a.task), key) }
+
+fn task_name(t: Option<u64>) -> Option<str> { if t is .Some(i) { .Some(modelcmp.fit.TASKS[i].name.clone()) } else { .None } }
+
+/// The task `f` and the ★ mark refer to: the one under the cursor in recommend, else the
+/// picked one. None on a task of your own, whose ★ is that of any task.
+pub fn App.task_at_hand(a: App) -> Option<u64> { if a.panel == .Recommend { a.cur_task() } else { a.task } }
+
+/// Whether the model's row shows a ★: it is the favorite for the task at hand, or with no
+/// task for any. One ★ either way; the status bar and the detail name the tasks.
+pub fn App.starred(a: App, key: str) -> bool { a.v.store.is_favorite(task_name(a.task_at_hand()), key) }
+
+/// Whether `E` shows model `i`: excluded with `e`, or one you have access to or selected that
+/// the filters exclude, a pick or a bound as an entry left out of a dropdown. Not `in_reach`, so
+/// `E` is the same from `mine` as from `all`.
+fn App.in_excluded(a: App, i: u64) -> bool {
+    let k = a.v.data.models[i].key
+    a.v.store.excluded.contains(k) || ((a.accessible(i) || a.v.store.marked.contains(k)) && a.hidden_out(i))
+}
+
+/// Whether model `i` is excluded, with `e` or by a filter, a pick or a bound too, in reach or not.
+fn App.hidden_out(a: App, i: u64) -> bool { a.excluded(i, false) || a.failing(i, NONE).is_some() }
+
+/// Why `E` shows the model under the cursor with a grey `✗`: the filter that hides it, as
+/// `view.left_out_by` says it, or a pick or bound of the TUI's own, as `↓ downloadable picked in
+/// Via` or `FrontierCode≥60`. None off `E`, and for a model excluded with `e`, its red `✗` saying so.
+pub fn App.hidden_by(a: App) -> Option<str> {
+    if a.panel != .Table || a.only != .Some(EXCLUDED) || a.rows.is_empty() { return .None }
+    let i = a.rows[a.selected()]
+    if a.v.store.excluded.contains(a.v.data.models[i].key) { return .None }
+    let out = modelcmp.view.left_out_by(a.v, i, a.left_downloads(i, false))
+    if out.is_some() { return out }
+    let .Some(f) = a.failing(i, NONE) else { return .None }
+    match f {
+        .Bound(n) => {
+            let b = a.bounds[n]
+            .Some(modelcmp.view.bound_said(a.col_name(b.col), b.col, b.lo, b.hi, a.col_bench(b.col)))
+        },
+        .Pick(c) => {
+            if c == modelcmp.cols.VIA { return .Some("${std.text.join(a.v.store.via_pick, ", ")} picked in Via") }
+            if c == 1 { return .Some("${std.text.join(a.v.store.dev_pick, ", ")} picked in Dev") }
+            .Some("${modelcmp.tiers.level_label(a.v.store.price_pick ?? 0)} picked in Price")
+        },
+    }
+}
+
+/// Whether the user has access to `i` whatever `a`, as its Via shows.
+pub fn App.accessible(a: App, i: u64) -> bool { a.v.data.models[i].available || !a.v.any }
+
+/// Whether `i` is one to use: accessible, or any with `a` or none available. Only these are
+/// recommended: a selected model out of reach shows, as `F` and `E` show theirs, but is never a pick.
+pub fn App.in_reach(a: App, i: u64) -> bool { a.all || a.accessible(i) }
+
+/// Whether access to no model was found, so every model shows; not so before the data is
+/// in, nor while a harness with no listing yet is still asked for its models.
+pub fn App.no_access(a: App) -> bool { !a.v.data.models.is_empty() && !a.v.any && !a.v.data.listing }
+
+/// Whether `i` is drawn muted: excluded, or one you have no access to.
+pub fn App.muted(a: App, i: u64) -> bool { a.v.store.excluded.contains(a.v.data.models[i].key) || !a.accessible(i) }
+
+/// Whether `i` can be recommended: in reach and not excluded.
+fn App.usable(a: App, i: u64) -> bool { a.in_reach(i) && !modelcmp.view.excluded(a.v, i) && !a.download_out(i) }
+
+// ---------- the tabs ----------
+
+/// Whether tab `i` has anything to show.
+pub fn App.tab_has(a: App, i: u64) -> bool {
+    if i == MINE { return !a.no_access() }
+    if i == MARKED { return a.marked_shown > 0 }
+    if i == FAV { return a.fav_shown }
+    if i == EXCLUDED { return a.excluded_shown }
+    // It takes two models.
+    if i == COMPARE { return a.marked_shown >= 2 }
+    true
+}
+
+/// Whether tab `i` is on: a panel's alone while it is open, else mine or all while none of
+/// `S` `F` `E` is, and the one of those that is.
+pub fn App.tab_on(a: App, i: u64) -> bool {
+    let panel: Option<u64> = if a.input.mode == .Choose && a.input.kind == .Theme { .Some(THEME) } else if a.panel == .Recommend { .Some(RECOMMEND) } else if a.panel == .Compare { .Some(COMPARE) } else { .None }
+    if panel.is_some() || i >= RECOMMEND { panel == .Some(i) } else { i == a.table_tab() }
+}
+
+/// The table's tab: mine, all, or the one of `S` `F` `E` that is on, under a panel's tab too.
+pub fn App.table_tab(a: App) -> u64 { a.only ?? (if a.all || a.no_access() { ALL } else { MINE }) }
+
+/// The tab of the models recommend ranks, the one on in its `from` line: `F` and `E` aside,
+/// as they narrow none.
+pub fn App.among_on(a: App) -> u64 {
+    if a.only is .Some(i) { if i < FAV { return i } }
+    if a.all || a.no_access() { ALL } else { MINE }
+}
+
+// ---------- the tasks and their lines ----------
+
+/// The built-in task under recommend's cursor, which runs over `TASKS` and then your own.
+fn App.cur_task(a: App) -> Option<u64> { if a.task_cur < modelcmp.fit.TASKS.len() { .Some(a.task_cur) } else { .None } }
+
+/// The task of your own under recommend's cursor.
+pub fn App.custom_at(a: App) -> Option<str> { a.custom_task(a.task_cur) }
+
+/// The task of your own on recommend's row `i`, after the built-in tasks.
+pub fn App.custom_task(a: App, i: u64) -> Option<str> {
+    if i < modelcmp.fit.TASKS.len() { return .None }
+    a.v.store.custom_tasks().get_cloned(i - modelcmp.fit.TASKS.len())
+}
+
+/// The name of the task on recommend's row `i`.
+pub fn App.task_named(a: App, i: u64) -> Option<str> { if i < modelcmp.fit.TASKS.len() { task_name(.Some(i)) } else { a.custom_task(i) } }
+
+/// How many tasks recommend lists: the built-in ones and your own.
+pub fn App.task_count(a: App) -> u64 { modelcmp.fit.TASKS.len() + a.v.store.custom_tasks().len() }
+
+/// Whether recommend's cursor is on `+ new task`, the row after the last task.
+pub fn App.on_new_task(a: App) -> bool { a.task_cur == a.task_count() }
+
+/// The line of the task named `name` in recommend (`view.line`): as of the last `rebuild` for a
+/// built-in task or one of your own with a benchmark, else the models you gave the task that are
+/// ones to use, cheapest first, found on the spot as they are few.
+pub fn App.line(a: App, name: str) -> modelcmp.view.Line {
+    for f in a.fronts { if f.task == name { return f.line.clone() } }
+    // Its few favorites first: `usable` prices each model it is asked of.
+    let all: Vec<u64> = []
+    for s in modelcmp.store.task_slots(name) {
+        if a.v.store.favorite.get_cloned(s) is .Some(k) { if a.at(k) is .Some(i) { if !all.contains(i) && a.usable(i) { all.push(i) } } }
+    }
+    all.sort()
+    modelcmp.view.line(a.v, [], all, name)
+}
+
+/// The best model for the task named `name` your machine runs, on `all` one it can download
+/// too (`view.local_best`), excluded ones aside. As of the last `rebuild`: none for a task
+/// of your own with no benchmark, which has nothing to rank it by.
+pub fn App.local_best(a: App, name: str) -> Option<modelcmp.view.Entry> {
+    for f in a.fronts { if f.task == name { return f.local } }
+    .None
+}
+
+/// What each tier of recommend's task `i` picks, as `--tier` does, with its score: your
+/// favorite for the tier, else on a built-in task the tier's pick of its frontier, and whether
+/// the best model your machine runs took it. Empty when there is no such task.
+pub fn App.tier_picks(a: App, i: u64) -> Vec<modelcmp.view.Picked> {
+    let .Some(name) = a.task_named(i) else { return [] }
+    modelcmp.view.tier_picks(a.v, a.line(name), a.local_best(name), name)
+}
+
+/// What `tier` of `t` picks with no favorite, as the grid would, and whether the best model
+/// your machine runs took it.
+pub fn App.recommended(a: App, task: str, tier: str) -> modelcmp.view.Recommended {
+    modelcmp.view.recommended(a.v, a.line(task), a.v.store.tier_cap(tier), a.local_best(task))
+}
+
+/// Whether recommend's tiers weigh a download that fits (`set_fronts`): on `all` and among the
+/// `✓ selected`, where you put it, not on `mine`.
+fn App.downloads_count(a: App) -> bool { a.all || a.only == .Some(MARKED) }
+
+/// Whether a search, a dropdown or a bound narrows the models too.
+pub fn App.filtered_too(a: App) -> bool { !a.query.trim().is_empty() || a.filters_exclude() }
+
+// ---------- downloads ----------
+
+/// What is known of the download of `key`.
+pub fn App.known(a: App, key: str) -> Option<Download> { if a.sizes.get_cloned(key) is .Some(b) { .Some(.Size(b)) } else { a.asked.get_cloned(key) } }
+
+/// Whether a runner of this machine can get model `i`.
+fn App.gettable(a: App, i: u64) -> bool {
+    let m = a.v.data.models[i]
+    // The cheap half of `launch.getters` first: this is asked of every model.
+    let some = !a.v.here.install.is_empty()
+    for h in a.v.here.have { if !m.via.contains(h) { some = true } }
+    some && !modelcmp.launch.getters(m, a.v.here).is_empty()
+}
+
+/// Whether `i` is local: one your machine runs, and with `a` one it can, as ollama or
+/// llama.cpp can download it from its Hugging Face repo (`x`, `modelcmp get`).
+fn App.local(a: App, i: u64) -> bool { a.v.data.models[i].here() || (a.all && a.v.data.models[i].hf_repo().is_some()) }
+
+/// The models whose download's size is still to ask for, `most` at most: the one under the
+/// cursor, and the local ones and the ones Via marks `↓` among the table's rows on screen, so Via
+/// shows it and `x` has it by the time it is pressed.
+fn App.unsized_models(a: App, most: u64) -> Vec<u64> {
+    let ask: Vec<u64> = []
+    if a.current() is .Some(i) { ask.push(i) }
+    for k in a.offset..std.num.max(a.offset, std.num.min(a.rows.len(), a.offset + a.page)) { if a.local(a.rows[k]) || a.gettable(a.rows[k]) { ask.push(a.rows[k]) } }
+    let idle = true
+    a.asked.for_each({ _, d => if d == .Awaited { idle = false } })
+    if idle {
+        // A bound on Via's size hides a model whose size is not known: every one is asked for,
+        // a screenful at a time.
+        if a.size_bound() { for i in 0..a.v.data.models.len() { ask.push(i) } }
+        // So does a sort by size, of the rows.
+        if a.by_size() { ask.append_cloned(a.rows) }
+        // Recommend's tiers weigh the best model your machine can download (`local_best`).
+        if a.panel == .Recommend && a.downloads_count() && a.v.room().is_some() {
+            for i in 0..a.v.data.models.len() { if a.known(a.v.data.models[i].key).is_none() && modelcmp.view.wants_size(a.v, i) { ask.push(i) } }
+        }
+    }
+    let out: Vec<u64> = []
+    for i in ask {
+        if out.len() >= most { break }
+        let m = a.v.data.models[i]
+        // Once each: the model under the cursor is a row on screen too.
+        if a.known(m.key).is_none() && m.hf_repo().is_some() && !out.contains(i) { out.push(i) }
+    }
+    out
+}
+
+/// Whether a size is still to ask for. Asked ahead of `x`, once the cursor rests, and once
+/// until a refresh.
+pub fn App.size_wanted(a: App) -> bool { !a.unsized_models(1).is_empty() }
+
+pub struct Ask { key: str, repo: str }
+
+/// The questions of those sizes: of one a runner here has too, as its details say the size.
+// ponytail: a screenful asked at once, two requests each, to queue if Hugging Face
+// starts refusing (429).
+pub fn App.size_ask(mut a: App) -> Vec<Ask> {
+    let out: Vec<Ask> = []
+    for i in a.unsized_models(std.num.max(a.page, 1) + 1) {
+        out.push(Ask { key: a.key_at(i), repo: a.v.data.models[i].hf_repo() ?? "" })
+        a.asked.insert(a.key_at(i), .Awaited)
+    }
+    out
+}
+
+pub struct Answer { key: str, said: Download }
+
+/// Hugging Face's answers on the downloads of models, which `x` goes by from now on. Its open
+/// list says them too, on the entries, which stay where they are under the cursor.
+pub fn App.sized(mut a: App, answers: Vec<Answer>) {
+    let again = false
+    for x in answers {
+        let said: str = ""
+        if x.said is .Size(b) {
+            let _ = a.asked.remove(x.key)
+            a.sizes.insert(x.key.clone(), b)
+            // Via sorts by it, and recommend's tiers weigh the download where it counts.
+            if a.sort_col == modelcmp.cols.VIA || a.size_bound() || a.downloads_count() { again = true }
+            said = " (${modelcmp.view.gb(b)})"
+        } else {
+            a.asked.insert(x.key.clone(), x.said)
+            if x.said != .Gone { continue }
+            // A model with no copy leaves the ones picked by `DOWNLOAD`.
+            if a.v.store.via_pick.contains(modelcmp.launch.DOWNLOAD) { again = true }
+            said = " (no GGUF copy)"
+        }
+        // The list `K` or `q` is open over takes it too.
+        said_on(mut a.input, x.key, said)
+        said_on(mut a.keys_from, x.key, said)
+        said_on(mut a.asked_from, x.key, said)
+    }
+    // Once for the answers that came together, not once each.
+    if again { a.rebuild() }
+}
+
+fn said_on(mut i: Input, key: str, said: str) {
+    if i.mode != .Choose || i.kind != .Launch { return }
+    for k in 0..i.items.len() { if got(i.items[k].effect) == .Some(key.clone()) { i.items[k].label.push(said) } }
+}
+
+/// The key of the model a `modelcmp get` of `x`'s list downloads.
+pub fn got(e: Effect) -> Option<str> {
+    if e is .Launch(c) { if c.len() > 2 && c[1] == "get" { return .Some(c[2].clone()) } }
+    .None
+}
+
+/// The size of the model's GGUF copy on Hugging Face, once known, which its details say.
+pub fn App.size(a: App, i: u64) -> Option<u64> { a.sizes.get_cloned(a.v.data.models[i].key) }
+
+/// Whether the model's download fits in the memory local models run in (`View.room`), as
+/// its size's colour says: None while its size or the memory is not known.
+pub fn App.fits_here(a: App, i: u64) -> Option<bool> {
+    let .Some(size) = a.size(i) else { return .None }
+    let .Some(room) = a.v.room() else { return .None }
+    .Some(size <= room)
+}
+
+/// What Via says of a model `x` can download: `↓`, and the download's size once known. None
+/// for one it offers no download of, as Hugging Face has no GGUF copy of it or a runner
+/// here has it already.
+pub fn App.download(a: App, i: u64) -> Option<str> {
+    if !a.gettable(i) { return .None }
+    match a.known(a.v.data.models[i].key) {
+        .Some(d) => {
+            if d is .Size(b) { return .Some("↓ ${modelcmp.view.gb(b)}") }
+            if d == .Gone { .None } else { .Some("↓") }
+        },
+        .None => .Some("↓"),
+    }
+}
+
+// ---------- refreshes and messages ----------
+
+/// A background refresh finished.
+pub fn App.refreshed(mut a: App, move res: Result<modelcmp.cache.Data, str>, here: modelcmp.harness.Machine) {
+    // A runner may be installed since, and the sizes that did not come are asked for again.
+    a.v.here = here.clone()
+    a.asked.retain({ _, d => d != .NoAnswer })
+    a.refreshing = false
+    a.refresh_failed = res.is_err()
+    match move res {
+        .Ok(d) => {
+            // An error still standing, as the start's of an unreadable user.json, is not
+            // replaced by the news that the refresh went well. Why a key did nothing is.
+            // The news replaces no other message either. Its warnings are the frame's `⚠` and
+            // `!`'s. What changed in `mine` is said in its place, and left for the next refresh
+            // to say when another message stands.
+            a.set_data(move d)
+            if a.status.is_empty() || (a.failed && a.refused) { a.say(a.mine_news() ?? "data refreshed") }
+        },
+        .Err(e) => a.fail_with("refresh failed: $e"),
+    }
+}
+
+/// The names `x` has and `y` has not, sorted.
+fn names_only(x: std.BTreeMap<str, str>, y: std.BTreeMap<str, str>) -> Vec<str> {
+    let v: Vec<str> = []
+    x.for_each({ k, n => if !y.contains(k) { v.push(n.clone()) } })
+    v.sort()
+    v
+}
+
+/// The models you have access to that are new or gone since `mine`, which then has the data's,
+/// as `mine: 2 new, 1 gone (+GPT-5.5, +Opus 5, −Gemini 3 Pro)`, three named at most. None when
+/// none is, or with none known before, as at the first start.
+pub fn App.mine_news(mut a: App) -> Option<str> {
+    // A refresh with no models, or with no harness that answered, is no news that every one
+    // is gone, and is not kept: `mine` empty is the first start.
+    if !a.v.any { return .None }
+    let now: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for m in a.v.data.models { if m.available { now.insert(m.key.clone(), m.name.clone()) } }
+    let same = now.len() == a.mine.len()
+    now.for_each({ k, n => if a.mine.get_cloned(k) != .Some(n.clone()) { same = false } })
+    if same { return .None }
+    let before = std.mem.replace(mut a.mine, now)
+    a.mine_changed = true
+    let new = names_only(a.mine, before)
+    // A model whose key changed and name did not is neither, one of each name at a time.
+    let gone: Vec<str> = []
+    for g in names_only(before, a.mine) {
+        let at = new.len()
+        for i in 0..new.len() { if new[i] == g { at = i } }
+        if at < new.len() { let _ = try new.remove(at) } else { gone.push(g.clone()) }
+    }
+    if before.is_empty() || new.len() + gone.len() == 0 { return .None }
+    let counts: Vec<str> = []
+    if !new.is_empty() { counts.push("${new.len()} new") }
+    if !gone.is_empty() { counts.push("${gone.len()} gone") }
+    let signed: Vec<str> = []
+    for n in new { signed.push("+$n") }
+    for n in gone { signed.push("−$n") }
+    let more = if signed.len() > 3 { " and ${signed.len() - 3} more" } else { "" }
+    signed.truncate(3)
+    .Some("mine: ${std.text.join(counts, ", ")} (${std.text.join(signed, ", ")}$more)")
+}
+
+/// The outcome of an action in the status bar.
+pub fn App.say(mut a: App, text: str) {
+    a.failed = false
+    a.refused = false
+    a.status = text.clone()
+}
+
+/// An error there, in red.
+pub fn App.fail_with(mut a: App, text: str) {
+    a.failed = true
+    a.refused = false
+    a.status = text.clone()
+}
+
+/// Why a key or a click did nothing, in red as an error is. Unlike one, the outcome of a
+/// refresh replaces it.
+fn App.refuse(mut a: App, why: str) {
+    a.fail_with(why)
+    a.refused = true
+}
+
+/// The frame's `⟳ refreshing` says it is under way, so the message is cleared.
+pub fn App.refresh(mut a: App) -> Option<Effect> {
+    a.status = ""
+    a.failed = false
+    if a.refreshing { return .None }
+    a.refreshing = true
+    // One may be uploaded since, or found by a newer modelcmp: the shell forgets them too.
+    a.asked.retain({ _, d => d != .Gone })
+    .Some(.Refresh)
+}
+
+/// Whether the last refresh warned of an issue that `z` has not silenced: the frame's `⚠`.
+pub fn App.loud(a: App) -> bool {
+    let .Some(w) = a.v.data.warning else { return false }
+    for i in w.split(modelcmp.refresh.SEP) { if !a.v.store.silenced.contains(i) { return true } }
+    false
+}
+
+// ---------- the filters ----------
+
+/// The entries of `col`'s dropdown left out with `e`, as it names them.
+pub fn App.left_out(a: App, col: u64) -> Vec<str> {
+    if col == 1 { return a.v.store.dev_not.clone() }
+    if col == modelcmp.cols.VIA { return a.v.store.via_not.clone() }
+    if col == modelcmp.cols.PRICE && a.v.store.price_not is .Some(l) { return [modelcmp.tiers.level_label(l)] }
+    []
+}
+
+/// Whether the filters exclude models but `e`: an entry of the Dev, Price or Via dropdown left
+/// out or picked, or a bound.
+pub fn App.filters_exclude(a: App) -> bool {
+    let s = a.v.store
+    !s.dev_not.is_empty() || !s.via_not.is_empty() || s.price_not.is_some() || !s.dev_pick.is_empty() || !s.via_pick.is_empty() || s.price_pick.is_some() || !a.bounds.is_empty()
+}
+
+/// Takes back every entry of the Dev, Price and Via dropdowns left out or picked, and the
+/// bounds: what excludes models but `e`.
+fn App.clear_left_out(mut a: App) {
+    let via = !a.v.store.via_pick.is_empty() || !a.v.store.via_not.is_empty()
+    a.v.store.dev_not.clear()
+    a.v.store.via_not.clear()
+    a.v.store.price_not = .None
+    a.v.store.dev_pick.clear()
+    a.v.store.via_pick.clear()
+    a.v.store.price_pick = .None
+    a.bounds.clear()
+    // The ones a pick waiting for the other source's data keeps in the store too.
+    if !a.v.store.bounds.is_empty() { a.bounds_changed = true }
+    a.v.store.bounds.clear()
+    // The price was the one on Via's harnesses.
+    if via { a.reprice() }
+}
+
+/// `c`: the search, bounds, task, `S` `F` `E` and the dropdowns' entries picked and left out
+/// gone, which the store keeps for the CLI, so it saves when there were any.
+fn App.clear_filters(mut a: App) -> Option<Effect> {
+    let save = a.filters_exclude()
+    a.query = ""
+    a.clear_left_out()
+    a.drop_benches()
+    let _ = a.drop_task()
+    a.only = .None
+    a.rebuild()
+    if save { .Some(.Save) } else { .None }
+}
+
+/// The task gone, and the sort it set back to the default: whether there was one.
+fn App.drop_task(mut a: App) -> bool {
+    if a.task.is_none() { return false }
+    a.task = .None
+    a.default_sort()
+    true
+}
+
+fn without(mut v: Vec<str>, i: u64) { if i < v.len() { let _ = try v.remove(i) } }
+
+/// A click on a filter's ×: that filter gone, as `c` takes them all. A dropdown's is saved
+/// here, and a bound as `rebuild` keeps it (`take_bounds_changed`).
+fn App.drop_filter(mut a: App, f: Filter) -> Option<Effect> {
+    let via = false
+    let save = true
+    match f {
+        .Query => {
+            a.query = ""
+            save = false
+        },
+        .Task => {
+            let _ = a.drop_task()
+            save = false
+        },
+        .Bound { col, min } => {
+            a.bounds.retain({ b => b.col != col || b.lo.is_finite() != min })
+            save = false
+        },
+        .Pick(p) => match p {
+            .Dev => a.v.store.dev_pick.clear(),
+            .Price => { a.v.store.price_pick = .None },
+            .Via => a.v.store.via_pick.clear(),
+            .DevNot => a.v.store.dev_not.clear(),
+            .PriceNot => { a.v.store.price_not = .None },
+            .ViaNot => a.v.store.via_not.clear(),
+        },
+        // That entry alone, as the dropdown's space or `e` on it takes it back.
+        .Entry { pick, i } => match pick {
+            .Dev => without(mut a.v.store.dev_pick, i),
+            .Via => without(mut a.v.store.via_pick, i),
+            .DevNot => without(mut a.v.store.dev_not, i),
+            _ => without(mut a.v.store.via_not, i),
+        },
+    }
+    if f is .Pick(p) { via = p == .Via || p == .ViaNot }
+    if f is .Entry { pick, .. } { via = pick == .Via || pick == .ViaNot }
+    // The price was the one on Via's harnesses, which `reprice` rebuilds with.
+    if via { a.reprice() } else { a.rebuild() }
+    if save { .Some(.Save) } else { .None }
+}

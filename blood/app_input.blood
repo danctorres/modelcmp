@@ -1,0 +1,584 @@
+/// The TUI's keys while something is typed, asked or chosen.
+namespace modelcmp.app
+
+/// Keys while typing a search, a note or a bound, answering a question, or in a list.
+fn App.input_key(mut a: App, k: Key) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    if a.input.mode == .Choose && a.input.list.editing { return a.edit_key(k) }
+    match a.input.mode {
+        .None => .None,
+        .Search => {
+            a.search_key(k)
+            .None
+        },
+        .Note => a.note_key(k),
+        .Task => match k.code {
+            .Enter => a.task_enter(),
+            _ => {
+                // Tab: the other field, the name or what the task is about.
+                if k.code == .Esc { a.input = Input {} } else if k.code == .Tab || k.code == .BackTab { a.input.edit.switch() } else { a.input.edit.key(k) }
+                .None
+            },
+        },
+        .Cap => a.cap_key(k),
+        .Bound => a.bound_key(k),
+        .Menu => a.menu_key(k),
+        .Choose => a.choose_key(k),
+        .Bind => a.bind(a.input.bind, k),
+        .Quit => {
+            if k.code == .Char('q') { return .Some(.Quit) }
+            a.input = std.mem.replace(mut a.asked_from, Input {})
+            .None
+        },
+        _ => a.answer(k.code),
+    }
+}
+
+/// The answer to a question: its own key again does it, any other does not.
+fn App.answer(mut a: App, code: Code) -> Option<Effect> {
+    let mode = a.input.mode
+    let task = a.input.key.clone()
+    a.input = Input {}
+    match mode {
+        .Upgrade => { if code == .Char('U') { return .Some(.Upgrade) } },
+        .Unfavorite => {
+            if code == .Char('D') {
+                a.v.store.favorite.clear()
+                a.rebuild_in_place()
+                a.status = "unfavorited every model"
+                return .Some(.Save)
+            }
+        },
+        .Reset => {
+            if code == .Char('Z') {
+                a.v.store.keys.clear()
+                a.status = "every key is back to its default"
+                return .Some(.Save)
+            }
+        },
+        .DeleteTask => {
+            if code == .Char('D') {
+                a.v.store.delete_task(task)
+                a.rebuild_in_place()
+                a.task_sel = 0
+                a.status = "deleted $task"
+                return .Some(.Save)
+            }
+        },
+        _ => {
+            if code == .Char('X') {
+                // What the filters exclude too, as `E` shows their models.
+                a.v.store.excluded.clear()
+                a.clear_left_out()
+                a.rebuild_in_place()
+                a.status = "unexcluded every model"
+                return .Some(.Save)
+            }
+        },
+    }
+    .None
+}
+
+fn App.search_key(mut a: App, k: Key) {
+    let overlay = a.overlay_search()
+    let before = if overlay { a.overlay_query.clone() } else { a.query.clone() }
+    match k.code {
+        .Enter => { a.input = Input {} },
+        .Esc => {
+            let was = a.input.was.clone()
+            a.input = Input {}
+            if overlay {
+                // A panel goes back to where the search started, as in vim, with no match
+                // count left in the status bar.
+                let f = a.search_from
+                a.overlay_query = was
+                a.hit = f.hit
+                a.hit_jump = false
+                a.scroll = f.scroll
+                a.among = f.among
+                a.rec_col = f.rec_col
+                a.task_cur = f.task_cur
+                a.task_sel = f.task_sel
+                a.help_sel = f.help_sel
+                a.status = ""
+                return
+            }
+            a.query = was
+        },
+        // In a panel to the next / previous match, as `n` `N`, and with nothing typed
+        // yet a move as ever. The table's search leaves only matches, so a move there is to one.
+        .Down | .Up => {
+            let n: i64 = if k.code == .Down { 1 } else { -1 }
+            return if overlay && !a.overlay_query.is_empty() { a.next_hit(n) } else { a.move_by(n, true) }
+        },
+        _ => {
+            let took = if overlay { edit(mut a.overlay_query, mut a.input.cur, k, any_char) } else { edit(mut a.query, mut a.input.cur, k, any_char) }
+            if !took { return }
+        },
+    }
+    // Not on a key that only moves in the text.
+    if !overlay && a.query != before { a.rebuild() }
+    // A panel keeps every line, so a new search goes to its first match.
+    if overlay && !a.overlay_query.is_empty() && a.overlay_query != before { a.next_hit(0) }
+}
+
+fn App.note_key(mut a: App, k: Key) -> Option<Effect> {
+    if k.code != .Enter && k.code != .Esc {
+        let _ = edit(mut a.input.text, mut a.input.cur, k, any_char)
+        return .None
+    }
+    let i = std.mem.replace(mut a.input, Input {})
+    a.col = i.back_col
+    a.hscroll = i.back_scroll
+    if k.code == .Esc { return .None }
+    modelcmp.store.set_text(mut a.v.store.notes, i.key, i.text)
+    // Search and the Notes sort read notes.
+    a.rebuild_in_place()
+    .Some(.Save)
+}
+
+fn App.cap_key(mut a: App, k: Key) -> Option<Effect> {
+    if k.code == .Esc {
+        a.input = Input {}
+        return .None
+    }
+    let fresh = std.mem.replace(mut a.input.fresh, false)
+    let typed = k.code is .Char(c) && in_price(c)
+    if fresh && (typed || k.code == .Backspace || k.code == .Delete) {
+        // The cap it had goes, for the one typed.
+        a.input.text = if k.code is .Char(c) { std.text.from_scalar(c) } else { "" }
+        a.input.cur = a.input.text.len()
+        a.status = ""
+        return .None
+    }
+    if edit(mut a.input.text, mut a.input.cur, k, in_price) {
+        a.status = ""
+        return .None
+    }
+    if k.code != .Enter { return .None }
+    // Nothing typed is back to the default.
+    let text = a.input.text.clone()
+    let cap = modelcmp.cols.number(text)
+    if !text.is_empty() && cap.is_none() {
+        a.fail_with("$text is not a valid price")
+        return .None
+    }
+    if a.v.store.set_tier_cap(modelcmp.tiers.TIERS[a.input.tier].name, cap) is .Err(e) {
+        a.fail_with(e.clone())
+        return .None
+    }
+    a.input = Input {}
+    // The lines split at the caps (`view.line`).
+    a.rebuild_in_place()
+    .Some(.Save)
+}
+
+fn App.bound_key(mut a: App, k: Key) -> Option<Effect> {
+    if k.code == .Esc {
+        a.input = Input {}
+        return .None
+    }
+    if edit(mut a.input.text, mut a.input.cur, k, in_bound_text) || k.code != .Enter { return .None }
+    let i = std.mem.replace(mut a.input, Input {})
+    let v: Option<f64> = .None
+    if modelcmp.cols.numeric(i.col) is .Some(c) { v = modelcmp.cols.read(c, i.text, !i.min) }
+    // Via's in GB, as its `↓` says the size.
+    else if modelcmp.cols.number(i.text) is .Some(x) { if x.is_finite() && x >= 0.0 { v = .Some(x) } }
+    if v is .Some(x) {
+        // A new bound on a column replaces the old one of the same kind, and a
+        // maximum on Price the level picked in its dropdown.
+        a.bounds.retain({ b => b.col != i.col || b.lo.is_finite() != i.min })
+        a.bounds.push(if i.min { Limit { col: i.col, lo: x, hi: std.f64.INFINITY } } else { Limit { col: i.col, lo: std.f64.NEG_INFINITY, hi: x } })
+        // The sizes that did not come are asked for again, as after a refresh.
+        if i.col == modelcmp.cols.VIA { a.asked.retain({ _, d => d != .NoAnswer }) }
+        if i.col == modelcmp.cols.PRICE && !i.min && a.v.store.price_pick.is_some() {
+            a.v.store.price_pick = .None
+            a.rebuild()
+            return .Some(.Save)
+        }
+    } else if !i.text.is_empty() {
+        a.fail_with("${i.text} is not a valid value for ${a.bound_name(i.col)}")
+    }
+    a.rebuild()
+    .None
+}
+
+// ---------- a dropdown ----------
+
+fn App.menu_key(mut a: App, k: Key) -> Option<Effect> {
+    let idle = a.input.list.idle()
+    let col = a.input.col
+    let many = col == 1 || col == modelcmp.cols.VIA
+    if idle {
+        match k.code {
+            // `q` asks to quit from an open list as from the table; while typing it is typed.
+            .Char('q') => {
+                a.ask_quit()
+                return .None
+            },
+            // The key that opens the dropdown also closes it, as every list's does.
+            .Char('d') => {
+                a.input = Input {}
+                return .None
+            },
+            // `v` starts a range on Dev and Via, as in the table, and again cancels it.
+            .Char('v') => {
+                if many { a.input.list.visual = if a.input.list.visual.is_some() { .None } else { .Some(a.input.list.sel) } }
+                else { a.refuse("v highlights a range only in the Dev and Via dropdowns") }
+                return .None
+            },
+            .Enter | .Char(' ') | .Char('e') if many => return a.menu_pick(k.code == .Char('e')),
+            .Esc if a.input.list.visual.is_some() => {
+                a.input.list.visual = .None
+                return .None
+            },
+            // `c` clears every filter as in the table, the dropdown staying open on "all".
+            .Char('c') => {
+                let save = a.clear_filters()
+                a.input = Input { mode: .Menu, col, items: a.menu_items(col).items }
+                return save
+            },
+            .Enter | .Char(' ') => return a.menu_take(),
+            // `e` leaves a price level out, as it excludes a model in the table, and again takes it back.
+            .Char('e') if col == modelcmp.cols.PRICE => return a.leave_price(),
+            _ => {},
+        }
+    }
+    if !a.input.list_key(k) && k.code == .Esc { a.input = Input {} }
+    .None
+}
+
+/// Enter or space on Price picks the level, or drops it when it is the picked one, and on a
+/// task's column its benchmark. The dropdown stays open.
+fn App.menu_take(mut a: App) -> Option<Effect> {
+    let .Some(i) = a.input.at() else { return .None }
+    let col = a.input.col
+    let price = col == modelcmp.cols.PRICE
+    if price {
+        // A level picked at or under the one left out would show nothing.
+        if a.v.store.price_not is .Some(n) { if i > 0 && i - 1 <= n { a.v.store.price_not = .None } }
+        a.set_price_level(if a.v.store.price_pick is .Some(p) { if p + 1 == i { 0 } else { i } } else { i })
+    } else {
+        a.pick_bench(col, i)
+        // The pick drops the column's bounds, which the counts were under.
+        a.input.items = a.menu_items(col).items
+    }
+    a.rebuild()
+    // It may take back the level left out, which the store keeps for `recommend`.
+    if price { .Some(.Save) } else { .None }
+}
+
+fn App.leave_price(mut a: App) -> Option<Effect> {
+    let .Some(i) = a.input.at() else { return .None }
+    if i == 0 {
+        a.refuse("${a.input.items[0].label} cannot be left out")
+        return .None
+    }
+    a.v.store.price_not = if a.v.store.price_not == .Some(i - 1) { .None } else { .Some(i - 1) }
+    // The level picked, when at or under it, would show nothing.
+    if a.v.store.price_pick is .Some(p) && a.v.store.price_not is .Some(n) { if p <= n { a.set_price_level(0) } }
+    a.rebuild()
+    .Some(.Save)
+}
+
+// ---------- a choice list ----------
+
+/// The key that opens a list closes it too.
+fn closes(kind: Kind, code: Code) -> bool {
+    match code {
+        .Char('t') => kind == .Theme,
+        .Char('|') => kind == .Cols,
+        .Char('B') => kind == .Bench,
+        .Char('P') => kind == .Harness,
+        .Char('f') => kind == .Fav,
+        .Char('o') => kind == .Open,
+        .Char('x') => kind == .Launch,
+        // `d` opens a tier's models, a task's benchmarks and your preferred harness in recommend.
+        .Char('d') => kind == .Pick || kind == .Bench || kind == .Harness,
+        _ => false,
+    }
+}
+
+fn App.choose_key(mut a: App, k: Key) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    let kind = a.input.kind
+    let idle = a.input.list.idle()
+    if idle {
+        match k.code {
+            // `q` asks to quit from an open list as from the table; while typing it is typed.
+            .Char('q') => {
+                a.ask_quit()
+                return .None
+            },
+            .Char(c) if (c == 'y' || c == 'Y') && (kind == .Fav || kind == .Open || kind == .Launch || kind == .Via || kind == .PickedVia || kind == .Pick) => return a.copy_entry(c == 'y'),
+            .Char('v') if kind == .Open => {
+                a.input.list.visual = if a.input.list.visual.is_some() { .None } else { .Some(a.input.list.sel) }
+                return .None
+            },
+            .Esc if a.input.list.visual.is_some() => {
+                a.input.list.visual = .None
+                return .None
+            },
+            // Space picks as enter does, in every list, once a search is no longer typed.
+            .Enter | .Char(' ') => return a.take_entry(),
+            // `H` lists the model's harnesses, as on a row, and goes back to the box.
+            .Char('H') if kind == .Fav => {
+                if a.input.on() is .Some(e) { if e is .Fav { key, task } { a.ask_via(key.clone(), .Some(box_slot(task, a.input.list.col))) } }
+                return .None
+            },
+            .Char('T') if kind == .Fav => {
+                a.edit_entry()
+                return .None
+            },
+            _ => {},
+        }
+    }
+    if a.input.list_key(k) { return .None }
+    // Esc leaves the harnesses for f's grid they were opened from, on the same task.
+    // `H`, which opens them, and `d`, which does on a harness in recommend, do as esc.
+    if (kind == .Via || kind == .PickedVia) && (k.code == .Esc || k.code == .Char('H') || k.code == .Char('d')) {
+        let first = a.input.items[0].effect.clone()
+        a.input = Input {}
+        if first is .Via { key, back, .. } { if back is .Some(slot) { a.fav_at(key.clone(), slot.clone()) } }
+        return .None
+    }
+    if kind == .Keys && (k.code == .Esc || k.code == .Char('K')) {
+        a.input = std.mem.replace(mut a.keys_from, Input {})
+        return .None
+    }
+    // The theme list is a tab, which tab leaves for the next.
+    if kind == .Theme && (k.code == .Tab || k.code == .BackTab) { return a.step_tab(k.code == .BackTab) }
+    if k.code == .Esc || closes(kind, k.code) { a.input = Input {} }
+    .None
+}
+
+/// `y` copies the name of the model a list is about and `Y` its id, as on a row: the entry's in
+/// `f`'s grid and a tier's dropdown, else the row's. In `x`'s list `y` copies the command under
+/// the cursor, a download's without the TUI's `--pause`, and `Y` the id its harness takes.
+fn App.copy_entry(mut a: App, name: bool) -> Option<Effect> {
+    let .Some(e) = a.input.on() else { return .None }
+    let key = if a.current() is .Some(i) { a.key_at(i) } else { "" }
+    match e {
+        .Launch(cmd) => {
+            if name { return .Some(.Copy(std.text.join(cmd.filter({ w => w != "--pause" }), " "))) }
+            let .Some(g) = got(e) else { return .Some(.Copy(cmd[cmd.len() - 1].clone())) }
+            key = g.clone()
+        },
+        .Fav { key: m, .. } => { key = m.clone() },
+        .Pick { key: m, .. } => {
+            if m is .Some(x) { key = x.clone() } else {
+                // `recommended:` names the tier's pick with no favorite.
+                let .Some(at) = a.tier_at() else { return .None }
+                let .Some(p) = a.recommended(at.task, modelcmp.tiers.TIERS[at.tier].name).pick else {
+                    a.refuse("this tier recommends no model")
+                    return .None
+                }
+                key = a.key_at(p.i)
+            }
+        },
+        _ => {},
+    }
+    let .Some(i) = a.at(key) else { return .None }
+    .Some(.Copy(if name { a.name_at(i) } else { a.id_of(i) }))
+}
+
+/// `T` in `f`'s grid writes the name of the task of your own under the cursor and what it is
+/// about together, on its row. A built-in one keeps both, and one with nothing ticked is no
+/// task yet.
+fn App.edit_entry(mut a: App) {
+    let task = ""
+    if a.input.on() is .Some(e) { if e is .Fav { task: t, .. } { task = t.clone() } }
+    // `+ new task`, or no entry the search matches, is no task to edit.
+    if task.is_empty() { return a.refuse("${a.key_of('T')} edits a task you added, put the cursor on it") }
+    if modelcmp.fit.task(task).is_some() { return a.refuse(a.built_in(task)) }
+    if !a.v.store.custom_tasks().contains(task) { return a.refuse("$task has no favorite left, tick one of its tiers first") }
+    a.input.write(task_edit(task, a.v.store, true))
+}
+
+/// Enter or space on an entry: a list of ticks stays open, any other closes on its pick.
+fn App.take_entry(mut a: App) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    // Enter on a range opens every site in it, a tab each.
+    if a.input.list.visual.is_some() {
+        let urls: Vec<str> = []
+        for i in 0..a.input.items.len() { if a.input.list.in_range(i) { if a.input.items[i].effect is .Open(url) { urls.push(url.clone()) } } }
+        a.input = Input {}
+        return .Some(.OpenAll(urls))
+    }
+    let .Some(e) = a.input.on() else { return .None }
+    match e {
+        .Col(c) => return a.toggle_col(c),
+        .Fav { key, task } => {
+            let slot = box_slot(task, a.input.list.col)
+            let saved = a.fav(key, slot)
+            // A box ticked goes on to the model's harnesses, as a tier's
+            // dropdown does, and they back to the box.
+            if saved.is_some() && a.v.store.favorite.get_cloned(slot) == .Some(key.clone()) && a.at(key) is .Some(i) {
+                if a.via_list(i, .Some(slot), .PickedVia) is .Some(list) { a.input = list.clone() }
+            }
+            return saved
+        },
+        // The name of a new task is written right there, the list open.
+        .NewTask(_) => {
+            a.input.write(Edit {})
+            return .None
+        },
+        .Launch(cmd) => {
+            // A harness asks the folder to open it in, on its entry, starting
+            // from this one; a download is no harness.
+            if !a.dir.is_empty() && got(e).is_none() {
+                a.input.write(Edit { dir: true, dir_cmd: cmd.clone(), text: a.dir.clone(), cur: a.dir.len() })
+                return .None
+            }
+        },
+        _ => {},
+    }
+    a.input = Input {}
+    a.taken(e)
+}
+
+/// What picking the entry with `e` does, its list closed.
+fn App.taken(mut a: App, e: Effect) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    match e {
+        // Back to where `K` was, to press it there.
+        .Press(code) => {
+            a.input = std.mem.replace(mut a.keys_from, Input {})
+            if code is .Some(c) { return a.on_key(plain(c)) }
+            a.refuse("those are several keys, press one of them")
+            .None
+        },
+        .Theme(name) => {
+            a.v.store.theme = if name == modelcmp.themes.TERMINAL { "" } else { name.clone() }
+            a.say("theme $name")
+            .Some(.Save)
+        },
+        .Pick { slot, key } => a.pick_model(slot, key),
+        .Bench { col, bench } => {
+            a.show_bench(col, bench)
+            .None
+        },
+        // Picked again, the benchmark is cleared, as a column's dropdown does.
+        .TaskBench { task, bench } => {
+            let b = if a.v.store.task_bench(task) == bench { "" } else { bench.clone() ?? "" }
+            modelcmp.store.set_text(mut a.v.store.ranked, task, b)
+            a.rebuild()
+            a.say("$task: ${if b.is_empty() { "the models you give it alone" } else { "ranked by ${modelcmp.cols.bench_label(b)}" }}")
+            .Some(.Save)
+        },
+        .Harness(h) => {
+            a.v.store.harness = h.clone() ?? ""
+            a.say(if h is .Some(x) { "preferred harness: $x" } else { "no preferred harness" })
+            .Some(.Save)
+        },
+        .Via { key, harness, back } => {
+            modelcmp.store.set_text(mut a.v.store.runs_on, key, harness.clone() ?? "")
+            a.say("${if a.at(key) is .Some(i) { a.name_at(i) } else { key.clone() }} runs on ${harness.clone() ?? "any harness"}")
+            if back is .Some(slot) { a.fav_at(key, slot) }
+            .Some(.Save)
+        },
+        _ => .Some(e.clone()),
+    }
+}
+
+/// The model picked for a tier in recommend, its favorite there, or none.
+fn App.pick_model(mut a: App, slot: str, key: Option<str>) -> Option<Effect> {
+    let had = a.v.store.favorite.get_cloned(slot)
+    // The model the tier has once picked: this one, or with none the recommended one.
+    let to = key.clone()
+    if to.is_none() && a.tier_at() is .Some(at) { if a.recommended(at.task, modelcmp.tiers.TIERS[at.tier].name).pick is .Some(p) { to = .Some(a.key_at(p.i)) } }
+    let saved: Option<Effect> = .None
+    if key is .Some(k) { if had != .Some(k.clone()) { saved = a.fav(k, slot) } } else if had is .Some(h) { saved = a.fav(h, slot) }
+    // On to the harness it runs on, as `H` there, unless the pick was refused or no harness has it.
+    if !a.failed && to is .Some(k) && a.at(k) is .Some(i) { if a.via_list(i, .None, .PickedVia) is .Some(list) { a.input = list.clone() } }
+    saved
+}
+
+/// The cursor goes to the column, which shows the benchmark. Looked up by name, as a refresh may
+/// have changed the column's list meanwhile.
+fn App.show_bench(mut a: App, c: u64, bench: Option<str>) {
+    let name = modelcmp.cols.col_name(c)
+    let at: Option<u64> = .None
+    if !a.hidden(c) && modelcmp.fit.benched(modelcmp.cols.col_id(c)) is .Some(b) {
+        if bench is .Some(x) { for i in 0..b.more.len() { if b.more[i] == x { at = .Some(i + 1) } } } else { at = .Some(0) }
+    }
+    let .Some(i) = at else { return a.refuse("$name no longer lists it, B lists what it does") }
+    // Recommend's `d` leaves the table's cursor where it was.
+    if a.panel == .Table { a.col = c }
+    a.pick_bench(c, i)
+    a.rebuild()
+    a.say("$name shows ${if a.col_bench(c) is .Some(b) { modelcmp.cols.bench_label(b) } else { "its task's score" }}")
+}
+
+// ---------- an entry being written ----------
+
+/// Keys while an entry of `f`'s grid, or the folder on a harness of `x`'s list, is written in place.
+fn App.edit_key(mut a: App, k: Key) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    if k.code == .Esc {
+        a.input.list.editing = false
+        return .None
+    }
+    if !a.input.edit.dir {
+        if k.code == .Enter { return a.task_enter() }
+        if k.code == .Tab || k.code == .BackTab { a.input.edit.switch() } else { a.input.edit.key(k) }
+        return .None
+    }
+    if k.code == .Enter { return a.dir_enter() }
+    if k.code == .Tab || k.code == .BackTab {
+        a.input.edit.complete(k.code == .BackTab)
+        return .None
+    }
+    // A path's words end at `/`, so ^w cuts one folder and not the path, and what
+    // tab found was for the text as it was.
+    a.input.edit.err = .None
+    a.input.edit.on = .None
+    a.input.edit.more.clear()
+    let _ = edit_by(mut a.input.edit.text, mut a.input.edit.cur, k, any_char, path_end)
+    .None
+}
+
+fn App.dir_enter(mut a: App) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    // On a folder tab is on, enter takes it, as in a shell: the next one opens.
+    if a.input.edit.on.is_some() {
+        a.input.edit.on = .None
+        a.input.edit.more.clear()
+        return .None
+    }
+    // No path is this folder, the one the entry started from.
+    let text = if a.input.edit.text.trim().is_empty() { a.dir.clone() } else { a.input.edit.text.clone() }
+    let dir = std.path.resolve(modelcmp.dirs.expand(text)) ?? ""
+    if dir.is_empty() || !modelcmp.dirs.is_dir(dir) {
+        a.input.edit.err = .Some("$text is not a folder")
+        return .None
+    }
+    // Said here, the path still there to change, and not once the list is gone.
+    if modelcmp.dirs.splits(dir) {
+        a.input.edit.err = .Some("Windows Terminal cannot open a folder with ; in its name")
+        return .None
+    }
+    let cmd = a.input.edit.dir_cmd.clone()
+    a.input = Input {}
+    .Some(.LaunchIn { dir, cmd })
+}
+
+/// As a shell: the folder's name as far as it goes, and the ones it could be. Tab is on the
+/// first of them at once and then goes through them, back tab the other way, past the last to
+/// the first.
+fn Edit.complete(mut e: Edit, back: bool) needs { std.sys.Fs, std.sys.Env } {
+    if e.more.is_empty() {
+        let d = modelcmp.dirs.complete(e.text)
+        e.text = d.text.clone()
+        e.more = d.more.clone()
+    }
+    let n = e.more.len()
+    if n > 0 {
+        // What the folder's name stands after: the one tab was on goes, else the
+        // part they all start with.
+        let base = (try std.text.rfind(e.text, "/")).ok().map_or(0, { move i => i + 1 })
+        let next: u64 = if back { n - 1 } else { 0 }
+        if e.on is .Some(i) {
+            base = e.text.len() - e.more[i].len() - 1
+            next = (i + (if back { n - 1 } else { 1 })) % n
+        }
+        e.text = "${e.text[0..base]}${e.more[next]}/"
+        e.on = .Some(next)
+    }
+    e.cur = e.text.len()
+    e.err = .None
+}

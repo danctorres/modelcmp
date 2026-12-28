@@ -1,0 +1,107 @@
+/// What the TUI does off its loop, so nothing waits on it: a refresh, sizes and the newest release
+/// asked for, and the programs it starts.
+namespace modelcmp.jobs
+
+pub enum Job {
+    Refresh
+    /// The newest release, which a refresh asks for too, but only once a day.
+    Newest
+    /// The size of the download of the model `key`, whose weights are in the repo `repo`.
+    Size { key: str, repo: str }
+    /// Pages to open in the browser. `lead` goes before what is said of the only one.
+    Open { urls: Vec<str>, by_hand: bool }
+    Copy { text: str }
+    /// A command to open in a new terminal, in the folder `dir`, else here where empty.
+    Launch { cmd: Vec<str>, dir: str }
+}
+
+pub enum News {
+    Refreshed { res: Result<modelcmp.cache.Data, str>, here: modelcmp.harness.Machine }
+    /// The newest release, empty when GitHub does not say.
+    Newest { version: str }
+    Sized { key: str, said: modelcmp.app.Download }
+    /// How a copy, a new terminal or a page opened went.
+    Said { res: Result<str, str> }
+}
+
+/// Does the jobs of `todo` one after the other until it closes. With `env` the environment, which
+/// a task cannot read.
+pub fn work(todo: std.sync.Channel<Job>, news: std.sync.Channel<News>, told: std.sync.Sink<modelcmp.refresh.Told>, env: std.sys.EnvMap)
+    needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    provide { std.sys.Env.Fixed(env.clone()) } {
+        loop {
+            let .Ok(job) = try todo.recv() else { break }
+            let _ = news.send(done(job, told))
+        }
+    }
+}
+
+fn done(job: Job, told: std.sync.Sink<modelcmp.refresh.Told>) -> News
+    needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match job {
+        // Its search of `PATH` here, not in the event loop.
+        .Refresh => {
+            let res = modelcmp.refresh.refresh(told)
+            .Refreshed { res, here: modelcmp.harness.machine() }
+        },
+        .Newest => {
+            let v = ""
+            if modelcmp.fetch.within("https://api.github.com/repos/danctorres/modelcmp/releases/latest", 10) is .Ok(b) { v = modelcmp.fetch.release_tag(b) }
+            .Newest { version: v }
+        },
+        .Size { key, repo } => {
+            let said: modelcmp.app.Download = .NoAnswer
+            if modelcmp.local.download_size(repo, key) is .Ok(size) { said = if size is .Some(b) { .Size(b) } else { .Gone } }
+            .Sized { key: key.clone(), said }
+        },
+        .Open { urls, by_hand } => .Said { res: open_pages(urls, by_hand) },
+        .Copy { text } => .Said { res: if copy(text) { .Ok("copied $text") } else { .Err("no clipboard tool found") } },
+        .Launch { cmd, dir } => .Said { res: launch(cmd, dir) },
+    }
+}
+
+/// Opens each page in the browser, one at a time so the tabs open in the list's order. A
+/// browser is only asked to: what it does with a page is not known here.
+// ponytail: a fixed pause, not a wait on the browser, which xdg-open can hold until it closes.
+// A tab may still land out of order on a slow launcher.
+fn open_pages(urls: Vec<str>, by_hand: bool) -> Result<str, str> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    let failed: Vec<str> = []
+    for i in 0..urls.len() {
+        if i > 0 { std.tasks.sleep(std.time.millis(500)) ?? () }
+        if !modelcmp.probe.open_url(urls[i]) { failed.push(urls[i].clone()) }
+    }
+    let n = urls.len() - failed.len()
+    if n == 0 { return .Err("could not open ${std.text.join(failed, ", ")}") }
+    if !failed.is_empty() { return .Err("could not open ${std.text.join(failed, ", ")}, opening the other $n") }
+    if by_hand { return .Ok("installed by hand, opening ${urls[0]} for the new version") }
+    .Ok(if n == 1 { "opening ${urls[0]}" } else { "opening $n pages" })
+}
+
+/// Opens `cmd` in a new terminal, in `dir` when one was written, and says how it went: Windows
+/// Terminal under WSL, else `$TERMINAL -e`, else x-terminal-emulator.
+fn launch(cmd: Vec<str>, dir: str) -> Result<str, str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let line = std.text.join(cmd, " ")
+    let could_not = "could not open a terminal for $line"
+    // Windows Terminal splits its command line on `;` wherever it stands, and the ids come from
+    // downloaded data: one holding a `;` would start a second command there. No real id has one.
+    // A folder is refused where it is written, and here once more under WSL.
+    if cmd.any({ a => a.contains(";") }) || modelcmp.dirs.splits(dir) { return .Err("$could_not: a ';' in the command or folder is not allowed") }
+    let argv: Vec<str> = []
+    if modelcmp.probe.wsl_session(cmd, dir) is .Some(session) {
+        argv = ["wt.exe", "new-tab"]
+        argv.append_cloned(session)
+    } else {
+        argv = [std.sys.Env.var("TERMINAL") ?? "x-terminal-emulator", "-e"]
+        argv.append_cloned(cmd)
+    }
+    if !modelcmp.probe.start_in(argv, dir) { return .Err("$could_not with ${argv[0]}, set $$TERMINAL") }
+    .Ok("opened $line in a new terminal${if dir.is_empty() { "" } else { ", in $dir" }}")
+}
+
+/// Pipes `text` into the first clipboard tool that runs.
+fn copy(text: str) -> bool needs { std.sys.Process } {
+    let tools: Vec<Vec<str>> = [["clip.exe"], ["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]]
+    if std.os.target() is .MacOs { tools = [["pbcopy"]] }
+    for t in tools { if modelcmp.probe.feed(t, text) { return true } }
+    false
+}

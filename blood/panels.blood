@@ -1,0 +1,874 @@
+/// The panels over the table: recommend, details, compare, the keys and the issues.
+namespace modelcmp.tui
+
+/// Where overlay lines show something to click: cells `x0..x1` of lines `from..to`, and what is there.
+@derive(Copy)
+struct Zone { from: u64, to: u64, x0: u64, x1: u64, at: modelcmp.app.Stop }
+
+/// What a panel draws, and what of it the screen goes by.
+struct Page {
+    title: str = ""
+    lines: Vec<Line> = []
+    zones: Vec<Zone> = []
+    /// The lines of the cursor's line in recommend, kept in view, and the ones under the list,
+    /// for `overlay` to pin.
+    block: Option<Lines> = .None
+    pin: Lines = Lines {}
+    /// The line and cell of the text cursor while something is written in it.
+    text_at: Option<At> = .None
+    /// The line that has the cursor: a match, a key or a model.
+    hit_line: Option<u64> = .None
+    /// The lines the keys' cursor stops at, for a click on their bar.
+    stops: Vec<u64> = []
+    /// Where compare is in its columns, for their bar.
+    across: Option<Scrolled> = .None
+}
+
+// ---------- recommend ----------
+
+/// What tier `col` of `task` picks, for its line in recommend: `name · $price · score` in
+/// its price level's colour as in the Price column, with no score on a task of your own, after
+/// a ★ in the task's colour when it is your favorite for the tier, grey when it is out of reach
+/// as its row in the table, and `-` with no model. Not `boxed`, as `recommended:` under the list,
+/// the entry says why it is grey.
+/// `local`: the pick is the best model your machine runs, in place of the tier's own
+/// (`view.local_over`).
+fn entry(a: modelcmp.app.App, task: str, col: u64, pick: Option<modelcmp.view.Entry>, local: bool, boxed: bool) -> Vec<Span> {
+    // A task of your own ranked by a benchmark has scores as a built-in one; one unranked has none.
+    let r = modelcmp.view.ranking(a.v.store, task)
+    let .Some(p) = pick else { return [styled(if boxed { "-" } else if r.ranks() { "no model" } else { "no favorite" }, fg(MUTED))] }
+    let m = a.v.data.models[p.i]
+    let price = fg(pick_color(a, p.i, local))
+    let score = modelcmp.view.line_shown(r, p.score)
+    let cost = " ${modelcmp.view.price(m, a.v.cached)}"
+    if local {
+        // On `all`, a download that fits is free here too, once `x` fetches it.
+        let at = "here"
+        if !m.here() { if a.size(p.i) is .Some(b) { at = "↓ ${modelcmp.view.gb(b)}" } }
+        cost = " free $at "
+    } else if r.ranks() { cost.push(" ") } else { score = "" }
+    let spans: Vec<Span> = []
+    if a.v.store.tier_favorite(task, modelcmp.tiers.TIERS[col].name) == .Some(m.key.clone()) { spans.push(styled("★ ", fg(task_color(task)).with(BOLD))) }
+    // The name, its dot, the price, then the score with its dot, apart for a line too narrow for
+    // them all to wrap between the name and the price, and so recommend puts them in columns.
+    // The dots are grey, only marking them off, the score's after it a no-break space, so the
+    // dot stays with its number.
+    spans.push(styled(m.name, price))
+    spans.push(styled(" ·", fg(MUTED)))
+    spans.push(styled(cost, price))
+    spans.push(styled(if score.is_empty() { "" } else { "·\u{a0}" }, fg(MUTED)))
+    spans.push(styled(score, price))
+    if !boxed && !a.accessible(p.i) { spans.push(styled(" ${modelcmp.view.OUT_OF_REACH}", fg(MUTED).with(ITALIC))) }
+    spans
+}
+
+/// A tier's line in recommend: its model after a ★ where it is your favorite, its price and score
+/// in the model's colour, and the harness `x` starts it on (`H`).
+struct Tier { pick: Option<modelcmp.view.Entry>, model: Vec<Span>, price: Span, score: Span, harness: str }
+
+fn tier_line(a: modelcmp.app.App, task: str, c: u64, p: modelcmp.view.Picked) -> Tier {
+    let cell = entry(a, task, c, p.pick, p.local, true)
+    let .Some(e) = p.pick else { return Tier { pick: .None, model: cell, price: raw(""), score: raw(""), harness: "" } }
+    let n = cell.len() - 4
+    Tier {
+        pick: p.pick
+        model: cell.slice(0, n)
+        price: styled(cell[n + 1].text.trim(), cell[n + 1].style)
+        score: styled(cell[n + 3].text.trim(), cell[n + 3].style)
+        harness: a.starts_on(e.i, c) ?? ""
+    }
+}
+
+/// A tier's label with its cap, `low ≤$2`, and on the cursor's line the cap being typed (`<`).
+fn tier_label(a: modelcmp.app.App, c: u64, at: bool) -> str {
+    let t = modelcmp.tiers.TIERS[c]
+    if at && a.input.mode == .Cap && a.input.tier == c { return "${t.name} ≤$$${a.input.text}" }
+    if t.capped { "${t.name} ≤$$${modelcmp.fmt.plain(a.v.store.tier_cap(t.name))}" } else { t.name.clone() }
+}
+
+fn menu_style(at: bool) -> Style { if at { Style {} } else { fg(MUTED) } }
+
+fn padded(spans: Vec<Span>, n: u64) -> Vec<Span> {
+    let out = spans.clone()
+    out.push(spaces(n.saturating_sub(wide(spans))))
+    out
+}
+
+fn has_room(l: Vec<Span>, r: u64) -> bool { wide(l) + 2 <= r }
+
+/// `spans` wrapped to `r` with a ▾ on the last line with room for it, so it takes no more
+/// lines, else wrapped 2 narrower where that takes no more lines either, else the ▾ alone on
+/// one, so no name is split for it.
+fn with_menu(spans: Vec<Span>, r: u64, hits: Vec<modelcmp.search.Span>, style: Style) -> Vec<Vec<Span>> {
+    let lines = wrap_spans(spans, r, hits)
+    if !lines.any({ l => has_room(l, r) }) {
+        let narrow = wrap_spans(spans, r.saturating_sub(2), hits)
+        if narrow.len() <= lines.len() { lines = narrow } else { lines.push([]) }
+    }
+    let k = lines.len()
+    while k > 0 {
+        k -= 1
+        if has_room(lines[k], r) {
+            lines[k].push(styled(MENU, style))
+            break
+        }
+    }
+    lines
+}
+
+/// The columns of recommend: the names, the models, the prices, the scores and the harnesses, each
+/// as wide as its widest, and the models' narrowed to what the others leave, where a name wraps in it.
+@derive(Copy)
+struct RecCols { names: u64, w: u64, mw: u64, pw: u64, sw: u64, hw: u64, model_x: u64 }
+
+/// The line `from:` of the models it ranks and the filters, then your preferred harness.
+fn from_lines(a: modelcmp.app.App, text: u64, mut p: Page) {
+    // The models it ranks, a tab of the table's each: the one on has the filled dot, bold
+    // as a tab that is on, and one with nothing to show is grey.
+    let tabs: Vec<Line> = []
+    for i in 0..modelcmp.app.FAV {
+        let is_on = i == a.among_on()
+        let style = if is_on { Style { attr: BOLD } } else if a.tab_has(i) { Style {} } else { fg(MUTED) }
+        tabs.push(line(cursor(a.among == .Some(i), [styled("${if is_on { "●" } else { "○" }} ${modelcmp.app.TABS[i].name}", style)])))
+    }
+    let from: u64 = 5
+    let first = wrapped_at([styled("from:", fg(MUTED))], tabs, styled("·", fg(MUTED)), text)
+    for i in 0..first.at.len() { p.zones.push(Zone { from: first.at[i].line, to: first.at[i].line + 1, x0: first.at[i].from, x1: first.at[i].to, at: .Among(i) }) }
+    p.lines = first.lines
+    // The filters after them, as after the table's tab, each with its × a click drops it with,
+    // on a line of its own under the tabs where the last has no room. Not the task, which
+    // narrows the table's rows to its line and not the tiers.
+    for said in filters(a) {
+        if said[0].f == .Task { continue }
+        // A filter whole on the next line where the last has no room for it, and a part of one,
+        // each with its ×, where it has none for that part.
+        let whole: u64 = 0
+        for s in said { whole += width(s.text) + 3 }
+        whole -= 1
+        for j in 0..said.len() {
+            // Cut to a line of its own where longer, so its × shows.
+            let s = truncate_cells(said[j].text, text.saturating_sub(from + 3))
+            let w = width(s)
+            let sep: u64 = if j == 0 { 2 } else { 1 }
+            let need = if j == 0 { whole } else { w + 2 }
+            let last = p.lines[p.lines.len() - 1].width()
+            if last > from && last + sep + need > text { p.lines.push(line([spaces(from)])) }
+            let l = p.lines.len() - 1
+            // Two spaces from what is before, one from a part of the same filter, and one where
+            // that ends in one: a tab's room for the cursor's bars.
+            let gap: u64 = if j > 0 || p.lines[l].to_text().ends_with(" ") { 1 } else { 2 }
+            let x = p.lines[l].width() + gap + w
+            p.zones.push(Zone { from: l, to: l + 1, x0: x, x1: x + 3, at: .Unfilter(said[j].f) })
+            p.lines[l].spans.push(spaces(gap))
+            p.lines[l].spans.push(styled(s, fg(MATCH)))
+            p.lines[l].spans.push(styled(" ×", fg(MUTED)))
+        }
+    }
+    // Your preferred harness (`P`), for the models with none of their own, a dropdown: its ▾
+    // grey but on the cursor's, as a tier's, and a click on it or the name opens it.
+    // `none` for P's first entry, which the list spells out.
+    let is_on = a.among == .Some(modelcmp.app.PREFERRED)
+    let label = "preferred harness:"
+    let h = a.v.store.harness
+    let name = if h.is_empty() { raw("none") } else { styled(h, fg(via_color(a, h))) }
+    p.zones.push(Zone { from: p.lines.len(), to: p.lines.len() + 1, x0: label.len(), x1: label.len() + width(name.text) + 4, at: .Preferred })
+    let spans: Vec<Span> = [styled(label, fg(MUTED))]
+    spans.append_cloned(cursor(is_on, [name, styled(MENU, menu_style(is_on))]))
+    p.lines.push(line(spans))
+}
+
+/// A list per task, the built-in ones and then your own: its name and when to use it, then a
+/// line per tier with the model it picks, as `--tier` does, its price, score and harness, in
+/// columns under one header, wrapped to `w`. Where each name and model is goes to its zones.
+fn recommend(a: modelcmp.app.App, w: u64) -> Page {
+    let p = Page { title: "recommend" }
+    // The list takes the whole width, so no name is cut that has room, the text a readable one.
+    let text = std.num.min(w, 130)
+    from_lines(a, text, mut p)
+    // The lines the cursor is on above the tiers, kept in view.
+    let among = p.lines.len()
+    p.lines.push(Line {})
+    let n = a.task_count()
+    let names: Vec<str> = []
+    let rows: Vec<Vec<Tier>> = []
+    for i in 0..n {
+        let name = a.task_named(i) ?? ""
+        let picks = a.tier_picks(i)
+        let row: Vec<Tier> = []
+        for c in 0..modelcmp.tiers.TIERS.len() { row.push(tier_line(a, name, c, picks[c])) }
+        rows.push(row)
+        names.push(name)
+    }
+    let c = rec_cols(a, names, rows, w)
+    p.lines.push(line([styled(" ${modelcmp.view.left("task", c.w)}  ${modelcmp.view.left("model", c.mw)}  ${modelcmp.view.right("$$/1M", c.pw)}  ${modelcmp.view.right("score", c.sw)}  harness", fg(MUTED))]))
+    for i in 0..n {
+        // A line between tasks, so each reads as one.
+        if i > 0 { p.lines.push(Line {}) }
+        name_lines(a, i, names[i], c, w, text, mut p)
+        for t in 0..rows[i].len() { tier_lines(a, i, t, rows[i][t], c, w, mut p) }
+    }
+    // `+ new task` after the last, where enter or space writes one of your own on its line.
+    p.lines.push(Line {})
+    let y = p.lines.len()
+    let is_on = a.among.is_none() && a.on_new_task()
+    p.zones.push(Zone { from: y, to: y + 1, x0: 0, x1: w, at: .Recommend { task: n, i: 0 } })
+    if is_on { p.block = .Some(Lines { from: y, to: y + 1 }) }
+    if a.edit_row() == .Some(n) {
+        let e = edit_line(a.input.edit, raw(" "), Style { attr: BOLD }, text, c.model_x)
+        p.text_at = .Some(At { x: e.x, y })
+        p.lines.push(e.line)
+    } else { p.lines.push(line(cursor(is_on, [raw(modelcmp.app.NEW_TASK)]))) }
+    let pin = p.lines.len()
+    p.lines.push(Line {})
+    let under = under_list(a, names, rows, text)
+    let some = !under.is_empty()
+    // A line whatever the cursor is on, so the panel keeps its height as it moves.
+    // Blank, they scroll with the rest: a short box has no rows to keep empty.
+    if !some { under.push(Line {}) }
+    p.lines.append_cloned(under)
+    p.pin = Lines { from: if some { pin } else { p.lines.len() }, to: p.lines.len() }
+    if p.block.is_none() { p.block = .Some(Lines { from: 0, to: among }) }
+    p
+}
+
+/// The columns: the names, at most 20 cells, with room for the ▾ of a task with a column whose
+/// benchmarks it lists even while it is off, so the list stays put, and the tiers' labels under
+/// them, with a cell for the text cursor after a cap, so nothing moves as one is written.
+fn rec_cols(a: modelcmp.app.App, names: Vec<str>, rows: Vec<Vec<Tier>>, w: u64) -> RecCols {
+    let nw: u64 = 0
+    for i in 0..names.len() { nw = std.num.max(nw, width(names[i]) + mark_w(a, i)) }
+    nw = std.num.min(nw, 20)
+    let cw = std.num.max(nw, 4)
+    for c in 0..modelcmp.tiers.TIERS.len() { cw = std.num.max(cw, 3 + width(tier_label(a, c, true))) }
+    let mw: u64 = 5
+    let pw: u64 = 4
+    let sw: u64 = 5
+    let hw: u64 = 7
+    for r in rows {
+        for t in r {
+            mw = std.num.max(mw, wide(t.model) + 2)
+            pw = std.num.max(pw, width(t.price.text))
+            sw = std.num.max(sw, width(t.score.text))
+            if !t.harness.is_empty() { hw = std.num.max(hw, t.harness.len() + 2) }
+        }
+    }
+    // ponytail: under about 45 cells the columns are wider than the panel, which cuts them.
+    let others = 2 + cw + 2 + 2 + pw + 2 + sw + 2 + hw
+    RecCols { names: nw, w: cw, mw: std.num.min(mw, std.num.max(w.saturating_sub(others), 6)), pw, sw, hw, model_x: 1 + cw + 2 }
+}
+
+/// The room of the ▾ after task `i`'s name.
+fn mark_w(a: modelcmp.app.App, i: u64) -> u64 { if i >= modelcmp.fit.TASKS.len() || modelcmp.cols.task_col(i).is_some() { 2 } else { 0 } }
+
+/// Task `i`'s name and when to use it.
+fn name_lines(a: modelcmp.app.App, i: u64, task: str, c: RecCols, w: u64, text: u64, mut p: Page) {
+    let y = p.lines.len()
+    let is_on = a.among.is_none() && a.task_cur == i && a.task_sel == 0
+    let own = i >= modelcmp.fit.TASKS.len()
+    let style = fg(task_color(task)).with(BOLD)
+    let lines: Vec<Line> = []
+    if a.edit_row() == .Some(i) {
+        // Its name and what it is about written on its line.
+        let e = edit_line(a.input.edit, raw(" "), style, text, c.model_x)
+        p.text_at = .Some(At { x: e.x, y })
+        lines.push(e.line)
+    } else {
+        // Cut to the cells the column has, as it is sized: a wide character takes two.
+        let name = truncate_cells(task, c.names - mark_w(a, i))
+        let nw = width(name)
+        let spans = lit(line([styled(name, style)]), a.overlay_query).spans
+        // Its ▾ as a header's: yellow while a benchmark is picked in it, else a tier's.
+        if a.name_marked(i) is .Some(picked) {
+            spans.push(styled(MENU, if picked { fg(YELLOW) } else { menu_style(is_on) }))
+            // A click on it opens the dropdown, ahead of the name's own spot.
+            p.zones.push(Zone { from: y, to: y + 1, x0: 2 + nw, x1: 3 + nw, at: .Menu { task: i, i: 0 } })
+        }
+        let first = padded(cursor(is_on && a.rec_cell() == modelcmp.app.NAME_CELL, spans), c.model_x - 1)
+        // When to use it, and what ranks it where that is not its own score, a benchmark
+        // picked in its column or for a task of your own, or what a task with none goes
+        // by, where the models start. What you wrote about a task of your own is when to use it.
+        let when = if own { a.v.store.about.get_cloned(task) ?? modelcmp.view.CUSTOM_WHEN.clone() } else { modelcmp.fit.TASKS[i].when.clone() }
+        let about = words(when)
+        let ranked = if own { a.v.store.task_bench(task) } else { a.task_bench(i) }
+        if ranked.is_none() && !own { ranked = modelcmp.fit.TASKS[i].ranked.clone() }
+        if ranked is .Some(r) {
+            // `ranked by` and what stay together on a line.
+            about.push(text_in("·", Style {}))
+            about.push(text_in("ranked by $r", Style {}))
+        }
+        let said = wrapped([], about, raw(" "), text.saturating_sub(c.model_x + 1))
+        // The cursor on it, on one of your own, as wide on each of its lines.
+        let aw = widest(said)
+        let lit = is_on && a.rec_cell() == modelcmp.app.MODEL_CELL
+        for k in 0..said.len() {
+            let row: Vec<Span> = if k == 0 { first.clone() } else { [spaces(c.model_x - 1)] }
+            if lit { row.append_cloned(cursor(true, padded(said[k].spans, aw))) } else {
+                row.push(raw(" "))
+                row.append_cloned(said[k].spans)
+            }
+            lines.push(line(row))
+        }
+    }
+    let end = y + lines.len()
+    // A click on what a task of your own is about writes it there.
+    if own { p.zones.push(Zone { from: y, to: end, x0: c.model_x, x1: w, at: .About(i) }) }
+    p.zones.push(Zone { from: y, to: end, x0: 0, x1: w, at: .Recommend { task: i, i: 0 } })
+    if is_on { p.block = .Some(Lines { from: y, to: end }) }
+    p.lines.append_cloned(lines)
+}
+
+
+/// The line of tier `t` of task `i`.
+fn tier_lines(a: modelcmp.app.App, i: u64, t: u64, r: Tier, c: RecCols, w: u64, mut p: Page) {
+    let y = p.lines.len()
+    let is_on = a.among.is_none() && a.task_cur == i && a.task_sel == t + 1
+    let cell = if is_on { a.rec_cell() } else { 9 }
+    let label = tier_label(a, t, is_on)
+    // Where the search found the model's name, after its ★.
+    let hits: Vec<modelcmp.search.Span> = []
+    if r.pick is .Some(e) { if !a.overlay_query.is_empty() { hits = shifted(modelcmp.search.found(a.name_at(e.i), a.overlay_query), if r.model[0].text == "★ " { 2 } else { 0 }) } }
+    let models = with_menu(r.model, c.mw, hits, menu_style(is_on))
+    let harness: Vec<Span> = if r.harness.is_empty() { [] } else { [styled(r.harness, fg(via_color(a, r.harness))), styled(MENU, menu_style(is_on))] }
+    let writing = is_on && a.input.mode == .Cap && a.input.tier == t
+    for k in 0..models.len() {
+        let l: Vec<Span> = [raw("  ")]
+        if k == 0 {
+            // The cap it had in grey while the first character typed replaces it.
+            let said: Vec<Span> = if writing && a.input.fresh { [raw("${modelcmp.tiers.TIERS[t].name} ≤$$"), styled(a.input.text, fg(MUTED))] } else { [raw(label)] }
+            // The cursor on the cell of the line it is on: its cap, its model or its harness.
+            l.append_cloned(cursor(cell == modelcmp.app.NAME_CELL, padded(said, c.w - 2)))
+        } else { l.push(spaces(c.w)) }
+        l.append_cloned(cursor(cell == modelcmp.app.MODEL_CELL, padded(models[k], c.mw)))
+        if k == 0 {
+            l.push(raw(" "))
+            l.push(styled(modelcmp.view.right(r.price.text, c.pw), r.price.style))
+            l.push(raw("  "))
+            l.push(styled(modelcmp.view.right(r.score.text, c.sw), r.score.style))
+            l.push(raw(" "))
+            l.append_cloned(cursor(cell == modelcmp.app.HARNESS_CELL, padded(harness, c.hw)))
+        }
+        // A click on the model's name or its ▾ opens its dropdown, ahead of the line's own spot.
+        p.zones.push(Zone { from: y + k, to: y + k + 1, x0: c.model_x, x1: c.model_x + wide(models[k]), at: .Menu { task: i, i: t + 1 } })
+        p.lines.push(line(l))
+    }
+    // A click on the harness or its ▾ opens `H`'s list, and one on `low` or `mid` writes its cap.
+    if !harness.is_empty() {
+        let x = c.model_x + c.mw + 2 + c.pw + 2 + c.sw + 2
+        p.zones.push(Zone { from: y, to: y + 1, x0: x, x1: x + wide(harness), at: .Harness { task: i, i: t + 1 } })
+    }
+    if modelcmp.tiers.TIERS[t].capped { p.zones.push(Zone { from: y, to: y + 1, x0: 3, x1: 3 + width(label), at: .Cap { task: i, tier: t } }) }
+    // The text cursor after what is typed up to it, on the cap being written.
+    if writing { p.text_at = .Some(At { x: 3 + width("${modelcmp.tiers.TIERS[t].name} ≤$$${a.input.text[0..a.input.cur]}"), y }) }
+    let end = p.lines.len()
+    p.zones.push(Zone { from: y, to: end, x0: 0, x1: w, at: .Recommend { task: i, i: t + 1 } })
+    if is_on { p.block = .Some(Lines { from: y, to: end }) }
+}
+
+/// What is said under recommend's list of what its cursor is on.
+fn under_list(a: modelcmp.app.App, names: Vec<str>, rows: Vec<Vec<Tier>>, text: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    if a.input.mode == .Task && a.edit_row().is_some() {
+        // While a task is written, why enter did not take it, or else what enter does there.
+        let e = a.input.edit
+        let hint = if !e.about { "enter goes on to what it is about, which agents choose it by" } else if e.was.is_none() { "enter adds the task, tab goes back to its name" } else { "enter saves both, tab goes back to its name" }
+        let style = fg(MUTED)
+        if e.err is .Some(err) {
+            hint = err.clone()
+            style = fg(BAD)
+        }
+        // Keys in the keys' colour, as in the hints.
+        let items = hint.split(" ").map({ s => line([if s == "enter" || s == "tab" { styled(s, HINT_KEY) } else { raw(s) }]) })
+        for l in wrapped([], items, raw(" "), text) { out.push(Line { spans: l.spans.clone(), style }) }
+    } else if a.among.is_none() && a.on_new_task() { out = wrapped([styled("${modelcmp.app.NEW_TASK}: ", fg(MUTED))], words("enter adds a task of your own"), raw(" "), text) }
+    else if a.among.is_none() && a.task_sel > 0 && a.task_cur < names.len() {
+        // On a favorite in place of the tier's own pick, what the tier would recommend, wrapped to
+        // the panel, so the name and what it says are whole.
+        let c = a.task_sel - 1
+        let task = names[a.task_cur]
+        let tier = modelcmp.tiers.TIERS[c].name
+        if rows[a.task_cur][c].pick is .Some(f) {
+            if a.v.store.tier_favorite(task, tier) == .Some(a.key_at(f.i)) {
+                let rec = a.recommended(task, tier)
+                if rec.pick is .Some(r) {
+                    if r.i != f.i {
+                        let lead = "  recommended: "
+                        let pieces = wrap_spans(entry(a, task, c, rec.pick, rec.local, false), text.saturating_sub(lead.len()), [])
+                        for k in 0..pieces.len() {
+                            let l: Vec<Span> = [if k == 0 { styled(lead, fg(MUTED)) } else { spaces(lead.len()) }]
+                            l.append_cloned(pieces[k])
+                            out.push(line(l))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if a.input.mode == .Cap {
+        // While a cap is written, what the tier picks.
+        let t = modelcmp.tiers.TIERS[a.input.tier]
+        out.push(line([styled("${t.name}: ", fg(MUTED)), raw("the best model up to $$${modelcmp.fmt.plain(a.v.store.tier_cap(t.name))} per 1M tokens, clear it for the default $$${modelcmp.fmt.plain(t.cap)}")]))
+    }
+    out
+}
+
+// ---------- details ----------
+
+/// `said`, `view.via`'s text for the model `i`, in `style`, a harness left out in the Via dropdown
+/// grey and the one it runs on (`H`) a `chip`, as in the table.
+fn via_spans(a: modelcmp.app.App, i: u64, said: str, style: Style) -> Vec<Span> {
+    let m = a.v.data.models[i]
+    let hs = modelcmp.view.via_harnesses(m, a.v.any, a.download(i).is_some())
+    let joined = std.text.join(hs, ", ")
+    if !said.starts_with(joined) { return [styled(said, style)] }
+    let runs = modelcmp.launch.runs_on(a.v.store, m, a.v.cached)
+    let out: Vec<Span> = []
+    for h in hs {
+        if !out.is_empty() { out.push(styled(", ", style)) }
+        let c = via_color(a, h)
+        out.push(styled(h, if runs == h { style.patch(chip(c)) } else if c == MUTED { style.fg_of(MUTED) } else { style }))
+    }
+    out.push(styled(said[joined.len()..said.len()].clone(), style))
+    out
+}
+
+fn is_label(k: str) -> bool {
+    if k.len() >= 16 { return false }
+    for ch in k.trim().chars() { let c: u32 = ch; if !(c == ' ' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return false } }
+    true
+}
+
+/// A line of the details, with its `key:` label or section heading coloured. A task's name is in
+/// its colour, as its ★ in the table: on its fit line and after `favorite:`.
+fn detail_line(a: modelcmp.app.App, i: u64, task: str, s: str, big: bool) -> Line {
+    let at = s.find(":") catch { _ => s.len() }
+    let key = if at < s.len() { s[0..at].trim() } else { "" }
+    let label = styled(if at < s.len() { s[0..at + 1].clone() } else { "" }, fg(KEY))
+    let v = if at < s.len() { s[at + 1..s.len()].clone() } else { "" }
+    let said = std.text.trim_start(v)
+    let pad = raw(v[0..v.len() - said.len()].clone())
+    if key == "favorite" && v.trim() != "-" {
+        let spans: Vec<Span> = [label, pad]
+        let names = said.split(", ")
+        for k in 0..names.len() {
+            if k > 0 { spans.push(raw(", ")) }
+            spans.push(styled(names[k], fg(task_color(names[k])).with(BOLD)))
+        }
+        return line(spans)
+    }
+    if !task.is_empty() {
+        let t = s.find(task) catch { _ => s.len() }
+        if t < s.len() { return line([raw(s[0..t].clone()), styled(task, fg(task_color(task)).with(BOLD)), raw(s[t + task.len()..s.len()].clone())]) }
+    }
+    if at < s.len() {
+        if key == "via" && s.starts_with("  ") {
+            let spans: Vec<Span> = [label, pad]
+            spans.append_cloned(via_spans(a, i, said, Style {}))
+            return line(spans)
+        }
+        // Its label, the gap and the note, apart for the note to be written there.
+        if key == "note" { return line([label, pad, raw(said)]) }
+        // A download's size grey when it is too big for your machine's memory, as in Via.
+        if key == "size" && big { return line([label, styled(v, fg(MUTED))]) }
+        if s.starts_with("  ") && is_label(s[0..at]) { return line([label, raw(v)]) }
+    }
+    if s.ends_with(":") { heading(s) } else { text(s) }
+}
+
+/// The model's name, the title, then every detail line, the note being written on its `note:`
+/// line, kept in view, where the box has a line and a few cells for it, else the status bar takes
+/// it. The box keeps the width it has with the note as kept: the text scrolls sideways in it to
+/// keep the text cursor in view, padded to that width.
+fn detail(mut a: modelcmp.app.App, i: u64, body: modelcmp.app.Rect) -> Page {
+    let size = a.size(i)
+    let rows = modelcmp.view.detail(a.v, i, a.download(i) ?? "", size)
+    let big = a.fits_here(i) == .Some(false)
+    let p = Page { title: rows[0].text.clone() }
+    let note: Option<u64> = .None
+    for k in 1..rows.len() {
+        if rows[k].text.starts_with("  note:") && note.is_none() { note = .Some(k - 1) }
+        p.lines.push(detail_line(a, i, rows[k].task, rows[k].text, big))
+    }
+    let writing: Option<u64> = .None
+    let room = overlay_rect(body, p.title, p.lines).w.saturating_sub(4)
+    if a.input.mode == .Note && note is .Some(l) {
+        let lead = wide(p.lines[l].spans.slice(0, 2))
+        if room >= lead + NOTE_MIN && body.h > 2 {
+            let s = in_view(lead, a.input.text, a.input.cur, room)
+            p.lines[l].spans.truncate(2)
+            p.lines[l].spans.push(raw("${s.text}${std.text.repeat(" ", room - lead - width(s.text))}"))
+            p.text_at = .Some(At { x: lead + s.at, y: l })
+            a.scroll = std.num.clamp(a.scroll, (l + 1).saturating_sub(body.h - 2), l)
+            writing = .Some(l)
+        }
+    }
+    let hits = light_lines(mut p.lines, a.overlay_query)
+    let hit = to_hit(mut a, hits)
+    p.hit_line = if writing.is_some() { writing } else { hit }
+    p
+}
+
+/// Underlines what `/` found in `lines`, and gives the ones it is on.
+fn light_lines(mut lines: Vec<Line>, query: str) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    // Redrawn on every frame: with nothing searched, nothing to underline.
+    if query.is_empty() { return hits }
+    for i in 0..lines.len() {
+        let r = modelcmp.search.found(lines[i].to_text(), query)
+        if r.is_empty() { continue }
+        hits.push(i)
+        lines[i] = lit_at(lines[i], r)
+    }
+    hits
+}
+
+/// `n` around `len`, from the first past the last and the other way.
+fn around(n: i64, len: u64) -> u64 {
+    let m = std.num.max(len, 1).to_i64()
+    (((n % m) + m) % m).to_u64()
+}
+
+/// The line of `hits` that `n` `N` are on, the panel scrolled to it when they or the search
+/// just moved, which the status bar says.
+fn to_hit(mut a: modelcmp.app.App, hits: Vec<u64>) -> Option<u64> {
+    if a.overlay_query.is_empty() { return .None }
+    // From the first, round again past either end.
+    let jump = a.hit_jump
+    let k = around(a.hit, hits.len())
+    a.hit = k.to_i64()
+    a.hit_jump = false
+    if hits.is_empty() {
+        if jump { a.status = "no line matches ${a.overlay_query}" }
+        return .None
+    }
+    if jump {
+        a.scroll = hits[k]
+        // Lines, as `n` goes from line to line, not from match to match on one.
+        a.status = "line ${k + 1} of ${hits.len()}"
+    }
+    .Some(hits[k])
+}
+
+// ---------- the keys and the issues ----------
+
+/// `?`'s lines, each row of `HELP` one of the cursor's stops, which alone have what
+/// `/` found underlined, as `n` finds it. A key you can move is in the keys'
+/// colour, as you bound it, with its default after what it does once it is another, and the one
+/// waiting for its new key says so. The rest are grey. The keys a row names are drawn as bound.
+fn help(a: modelcmp.app.App) -> Page {
+    let p = Page { title: "keys" }
+    let w = a.help_key_w()
+    let group = ""
+    for i in 0..modelcmp.keys.HELP.len() {
+        let r = modelcmp.keys.HELP[i]
+        if r.group != group {
+            if i > 0 { p.lines.push(Line {}) }
+            p.lines.push(heading(r.group))
+            group = r.group.clone()
+        }
+        p.stops.push(p.lines.len())
+        let d = modelcmp.keys.bindable(r.keys)
+        let waits = false
+        if d is .Some(k) { waits = a.input.mode == .Bind && k.to_u32() == a.input.bind }
+        let spans: Vec<Span> = [styled("${modelcmp.view.left(if waits { "…" } else { a.help_keys(r.keys) }, w)}  ", if d.is_some() { HINT_KEY } else { fg(MUTED) })]
+        // Between backticks the keys it names, in the keys' colour.
+        let parts = r.does.split("`")
+        for k in 0..parts.len() { spans.push(if k % 2 == 0 { raw(parts[k]) } else { styled(modelcmp.keys.bound_keys(parts[k], a.v.store.keys), fg(KEY)) }) }
+        spans.push(styled(a.help_after(r.keys), fg(if waits && a.input.wrong { BAD } else { MUTED })))
+        p.lines.push(lit(line(spans), a.overlay_query))
+        p.zones.push(Zone { from: p.lines.len() - 1, to: p.lines.len(), x0: 0, x1: std.u64.MAX, at: .Help(i) })
+    }
+    p.lines.push(Line {})
+    p.lines.push(text_in("Columns: see the top border. Green is the best shown, red the worst", fg(MUTED)))
+    p.lines.push(text_in("Saved in ${a.v.store.path}", fg(MUTED)))
+    p.lines.push(text_in("Every key: github.com/danctorres/modelcmp/blob/main/KEYS.md", fg(MUTED)))
+    p.lines.push(text_in("CLI: modelcmp --help", fg(MUTED)))
+    p
+}
+
+fn issues(mut a: modelcmp.app.App, w: u64) -> Page {
+    let p = Page { title: "issues" }
+    for s in (a.v.data.warning.clone() ?? "none").split(modelcmp.refresh.SEP) {
+        // A silenced one is grey.
+        let style = if a.v.store.silenced.contains(s) { fg(MUTED) } else { Style {} }
+        for l in wrapped([raw("• ")], words(s), raw(" "), w) { p.lines.push(Line { spans: l.spans.clone(), style }) }
+    }
+    let hits = light_lines(mut p.lines, a.overlay_query)
+    p.hit_line = to_hit(mut a, hits)
+    // Under them, the key that silences them, as the status bar may have no room for it.
+    if silence(a) is .Some(h) {
+        p.lines.push(Line {})
+        p.lines.push(key_line(h, a.v.store.keys))
+    }
+    p
+}
+
+// ---------- compare ----------
+
+/// A label wraps no narrower than this, or than itself, so a column of short values still has
+/// a label that reads in a line or two.
+const LABEL_MIN: u64 = 10
+
+/// A piece of a label on a line of its own, and the char it starts at.
+struct Piece { at: u64, text: str }
+
+/// `label` in lines of at most `w` chars, broken after a space, `_` or `-`, a word longer than
+/// `w` on a line of its own, each with the char it starts at, for the search to underline.
+fn wrap_label(label: str, w: u64) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let at: u64 = 0
+    let from: u64 = 0
+    for i in 0..label.len() {
+        let c = label.byte(i)
+        if c != ' ' && c != '_' && c != '-' && i + 1 < label.len() { continue }
+        let word = label[from..i + 1]
+        let n = out.len()
+        if n > 0 && std.text.char_count(std.text.trim_end("${out[n - 1].text}$word")) <= w { out[n - 1].text.push(word) } else { out.push(Piece { at, text: word.clone() }) }
+        at += std.text.char_count(word)
+        from = i + 1
+    }
+    out.map({ p => Piece { at: p.at, text: std.text.trim_end(p.text) } })
+}
+
+/// A column of compare: its label, as the search reads it and with the sort's arrow, in lines, and
+/// its width. `starts` is whether a group of columns starts at it, where the section changes.
+struct CompCol { row: modelcmp.view.Row, heads: Vec<Piece>, w: u64, starts: bool, best: str, worst: str }
+
+fn CompCol.gap(c: CompCol, first: bool) -> u64 { if first || c.starts { 3 } else { 2 } }
+
+/// How many columns from `f` on fit beside the names in `room` cells, always at least one.
+fn columns_fit(cols: Vec<CompCol>, f: u64, given: u64) -> u64 {
+    let room = given
+    let n: u64 = 0
+    for c in f..cols.len() {
+        let need = cols[c].w + cols[c].gap(c == f)
+        if room < need { break }
+        room -= need
+        n += 1
+    }
+    std.num.max(n, 1)
+}
+
+/// The cells that read as the best and the worst of a column, of the models not `muted`: a
+/// muted one holds neither, as in the table (`App.ext`), so a column does not lose them. Empty
+/// where every cell reads alike, the muted ones' too.
+fn ends_of(mut c: CompCol, muted: Vec<bool>) {
+    if c.row.ends.is_none() { return }
+    let lo: Option<u64> = .None
+    let hi: Option<u64> = .None
+    for i in 0..muted.len() {
+        if muted[i] || i >= c.row.vals.len() { continue }
+        let .Some(v) = c.row.vals[i] else { continue }
+        if lo is .Some(l) { if v < (c.row.vals[l] ?? v) { lo = .Some(i) } } else { lo = .Some(i) }
+        if hi is .Some(h) { if v > (c.row.vals[h] ?? v) { hi = .Some(i) } } else { hi = .Some(i) }
+    }
+    if lo is .Some(l) && hi is .Some(h) {
+        if c.row.cells[l] == c.row.cells[h] { return }
+        c.best = c.row.cells[if c.row.higher { h } else { l }].clone()
+        c.worst = c.row.cells[if c.row.higher { l } else { h }].clone()
+    }
+}
+
+/// The columns of compare, the models of `ms` sorted as `App.compare_models` sorts them.
+fn compare_columns(a: modelcmp.app.App, ms: Vec<u64>) -> Vec<CompCol> {
+    let muted = ms.map({ i => a.muted(i) })
+    let out: Vec<CompCol> = []
+    let section = ""
+    for r in a.compare_cols(ms) {
+        // The sort's arrow after its label, as on the table's header.
+        let arrow = if a.compare_sort != .Some(r.label.clone()) { "" } else if a.compare_desc { "↓" } else { "↑" }
+        let label = "${r.label}$arrow"
+        let w = std.num.min(LABEL_MIN, std.text.char_count(label))
+        // In cells as the terminal draws them, so a wide character keeps the columns in line.
+        for c in r.cells { w = std.num.max(w, width(c)) }
+        for p in wrap_label(label, 0) { w = std.num.max(w, std.text.char_count(p.text)) }
+        let c = CompCol { row: r.clone(), heads: wrap_label(label, w), w, starts: r.section != section, best: "", worst: "" }
+        section = r.section.clone()
+        ends_of(mut c, muted)
+        out.push(c)
+    }
+    out
+}
+
+/// The verdict, then a row per marked model and a column per value, as in the table: the best
+/// of each column in green and the worst in red, of the models not muted, whose rows are grey,
+/// and Via last, the widest. A label wraps over the header's lines, so a column is as wide as
+/// its values. The cursor's column, or the match `n` `N` go to, is marked under
+/// its label and filled as in the table, and the one it is sorted by has `↓` or `↑`. When the
+/// columns do not all fit in `avail` cells, the view starts at the column it did, moved only as
+/// far as it takes to show the cursor's.
+fn compare(mut a: modelcmp.app.App, avail: u64, body: modelcmp.app.Rect) -> Page {
+    let p = Page { title: "compare" }
+    let ms = a.compare_models()
+    let cols = compare_columns(a, ms)
+    let m = cols.len()
+    let name_w: u64 = 5
+    for i in ms { name_w = std.num.max(name_w, width(a.name_at(i))) }
+    let room = avail.saturating_sub(name_w)
+    let hits: Vec<u64> = []
+    if !a.overlay_query.is_empty() { for c in 0..m { if modelcmp.search.has(cols[c].row.label, a.overlay_query) { hits.push(c) } } }
+    // `n` `N` start the view at the column whose label they found.
+    let col = a.compare_col
+    if !a.overlay_query.is_empty() {
+        let k = around(a.hit, hits.len())
+        if a.hit_jump {
+            if !hits.is_empty() { col = hits[k] }
+            a.status = if hits.is_empty() { "no column matches ${a.overlay_query}" } else { "column ${k + 1} of ${hits.len()}" }
+        }
+        a.hit = k.to_i64()
+        a.hit_jump = false
+    }
+    col = std.num.min(col, m - 1)
+    let first: u64 = 0
+    while first + columns_fit(cols, first, room) < m { first += 1 }
+    first = std.num.min(std.num.min(a.compare_x, col), first)
+    while col >= first + columns_fit(cols, first, room) { first += 1 }
+    let shown = std.num.min(columns_fit(cols, first, room), m - first)
+    a.compare_col = col
+    a.compare_x = first
+    a.compare_shown = shown
+    p.across = .Some(Scrolled { top: first, shown, n: m })
+    p.lines.push(heading("verdict:"))
+    p.lines.append_cloned(verdict_lines(a, ms, avail))
+    p.lines.push(Line {})
+    if shown < m { p.lines.push(key_line("columns ${first + 1}-${first + shown} of $m", std.BTreeMap.new())) }
+    compare_head(a, cols, first, shown, name_w, avail, mut p)
+    let top = p.lines.len()
+    for k in 0..ms.len() {
+        p.zones.push(Zone { from: p.lines.len(), to: p.lines.len() + 1, x0: 0, x1: std.u64.MAX, at: .Compare(k) })
+        p.lines.push(compare_line(a, ms[k], k, cols, first, shown, name_w))
+    }
+    // The cursor's model in view, and at the first and the last the lines above and under it.
+    let sel = std.num.min(a.compare_sel, ms.len() - 1)
+    let at = top + sel
+    let rows = body.h.saturating_sub(2)
+    a.scroll = if a.compare_sel == 0 { list_top(0, at, rows) } else if a.compare_sel + 1 >= a.marked_shown { p.lines.len().saturating_sub(rows) } else { list_top(a.scroll, at, rows) }
+    p.hit_line = .Some(at)
+    p
+}
+
+/// The gap before a column: a group's has a `│` in it, as in the table.
+fn push_gap(mut spans: Vec<Span>, starts: bool) {
+    if !starts { return spans.push(raw("  ")) }
+    spans.push(raw(" "))
+    spans.push(styled(SEP, fg(MUTED)))
+    spans.push(raw(" "))
+}
+
+/// The labels, their last lines on the header's last, as the values under them: right aligned,
+/// Via's left. Then the rule under them, filled under the cursor's column and crossing the group
+/// lines. With columns off screen the panel takes the whole width, so it keeps its size as it
+/// scrolls.
+fn compare_head(a: modelcmp.app.App, cols: Vec<CompCol>, first: u64, shown: u64, name_w: u64, avail: u64, mut p: Page) {
+    let h: u64 = 1
+    for c in cols { h = std.num.max(h, c.heads.len()) }
+    let top = p.lines.len()
+    for j in 0..h {
+        let spans: Vec<Span> = [styled(modelcmp.view.left(if j + 1 == h { "Model" } else { "" }, name_w), fg(KEY))]
+        for c in first..first + shown {
+            let k = cols[c]
+            push_gap(mut spans, c == first || k.starts)
+            // The cursor's column is filled over a label shorter than the header, and under it.
+            let at = c == a.compare_col
+            if j + k.heads.len() < h {
+                spans.push(styled(std.text.repeat(" ", k.w), if at { on(COLUMN) } else { Style {} }))
+                continue
+            }
+            let piece = k.heads[j + k.heads.len() - h]
+            let len = std.text.char_count(piece.text)
+            let left = k.row.label == "Via"
+            let before = if left { 0 } else { k.w - len }
+            // The search's matches in the label, on the piece of it this line holds.
+            let hits: Vec<modelcmp.search.Span> = []
+            if !a.overlay_query.is_empty() {
+                for r in modelcmp.search.found(k.row.label, a.overlay_query) {
+                    let s = std.num.max(r.from, piece.at)
+                    let e = std.num.min(r.to, piece.at + len)
+                    if s < e { hits.push(modelcmp.search.Span { from: s - piece.at + before, to: e - piece.at + before }) }
+                }
+            }
+            let said = raw(if left { modelcmp.view.left(piece.text, k.w) } else { modelcmp.view.right(piece.text, k.w) })
+            spans.append_cloned(lit_at(Line { spans: [said], style: if at { Style { fg: KEY, bg: COLUMN } } else { fg(KEY) } }, hits).spans)
+        }
+        p.lines.push(line(spans))
+    }
+    // Each label, from the gap before it, sorts by its column on a click.
+    let x = name_w
+    let rule: Vec<Span> = [styled(std.text.repeat("─", name_w), fg(MUTED))]
+    for c in first..first + shown {
+        let g = cols[c].gap(c == first)
+        p.zones.push(Zone { from: top, to: p.lines.len(), x0: x + g - 1, x1: x + g + cols[c].w, at: .CompareCol(c) })
+        x += cols[c].w + g
+        rule.push(styled(if g == 3 { "─┼─" } else { "──" }, fg(MUTED)))
+        rule.push(styled(std.text.repeat("─", cols[c].w), if c == a.compare_col { fg(MUTED).bg_of(COLUMN) } else { fg(MUTED) }))
+    }
+    rule.push(styled(std.text.repeat("─", (if shown < cols.len() { avail } else { x }).saturating_sub(x)), fg(MUTED)))
+    p.lines.push(line(rule))
+}
+
+/// The row of the model `i`, the `k`th compared.
+fn compare_line(a: modelcmp.app.App, i: u64, k: u64, cols: Vec<CompCol>, first: u64, shown: u64, name_w: u64) -> Line {
+    let muted = a.muted(i)
+    let name = a.name_at(i)
+    let spans: Vec<Span> = [styled("$name${std.text.repeat(" ", name_w - width(name))}", if muted { fg(MUTED) } else { Style {} })]
+    for c in first..first + shown {
+        let col = cols[c]
+        let cell = col.row.cells[k].clone()
+        // A list price, as in the table: not one you'd pay.
+        let style = if muted { fg(MUTED) } else if k < col.row.listed.len() && col.row.listed[k] { fg(MUTED).with(ITALIC) } else if col.best.is_empty() { Style {} } else if cell == col.best { fg(GOOD).with(BOLD) } else if cell == col.worst { fg(BAD) } else { Style {} }
+        let pad = std.text.repeat(" ", col.w - width(cell))
+        push_gap(mut spans, c == first || col.starts)
+        let from = spans.len()
+        if col.row.label == "Via" {
+            if muted { spans.push(styled(cell, style)) } else { spans.append_cloned(via_spans(a, i, cell, style)) }
+            spans.push(raw(pad))
+        } else { spans.push(styled("$pad$cell", style)) }
+        // The cursor's column on a faint fill, as in the table, a chip keeping its own.
+        if c == a.compare_col { for s in from..spans.len() { if spans[s].style.no_bg() { spans[s].style = spans[s].style.bg_of(COLUMN) } } }
+    }
+    line(spans)
+}
+
+/// The verdict as a small table: question, winner in green, margin.
+/// A task's models that do not fit in `w` go on under the first, indented to it, or on the
+/// lines under the winner where the panel is too narrow to have one beside it.
+fn verdict_lines(a: modelcmp.app.App, ms: Vec<u64>, w: u64) -> Vec<Line> {
+    let rows = modelcmp.view.verdict(a.v, ms)
+    let w0: u64 = 0
+    let w1: u64 = 0
+    for r in rows {
+        w0 = std.num.max(w0, std.text.char_count(r.question))
+        w1 = std.num.max(w1, std.text.char_count(r.winner))
+    }
+    let glue = styled(" · ", fg(MUTED))
+    let out: Vec<Line> = []
+    for r in rows {
+        let label: Vec<Span> = [styled("  ${modelcmp.view.left(r.question, w0)}  ", fg(KEY)), styled("${modelcmp.view.left(r.winner, w1)}  ", fg(GOOD).with(BOLD))]
+        let items = r.margin.split(" · ").map({ s => text(s) })
+        if w0 + w1 + 6 + widest(items) <= w {
+            out.append_cloned(wrapped(label, items, glue, w))
+            continue
+        }
+        out.push(line(label))
+        out.append_cloned(wrapped([raw("    ")], items, glue, w))
+    }
+    out
+}
+
+/// What compare says with fewer than two models selected.
+fn too_few(mut a: modelcmp.app.App) -> Page {
+    // Nothing to find, which a search is told.
+    let hit = to_hit(mut a, [])
+    let k = HINT_KEY
+    Page {
+        title: "compare"
+        hit_line: hit
+        lines: [
+            text("compare needs 2 or more selected models, you have ${a.marked_shown}"),
+            text(""),
+            line([styled("esc", k), raw(" back to the table, then")]),
+            line([styled("space", k), raw(" selects the model under the cursor, or")]),
+            line([styled(a.key_of('v'), k), raw(" or "), styled("shift+click", k), raw(" highlights a range, and")]),
+            line([styled(a.key_of('C'), k), raw(" compares them")]),
+        ]
+    }
+}

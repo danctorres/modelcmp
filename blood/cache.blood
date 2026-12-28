@@ -1,0 +1,273 @@
+/// The merged data, and the file it is kept in from one run to the next: the same one the Rust
+/// version writes, field for field.
+namespace modelcmp.cache
+
+/// Bumped when the cached fields change meaning, so an older cache refreshes.
+pub const FORMAT: u64 = 42
+
+pub struct Data {
+    /// `FORMAT` when fetched.
+    format: u64 = 0
+    /// In seconds since 1970.
+    fetched: u64 = 0
+    /// Harness -> the `provider/model` ids it reported access to at the last refresh;
+    /// `provider/*` stands for all of a provider's models.
+    harness: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    /// The harnesses that gave no listing at the last refresh and kept the one before in
+    /// `harness`: kept once, so one silent again loses it.
+    kept: Vec<str> = []
+    /// `fit.task_benches()` when fetched; a cache made with other benchmarks is stale.
+    benches: Vec<str> = []
+    /// modelcmp's newest release at the last refresh, "0.2.0"; empty when unknown.
+    latest: str = ""
+    /// The day Arena published the leaderboard `Model.arena` is of, "2026-10-02"; empty with none.
+    arena_date: str = ""
+    /// The day Arena published each of `ARENA_BOARDS` that `Model.arena_more` has, by name.
+    arena_dates: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// huggingface.co did not send one of Arena's leaderboards, kept from the last refresh or
+    /// empty: the cache is stale sooner.
+    arena_missed: bool = false
+    /// The task benchmarks Epoch sent no scores of, as when its index names no file for one:
+    /// their scores are empty, and the cache is stale sooner.
+    missed: Vec<str> = []
+    /// When FrontierCode's scores came, if not at this refresh: kept from then, or 0 with none,
+    /// and the cache is then stale sooner.
+    coding_kept: Option<u64> = .None
+    models: Vec<modelcmp.model.Model> = []
+    /// What went wrong in a refresh that still gave data, for the caller to show. Cached, so the
+    /// frame says the last refresh had issues until the next one, after a restart too.
+    warning: Option<str> = .None
+    /// A harness still asked for its models has no listing, not even the cache's: a refresh's
+    /// early data, too soon to say that there is access to no model. Not cached.
+    listing: bool = false
+}
+
+// ---------- writing ----------
+
+fn put_texts(mut w: std.json.Writer, key: str, xs: Vec<str>) {
+    w.key(key)
+    w.begin_array()
+    for x in xs { w.str(x) }
+    w.end_array()
+}
+
+fn put_maybe(mut w: std.json.Writer, key: str, x: Option<str>) {
+    if x is .Some(s) { w.field_str(key, s) } else { w.field_null(key) }
+}
+
+fn put_number(mut w: std.json.Writer, key: str, x: Option<f64>) {
+    if x is .Some(n) { w.field_f64(key, n) } else { w.field_null(key) }
+}
+
+fn put_scores(mut w: std.json.Writer, key: str, m: std.BTreeMap<str, f64>) {
+    w.key(key)
+    w.begin_object()
+    for e in m.entries_cloned() { w.field_f64(e.0, e.1) }
+    w.end_object()
+}
+
+fn put_model(mut w: std.json.Writer, m: modelcmp.model.Model) {
+    w.begin_object()
+    w.field_str("key", m.key)
+    w.field_str("name", m.name)
+    w.field_str("developer", m.developer)
+    w.field_str("country", m.country)
+    w.field_u64("context", m.context)
+    w.field_u64("max_output", m.max_output)
+    w.field_bool("tool_call", m.tool_call)
+    w.field_bool("reasoning", m.reasoning)
+    w.field_bool("vision", m.vision)
+    w.field_bool("open_weights", m.open_weights)
+    w.field_str("release", m.release)
+    w.field_str("knowledge", m.knowledge)
+    put_maybe(mut w, "md", m.md)
+    put_maybe(mut w, "openrouter", m.openrouter)
+    put_maybe(mut w, "hf", m.hf)
+    w.key("offers")
+    w.begin_array()
+    for o in m.offers {
+        // Made anew at each load (`apply_available`).
+        if o.local { continue }
+        w.begin_object()
+        w.field_str("provider", o.provider)
+        w.field_str("provider_name", o.provider_name)
+        w.field_str("id", o.id)
+        w.field_f64("input", o.input)
+        w.field_f64("output", o.output)
+        put_number(mut w, "cache_read", o.cache_read)
+        w.field_bool("unpriced", o.unpriced)
+        w.end_object()
+    }
+    w.end_array()
+    put_number(mut w, "eci", m.eci)
+    put_scores(mut w, "scores", m.scores)
+    put_maybe(mut w, "aa", m.aa)
+    put_maybe(mut w, "epoch", m.epoch)
+    put_number(mut w, "tps", m.tps)
+    put_number(mut w, "arena", m.arena)
+    put_scores(mut w, "arena_more", m.arena_more)
+    if !m.aka.is_empty() { put_texts(mut w, "aka", m.aka) }
+    w.end_object()
+}
+
+pub fn Data.to_json(d: Data) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("format", d.format)
+    w.field_u64("fetched", d.fetched)
+    w.key("harness")
+    w.begin_object()
+    for e in d.harness.entries_cloned() { put_texts(mut w, e.0, e.1) }
+    w.end_object()
+    put_texts(mut w, "kept", d.kept)
+    put_texts(mut w, "benches", d.benches)
+    w.field_str("latest", d.latest)
+    w.field_str("arena_date", d.arena_date)
+    w.key("arena_dates")
+    w.begin_object()
+    for e in d.arena_dates.entries_cloned() { w.field_str(e.0, e.1) }
+    w.end_object()
+    w.field_bool("arena_missed", d.arena_missed)
+    put_texts(mut w, "missed", d.missed)
+    if d.coding_kept is .Some(at) { w.field_u64("coding_kept", at) } else { w.field_null("coding_kept") }
+    w.key("models")
+    w.begin_array()
+    for m in d.models { put_model(mut w, m) }
+    w.end_array()
+    if d.warning is .Some(s) { w.field_str("warning", s) }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+// ---------- reading ----------
+
+fn text(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? ""
+}
+
+fn maybe(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_str()
+}
+
+fn number(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_f64()
+}
+
+fn whole(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_u64()
+}
+
+fn flag(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return false }
+    x.as_bool() ?? false
+}
+
+fn list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { if x.as_str() is .Some(s) { out.push(s) } } }
+    out
+}
+
+fn texts(v: std.json.Value, key: str) -> Vec<str> {
+    let .Some(x) = v.get_view(key) else { return [] }
+    list(x)
+}
+
+fn scores(v: std.json.Value, key: str) -> std.BTreeMap<str, f64> {
+    let out: std.BTreeMap<str, f64> = std.BTreeMap.new()
+    let .Some(x) = v.get_view(key) else { return out }
+    match x {
+        .Object { keys, values } => { for i in 0..keys.len() { if values[i].as_f64() is .Some(n) { out.insert(keys[i].clone(), n) } } }
+        _ => {}
+    }
+    out
+}
+
+fn read_model(v: std.json.Value) -> modelcmp.model.Model {
+    let offers: Vec<modelcmp.model.Offer> = []
+    if v.get_view("offers") is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(o) = all.at_view(i) else { continue }
+            offers.push(modelcmp.model.Offer {
+                provider: text(o, "provider"),
+                provider_name: text(o, "provider_name"),
+                id: text(o, "id"),
+                input: number(o, "input") ?? 0.0,
+                output: number(o, "output") ?? 0.0,
+                cache_read: number(o, "cache_read"),
+                unpriced: flag(o, "unpriced"),
+            })
+        }
+    }
+    modelcmp.model.Model {
+        key: text(v, "key"),
+        name: text(v, "name"),
+        developer: text(v, "developer"),
+        country: text(v, "country"),
+        context: whole(v, "context") ?? 0,
+        max_output: whole(v, "max_output") ?? 0,
+        tool_call: flag(v, "tool_call"),
+        reasoning: flag(v, "reasoning"),
+        vision: flag(v, "vision"),
+        open_weights: flag(v, "open_weights"),
+        release: text(v, "release"),
+        knowledge: text(v, "knowledge"),
+        md: maybe(v, "md"),
+        openrouter: maybe(v, "openrouter"),
+        hf: maybe(v, "hf"),
+        offers,
+        eci: number(v, "eci"),
+        scores: scores(v, "scores"),
+        aa: maybe(v, "aa"),
+        epoch: maybe(v, "epoch"),
+        tps: number(v, "tps"),
+        arena: number(v, "arena"),
+        arena_more: scores(v, "arena_more"),
+        aka: texts(v, "aka"),
+    }
+}
+
+/// The data in a cache file. None when it is none, or of another format, which would read wrong
+/// here (a missing price as free), so it is no fallback.
+pub fn parse(bytes: [u8]) -> Option<Data> {
+    let .Some(d) = parse_any(bytes) else { return .None }
+    if d.format == FORMAT { .Some(d) } else { .None }
+}
+
+/// `parse`, whatever the format: what the harnesses listed reads the same in all.
+pub fn parse_any(bytes: [u8]) -> Option<Data> {
+    let .Ok(v) = try std.json.Value.parse_bytes(bytes) else { return .None }
+    let .Some(fetched) = whole(v, "fetched") else { return .None }
+    let .Some(models) = v.get_view("models") else { return .None }
+    if !models.is_array() { return .None }
+    let d = Data {
+        format: whole(v, "format") ?? 0,
+        fetched,
+        kept: texts(v, "kept"),
+        benches: texts(v, "benches"),
+        latest: text(v, "latest"),
+        arena_date: text(v, "arena_date"),
+        arena_missed: flag(v, "arena_missed"),
+        missed: texts(v, "missed"),
+        coding_kept: whole(v, "coding_kept"),
+        warning: maybe(v, "warning"),
+    }
+    if v.get_view("harness") is .Some(h) {
+        match h {
+            .Object { keys, values } => { for i in 0..keys.len() { d.harness.insert(keys[i].clone(), list(values[i])) } }
+            _ => {}
+        }
+    }
+    if v.get_view("arena_dates") is .Some(a) {
+        match a {
+            .Object { keys, values } => { for i in 0..keys.len() { if values[i].as_str() is .Some(s) { d.arena_dates.insert(keys[i].clone(), s) } } }
+            _ => {}
+        }
+    }
+    for i in 0..models.len() { if models.at_view(i) is .Some(m) { d.models.push(read_model(m)) } }
+    .Some(d)
+}

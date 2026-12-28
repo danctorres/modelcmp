@@ -1,0 +1,46 @@
+namespace modelcmp.harness
+
+test "table ids start after the header" {
+    let out = "Warning: x\nprovider  model  context\nopenai-codex  gpt-6  400K\nnot a table row\nzai  glm-5.3  200K\n"
+    assert table_ids(out) == .Some(["openai-codex/gpt-6", "zai/glm-5.3"])
+    assert table_ids("No models available").is_none()
+}
+
+test "ollama and llama lists" {
+    assert name_ids("NAME  ID\nqwen3.5:4b  abc\n\n") == .Some(["ollama/qwen3.5:4b"])
+    assert name_ids("Error: could not connect").is_none()
+    assert cache_ids("load\nnumber of models in cache: 1\n   1. unsloth/Q-GGUF:Q8_0\n") == .Some(["llama-cli/unsloth/Q-GGUF:Q8_0"])
+    assert cache_ids("nothing").is_none()
+}
+
+test "selector ids are read from the json" {
+    assert selector_ids("a {brace\n{\"models\": [{\"selector\": \"zai/glm\"}, {}]}\ndone") == .Some(["zai/glm"])
+    assert selector_ids("{\"other\": 1}").is_none() && selector_ids("").is_none()
+}
+
+fn enabled(answer: str) -> Option<Vec<str>> {
+    let .Ok(v) = try std.json.Value.parse(answer) else { return .None }
+    copilot_enabled(v)
+}
+
+test "copilot lists what its cli takes" {
+    let on = "{\"result\": {\"sessionId\": \"a-1\", \"models\": {\"availableModels\": [{\"modelId\": \"gpt-6\"}, {\"modelId\": \"off\", \"_meta\": {\"copilotEnablement\": \"disabled\"}}, {\"modelId\": \"on\", \"_meta\": {\"copilotEnablement\": \"enabled\"}}]}}}"
+    assert enabled(on) == .Some(["github-copilot/gpt-6", "github-copilot/on"])
+    assert enabled("{\"error\": {\"code\": -32000}}") == .Some([])
+    assert enabled("{\"error\": {\"code\": -32603}}").is_none()
+    assert enabled("{\"result\": {\"sessionId\": \"a\"}}") == .Some([])
+}
+
+test "a harness is found through a link, and only when it can run" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("modelcmp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        std.sys.write_text("$dir/plain", "no program")?
+        std.sys.Fs.symlink("/bin/sh", "$dir/linked")?
+        std.sys.Fs.symlink("$dir/gone", "$dir/dangling")?
+        std.sys.Fs.symlink("$dir/plain", "$dir/unrunnable")?
+        assert in_path("linked", dir) && in_path("sh", "/nowhere:/bin")
+        assert !in_path("dangling", dir) && !in_path("unrunnable", dir) && !in_path("plain", dir)
+    }
+}

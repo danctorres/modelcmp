@@ -1,0 +1,753 @@
+/// The status bar and the tabs: the hints of the keys, what is typed or asked, the filters.
+namespace modelcmp.tui
+
+/// Between two groups of hints in the status bar, drawn muted.
+const SEP: str = "│"
+/// Every box in recommend has it, two cells wide, muted but on the cursor's: `d` opens its dropdown.
+const MENU: str = " ▾"
+/// The actions on one model, in the one order every view shows them in.
+const ACTIONS: [str; 9] = ["enter details", "x launch", "H model's harness", "o open", "y copy name", "space select", "f fav", "e exclude", "i note"]
+/// The hint of `K`, which lists every key of the status bar.
+const ALL_KEYS: str = "K all keys"
+/// The hint of `O`, where the version a click opens the page from has no room to show.
+const GITHUB: str = "O github"
+/// The hint a bar too narrow for every key cuts first, wherever it is: not worth the room,
+/// as `K`'s list has it.
+const CUT_FIRST: str = "q quit"
+
+
+/// The model actions a view offers, in `ACTIONS` order whatever order they are asked in.
+fn actions(keys: str) -> Vec<str> {
+    let asked = keys.split(" ")
+    let out: Vec<str> = []
+    for a in ACTIONS { if asked.contains(modelcmp.text.before_first(a, " ")) { out.push(a.clone()) } }
+    out
+}
+
+/// The last group of every overlay, `esc` the last hint a narrow terminal drops.
+fn way_back() -> Vec<str> { ["esc back", "q quit"] }
+
+fn both(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out = a.clone()
+    out.append_cloned(b)
+    out
+}
+
+/// Key reminders in the status bar, in groups every view keeps in the same order: moving,
+/// the view's own keys, the model's actions, then the way back. Narrow terminals
+/// drop them from the front, so the actions outlast the view's keys and `esc back` goes last, `q quit`
+/// first, as `K` lists it (`fit_keys`). `o open` and `y copy name` are `K`'s alone to show (`k_only`).
+/// A toggle names what pressing it does; `A a S F E R C t` are on their tabs above the frame, and
+/// one cut off a terminal `w` wide is here instead; the rest of the keys are in `?`. `s` acts
+/// on the column picked with `← →`.
+fn hints(a: modelcmp.app.App, w: u64) -> Vec<str> {
+    let groups = view_hints(a, w).filter({ g => !g.is_empty() })
+    if groups.is_empty() { return [] }
+    // The tabs that do not fit above the frame, ahead of the way back, which a narrow terminal
+    // drops last. Over help and the issues only the panels', whose keys work there.
+    if written_in_place(a) || a.input.mode == .Bind { return join_groups(groups) }
+    let last = groups.len() - 1
+    let cut: Vec<str> = []
+    let over = a.panel == .Help || a.panel == .Issues
+    let ends = tab_ends(a)
+    for i in 0..modelcmp.app.TABS.len() {
+        // Cut where its name is: one whose name shows whole is on the row, and not here too.
+        let hint = modelcmp.app.TABS[i].hint.clone()
+        if ends[i] > w && (!over || i >= modelcmp.app.RECOMMEND) && a.tab_has(i) && !a.tab_on(i) && !groups.any({ g => g.contains(hint) }) { cut.push(hint) }
+    }
+    // Ahead of the way back, which a narrow bar keeps the longest.
+    if a.panel != .Help { groups[last] = both(["? help"], groups[last]) }
+    if !cut.is_empty() { let _ = try groups.insert(last, cut) }
+    join_groups(groups)
+}
+
+fn join_groups(groups: Vec<Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..groups.len() {
+        if i > 0 { out.push(SEP.clone()) }
+        out.append_cloned(groups[i])
+    }
+    out
+}
+
+fn view_hints(a: modelcmp.app.App, w: u64) -> Vec<Vec<str>> {
+    if note_in_place(a) || filter_in_place(a) { return [["enter apply", "esc cancel"]] }
+    // A panel's search, and once it has found something the keys to go from match to match.
+    let search: Vec<str> = if a.overlay_query.is_empty() { ["/ search"] } else { ["/ search", "n N match"] }
+    match a.panel {
+        .Table => if a.selecting() { [["↓ ↑ G extend"], ["C compare"], actions("space f e"), ["esc cancel", "q quit"]] } else { table_hints(a, w) },
+        .Detail => [search, actions("x H o y space f e i"), way_back()],
+        .Issues => {
+            let own = both(search, ["r refresh"])
+            if silence(a) is .Some(s) { own.push(s.clone()) }
+            [own, way_back()]
+        },
+        .Help => {
+            // `?` here closes help, which `esc back` already says.
+            if a.input.mode == .Bind { return [["esc cancel"]] }
+            // Offered on a row whose key changes. `Z` puts every key back from any row.
+            let own: Vec<str> = if a.help_sel < modelcmp.keys.HELP.len() && modelcmp.keys.bindable(modelcmp.keys.HELP[a.help_sel].keys).is_some() { ["enter change key"] } else { [] }
+            own.push("Z reset keys")
+            [both(own, search), way_back()]
+        },
+        .Compare => if a.marked_shown < 2 { [way_back()] } else { [["s sort"], search, actions("enter x H o y f e i"), way_back()] },
+        .Recommend => recommend_hints(a, both(search, ["P preferred harness"])),
+    }
+}
+
+fn table_hints(a: modelcmp.app.App, w: u64) -> Vec<Vec<str>> {
+    let view: Vec<str> = ["| columns", "/ filter", "s sort"]
+    if a.menu(a.col) { view.push("d dropdown") }
+    // On the price columns, or anywhere while it is off the default.
+    let cached = a.v.cached > 0.0
+    if (a.col >= modelcmp.cols.PRICE && a.col < modelcmp.cols.ECI) || !cached { view.push(if cached { "% no cache" } else { "% ${modelcmp.fmt.fixed(a.cache_on * 100.0, 0)}% cached" }) }
+    if !a.query.is_empty() || a.filtered_too() || a.task.is_some() || a.only.is_some() { view.push("c clear") }
+    if a.marked_shown > 0 {
+        view.push("u deselect all")
+        view.push("V highlight")
+    }
+    if a.only == .Some(modelcmp.app.FAV) { view.push("D unfavorite all") }
+    // Out of `E` too while the filters exclude models, as `X` takes those back.
+    if a.only == .Some(modelcmp.app.EXCLUDED) || (a.filters_exclude() && a.tab_has(modelcmp.app.EXCLUDED)) { view.push("X unexclude all") }
+    if stale(a) { view.push("r refresh") }
+    // The version a click opens the GitHub page from is not shown: `K` has its key.
+    if version_at(a, w, 4).is_none() { view.push(GITHUB.clone()) }
+    let back: Vec<str> = []
+    // Where esc goes back from, as in the overlays.
+    if !a.query.is_empty() || a.only.is_some() || a.task.is_some() { back.push("esc back") }
+    back.push("q quit")
+    [view, actions("enter x H o y space f e i"), back]
+}
+
+/// On a task's name, enter ranks by it; on a tier's model, it opens the dropdown and the others
+/// act on the model. On the `from` line, the models it ranks.
+fn recommend_hints(a: modelcmp.app.App, panel: Vec<str>) -> Vec<Vec<str>> {
+    if a.input.mode == .Task { return [field_hints(a.input.edit.about)] }
+    if a.input.mode == .Cap { return [["enter apply", "esc cancel"]] }
+    if a.among == .Some(modelcmp.app.PREFERRED) { return [both(["d dropdown"], panel), way_back()] }
+    if a.among.is_some() { return [["← → 0 $$ which models"], both(["enter pick"], panel), way_back()] }
+    if a.on_new_task() { return [both(["enter new task"], panel), way_back()] }
+    let cell = a.rec_cell()
+    // On a line of `low` or `mid` in recommend, `<` writes its cap, and enter on the cap.
+    let cap: Vec<str> = if a.task_sel > 0 && cell != modelcmp.app.NAME_CELL && modelcmp.tiers.TIERS[a.task_sel - 1].capped { ["< price cap"] } else { [] }
+    if a.current().is_none() {
+        // A tier with no model has its cap for enter, or the dropdown that gives it one.
+        let enter: Vec<str> = []
+        if a.task_sel > 0 { enter = if cell == modelcmp.app.NAME_CELL { ["enter price cap", "d dropdown"] } else { ["enter choose model", "d dropdown"] } }
+        else if a.custom_at() is .Some(t) {
+            enter = if cell == modelcmp.app.MODEL_CELL { ["enter edit", "d dropdown", "D delete"] } else { [if a.v.store.task_bench(t).is_some() { "enter cheapest pick" } else { "enter your model" }, "d dropdown", "T edit", "D delete"] }
+        }
+        else { enter = if a.name_marked(a.task_cur).is_some() { ["enter best per price", "d dropdown"] } else { ["enter best per price"] } }
+        return [both(enter, panel), cap, way_back()]
+    }
+    // Enter changes what the cursor is on: a tier's cap, its model or its harness.
+    let model = if cell == modelcmp.app.NAME_CELL { both(["enter price cap"], actions("x H o y space f e i")) } else if cell == modelcmp.app.HARNESS_CELL { both(["enter model's harness"], actions("x o y space f e i")) } else { both(["enter choose model"], actions("x H o y space f e i")) }
+    [both(["d dropdown"], panel), model, cap, way_back()]
+}
+
+/// The hints while a task is written, in its name and in what it is about: enter goes from the
+/// name to what it is about, and there saves both.
+fn field_hints(about: bool) -> Vec<str> { [if about { "enter apply" } else { "enter description" }, "tab other field", "esc cancel"] }
+
+/// A hint's keys and what they do, which keeps its leading space: the keys are the leading
+/// words of one character, or `enter`, `esc` or `space`.
+struct Split { key: str, what: str }
+fn split_hint(hint: str) -> Split {
+    let end: u64 = 0
+    for w in hint.split(" ") {
+        if std.text.char_count(w) != 1 && w != "enter" && w != "esc" && w != "space" && w != "tab" && w != "ctrl+c" { break }
+        end += w.len() + 1
+    }
+    let at = std.num.min(end.saturating_sub(1), hint.len())
+    Split { key: hint[0..at].clone(), what: hint[at..hint.len()].clone() }
+}
+
+/// The hint of the key that silences the issues `!` lists, or brings them back. None with no issue.
+fn silence(a: modelcmp.app.App) -> Option<str> { if a.v.data.warning.is_none() { .None } else { .Some(if a.loud() { "z silence" } else { "z unsilence" }) } }
+
+const HINT_KEY: Style = Style { fg: KEY, attr: BOLD }
+
+/// A line of keys in a box, `hint`'s parts between ` · `: muted, with each
+/// part's keys in the keys' colour, as the status bar has them.
+fn key_line(hint: str, bound: std.BTreeMap<u8, u8>) -> Line {
+    let out = Line { style: fg(MUTED) }
+    let first = true
+    for part in hint.split(" · ") {
+        let s = split_hint(part)
+        if !first { out.spans.push(raw(" · ")) }
+        first = false
+        out.spans.push(styled(modelcmp.keys.bound_keys(s.key, bound), HINT_KEY))
+        out.spans.push(raw(s.what))
+    }
+    out
+}
+
+/// The key a click on a hint presses: a hint with a single key has one, and so one whose first
+/// key is named, as `space enter toggle` and `esc t close`, whose keys do the same.
+fn hint_key(hint: str) -> Option<modelcmp.app.Code> {
+    let k = split_hint(hint).key
+    let first = modelcmp.text.before_first(k, " ")
+    if first == "enter" { return .Some(.Enter) }
+    if first == "esc" { return .Some(.Esc) }
+    if first == "space" { return .Some(.Char(' ')) }
+    if first == "tab" { return .Some(.Tab) }
+    if std.text.char_count(k) != 1 { return .None }
+    let c: u32 = std.text.decode_char(k, 0).c
+    .Some(.Char(c))
+}
+
+/// The hints of what is seldom done, which no bar shows where `K` lists them.
+fn k_only(h: str) -> bool { h == "o open" || h == "y copy name" || h == GITHUB }
+
+fn keys_w(keys: Vec<str>) -> u64 { width(std.text.join(keys, "  ")) }
+
+/// What of `keys` fits `room` cells: whole keys dropped from the front, the way back the last to
+/// go. With `all`, where `K` lists them (`App.lists_keys`), `CUT_FIRST` goes first and any cut off
+/// leave `K all keys` after the rest, the last of all to go, where it fits. However narrow, the
+/// last key stays, which may not fit.
+fn fit_keys(keys: Vec<str>, room: u64, all: bool) -> Vec<str> {
+    // `k_only` leave `K all keys` after the rest, as keys cut off do.
+    let shown = if all { keys.filter({ k => !k_only(k) }) } else { keys.clone() }
+    let whole = shown.clone()
+    if shown.len() < keys.len() { whole.push(ALL_KEYS.clone()) }
+    if keys_w(whole) <= room { return whole }
+    let kept = shown.filter({ k => !all || k != CUT_FIRST })
+    if !kept.is_empty() { if kept[kept.len() - 1] == SEP { kept.truncate(kept.len() - 1) } }
+    let tail: Vec<str> = if all && width(ALL_KEYS) <= room { [ALL_KEYS.clone()] } else { [] }
+    let from = if tail.is_empty() { kept.len().saturating_sub(1) } else { kept.len() }
+    for i in 0..kept.len() {
+        if kept[i] != SEP && keys_w(both(kept.slice(i, kept.len()), tail)) <= room {
+            from = i
+            break
+        }
+    }
+    both(kept.slice(from, kept.len()), tail)
+}
+
+/// The hints of a bar and the column the first starts at.
+struct Hints { keys: Vec<str>, x: u64 }
+
+/// The hints that fit a status bar `w` wide and the column the first starts at.
+fn hint_layout(a: modelcmp.app.App, parts: Vec<Line>, w: u64) -> Hints {
+    // The pill and a space, or a space alone, then each part and its " · ".
+    let left = bar_start(a)
+    for p in parts { left += p.width() + 3 }
+    let keys = fit_keys(hints(a, w), w.saturating_sub(left + 1), a.lists_keys())
+    let kw = keys_w(keys)
+    Hints { keys, x: w.saturating_sub(kw) }
+}
+
+/// Whether the status bar is a prompt's, or says `said` under a list or a question, and has no
+/// hints.
+fn in_prompt(a: modelcmp.app.App) -> bool { prompt(a).is_some() || saying(a) }
+
+/// Every key the status bar has, as `K` lists them: a prompt's or a list's, else the hints.
+fn bar_hints(a: modelcmp.app.App, w: u64) -> Vec<str> {
+    if in_prompt(a) { if prompt_hint(a) is .Some(h) { return h.split("  ") } }
+    hints(a, w).filter({ h => h != SEP })
+}
+
+/// `K`: every key the status bar has, as it has them, in a list to pick one from.
+pub fn open_keys(mut a: modelcmp.app.App, w: u64) {
+    let items: Vec<modelcmp.app.Item> = []
+    for h in bar_hints(a, w) {
+        let s = split_hint(h)
+        items.push(modelcmp.app.Item { label: "${modelcmp.keys.bound_keys(s.key, a.v.store.keys)}${s.what}", effect: .Press(hint_key(h)) })
+    }
+    a.list_keys(items)
+}
+
+/// A hint in the status bar and the column it starts at.
+struct Placed { x: u64, hint: str }
+
+/// The status bar's keys, as `status` lays them out: each with the column it starts at.
+fn bar_layout(a: modelcmp.app.App, w: u64) -> Vec<Placed> {
+    let h = Hints { keys: [], x: 0 }
+    if in_prompt(a) {
+        // After the prompt's text, which starts after the pill and a space.
+        if bar_keys(a, bar_start(a), w) is .Some(b) { h = b.clone() }
+    } else if a.input.mode == .None || written_in_place(a) { h = hint_layout(a, parts(a), w) }
+    let out: Vec<Placed> = []
+    let x = h.x
+    for k in h.keys {
+        if k != SEP { out.push(Placed { x, hint: k.clone() }) }
+        x += width(k) + 2
+    }
+    out
+}
+
+/// A click on the status bar at column `x` presses the key of the hint under it, as in tuiman.
+fn hint_at(a: modelcmp.app.App, w: u64, x: u64) -> Option<modelcmp.app.Mouse> {
+    for p in bar_layout(a, w) { if x >= p.x && x < p.x + width(p.hint) { return if hint_key(p.hint) is .Some(c) { .Some(.Press(c)) } else { .None } } }
+    .None
+}
+
+/// Where the status bar has the key that confirms the question asked, `hint` in its default key:
+/// where the hint that asked it was (`App.asked_at`), else at the right end.
+fn asked_spot(a: modelcmp.app.App, w: u64, hint: str) -> u64 {
+    let hw = width(hint)
+    if a.asked_at is .Some(x) { if x + hw <= w { return x } }
+    w.saturating_sub(hw)
+}
+
+/// Data past the cache's 24h with no refresh under way: the status bar says how old, and
+/// hints `r`. Only the age counts: a stale format or benchmark list refreshes at start.
+fn stale(a: modelcmp.app.App) -> bool { !a.refreshing && a.data_age > modelcmp.refresh.MAX_AGE }
+
+/// "data 3h old", or "no data" before a new source's first download.
+fn data_said(a: modelcmp.app.App) -> str { if a.v.data.fetched == 0 { "no data" } else { "data ${modelcmp.fmt.age(a.data_age)} old" } }
+
+/// The status bar's left side, joined with " · ": what filters the models and what was last done.
+/// No count of them: the rows are numbered and the tab says which are shown.
+fn parts(a: modelcmp.app.App) -> Vec<Line> {
+    let out: Vec<Line> = []
+    if stale(a) { out.push(text_in(data_said(a), fg(BAD))) }
+    // The marks of models the data has, as S, C and u count them.
+    let selected = "${a.marked_shown} selected"
+    if a.marked_shown > 0 && a.only != .Some(modelcmp.app.MARKED) { out.push(text_in(selected, fg(MARK))) }
+    // The one of `S` `F` `E` that is on.
+    if a.only is .Some(i) {
+        if i == modelcmp.app.MARKED { out.push(text_in("$selected only", fg(MARK))) }
+        else if i == modelcmp.app.FAV { out.push(text_in("★ favorites only", fg(STAR))) }
+        else { out.push(text_in("✗ excluded only", fg(BAD))) }
+    }
+    // The tasks the model under the cursor is the favorite for, each ★ in its task's colour:
+    // the row's single ★ does not say which.
+    if a.current() is .Some(m) {
+        // Once per task however many of its tiers it is for, so a few tasks still leave room.
+        let spans: Vec<Span> = []
+        let last = ""
+        for s in a.v.store.favorite_for(a.key_at(m)) {
+            let t = modelcmp.text.before_first(s, ":")
+            if t == last { continue }
+            spans.push(styled("${if spans.is_empty() { "" } else { " " }}★ $t", fg(task_color(t)).with(BOLD)))
+            last = t
+        }
+        if !spans.is_empty() { out.push(line(spans)) }
+    }
+    // Why `E` shows a model with a grey ✗: the filter that hides it, which the row does not say.
+    if a.hidden_by() is .Some(by) { out.push(text_in("hidden: $by", fg(MUTED))) }
+    // The filters the lines after the tab that is on have no place for. A panel says them where
+    // they narrow it, recommend on its `from` line, and the others show what they do whatever they are.
+    if a.panel == .Table {
+        for said in filters(a) {
+            if said.any({ p => !a.unfilter_at.any({ u => u.f == p.f }) }) { out.push(text_in(std.text.join(said.map({ p => p.text.clone() }), ","), fg(YELLOW))) }
+        }
+    }
+    if !a.status.is_empty() { out.push(text_in(a.status, fg(if a.failed { BAD } else { GOOD }))) }
+    out
+}
+
+// ---------- the filters ----------
+
+/// A filter being typed: its label, its text, the cursor's byte offset in it and its unit.
+struct Typed { label: str, text: str, cur: u64, unit: str = "" }
+
+/// A part of a filter as the line after the tab says it, with the filter its × drops. A list of
+/// more than one entry picked or left out in a dropdown has a part per entry, the first after its
+/// kind, as `Via≠omp` `pi`, which its parts joined by a `,` say whole.
+struct Said { text: str, f: modelcmp.app.Filter }
+
+fn bound_label(a: modelcmp.app.App) -> str { "${a.bound_name(a.input.col)}${if a.input.min { "≥" } else { "≤" }}" }
+
+/// The search or the bound being typed in the table.
+fn typed(a: modelcmp.app.App) -> Option<Typed> {
+    if a.input.mode == .Search && !a.overlay_search() { return .Some(Typed { label: "/", text: a.query.clone(), cur: a.input.cur }) }
+    if a.input.mode == .Bound { return .Some(Typed { label: bound_label(a), text: a.input.text.clone(), cur: a.input.cur, unit: bound_unit(a.input.col) }) }
+    .None
+}
+
+/// The search, the task and what the filters exclude, as the CLI's note says it: the bounds the
+/// TUI's own, as one on a benchmark picked is. `c` clears them all.
+fn filters(a: modelcmp.app.App) -> Vec<Vec<Said>> {
+    let out: Vec<Vec<Said>> = []
+    if !a.query.is_empty() && !(a.input.mode == .Search && !a.overlay_search()) { out.push([Said { text: "/${a.query}", f: .Query }]) }
+    if a.task is .Some(t) { out.push([Said { text: "best for ${modelcmp.fit.TASKS[t].name} per price", f: .Task }]) }
+    for p in modelcmp.view.picks_said(a.v.store) {
+        let l = modelcmp.view.pick_list(a.v.store, p.pick)
+        if l.len() < 2 {
+            out.push([Said { text: p.text.clone(), f: .Pick(p.pick) }])
+            continue
+        }
+        let kind = p.text[0..p.text.len() - std.text.join(l, ",").len()].clone()
+        let said: Vec<Said> = []
+        for i in 0..l.len() { said.push(Said { text: if i == 0 { "$kind${l[i]}" } else { l[i].clone() }, f: .Entry { pick: p.pick, i } }) }
+        out.push(said)
+    }
+    for b in a.bounds {
+        if !modelcmp.cols.applies(b.col, a.v.store.hide) { continue }
+        out.push([Said { text: modelcmp.view.bound_said(a.bound_name(b.col), b.col, b.lo, b.hi, a.col_bench(b.col)), f: .Bound { col: b.col, min: b.lo.is_finite() } }])
+    }
+    out
+}
+
+/// Ctx is bounded in thousands of tokens, as its cells read, `Ctx≥200k`, and Via by the
+/// download's size in GB, `size≤8 GB`.
+fn bound_unit(col: u64) -> str {
+    if col == modelcmp.cols.VIA { return " GB" }
+    if modelcmp.cols.numeric(col) is .Some(c) { if modelcmp.cols.COLS[c].id == "ctx" { return "k" } }
+    ""
+}
+
+// ---------- what is typed or asked ----------
+
+/// The pill's label and colour, where the keys mean something else than the screen says: text
+/// being typed, a highlighted range, a question. A panel has its tab and a list its title.
+struct Pill { label: str, color: u32 }
+fn pill_of(a: modelcmp.app.App) -> Option<Pill> {
+    let i = a.input
+    match i.mode {
+        .Search => .Some(Pill { label: "SEARCH", color: BLUE }),
+        .Menu => list_pill(i.list),
+        .Choose => list_pill(i.list),
+        .Note => .Some(Pill { label: "NOTE", color: BLUE }),
+        .Bound => .Some(Pill { label: "BOUND", color: BLUE }),
+        .Cap => .Some(Pill { label: "TIER", color: BLUE }),
+        .Task => .Some(Pill { label: "TASK", color: BLUE }),
+        .Bind => .Some(Pill { label: "BIND", color: BLUE }),
+        .None => if a.panel == .Table && a.selecting() { .Some(Pill { label: "HIGHLIGHT", color: YELLOW }) } else { .None },
+        .Upgrade => .Some(Pill { label: "UPGRADE", color: YELLOW }),
+        .Quit => .Some(Pill { label: "QUIT", color: RED }),
+        .Unfavorite => .Some(Pill { label: "UNFAVORITE", color: RED }),
+        .Unexclude => .Some(Pill { label: "UNEXCLUDE", color: RED }),
+        .DeleteTask => .Some(Pill { label: "DELETE", color: RED }),
+        .Reset => .Some(Pill { label: "RESET", color: RED }),
+    }
+}
+fn list_pill(l: modelcmp.app.List) -> Option<Pill> { if l.typing { .Some(Pill { label: "SEARCH", color: BLUE }) } else if l.visual.is_some() { .Some(Pill { label: "HIGHLIGHT", color: YELLOW }) } else { .None } }
+
+/// The column the status bar's text starts at: after the pill and a space, else after a space.
+fn bar_start(a: modelcmp.app.App) -> u64 { if pill_of(a) is .Some(p) { p.label.len() + 3 } else { 1 } }
+
+/// Whether the note being written was drawn in its place, the table's Notes cell or the
+/// details' `note:` line, rather than in the status bar: compare and recommend show no note, `|`
+/// may leave Notes out, a narrow table has no room for it and its row may be scrolled off.
+fn note_in_place(a: modelcmp.app.App) -> bool { a.input.mode == .Note && a.written_at.is_some() }
+
+/// Whether the search or a bound being typed is written in its place: the table's on the line
+/// after the tab that is on, a panel's on its box's top line.
+fn filter_in_place(a: modelcmp.app.App) -> bool { (a.input.mode == .Search || a.input.mode == .Bound) && a.written_at.is_some() }
+
+/// Whether the open list's search, typed or kept, is on its box's top line.
+fn list_search_in_place(a: modelcmp.app.App) -> bool { a.input.is_list() && (a.input.list.typing || !a.input.list.query.is_empty()) && a.written_at.is_some() }
+
+/// Whether text is written on its entry, a note in its place, a tier's cap or a task of your own:
+/// the status bar has only its keys, which a click presses, every other key typing.
+fn written_in_place(a: modelcmp.app.App) -> bool { note_in_place(a) || filter_in_place(a) || a.input.mode == .Cap || a.input.mode == .Task }
+
+/// Where a box's search landed: its cells, and the text cursor in it.
+@derive(Copy)
+struct Searched { at: modelcmp.app.Rect, cursor: Option<At> = .None }
+
+/// A box's search on its top line after its title, if it has one, ` /opus `, in the yellow a
+/// match is, with the text cursor while `typing`, `cur` its byte offset. None where the line has
+/// no room: the status bar has it then.
+fn border_search(mut b: Buf, r: modelcmp.app.Rect, title: str, query: str, typing: bool, cur: u64) -> Option<Searched> {
+    // The title as `overlay` puts it, ` theme? `, then a line.
+    let title_w = if title.is_empty() { 0 } else { std.num.min(width(title), r.w.saturating_sub(4)) + 3 }
+    let start = r.x + 1 + title_w
+    let room = (r.x + r.w).saturating_sub(2).saturating_sub(start)
+    if room < 8 { return .None }
+    let s = in_view(2, query, if typing { cur } else { query.len() }, room - 1)
+    let said = " /${s.text} "
+    let _ = b.put(start, r.y, said, room, fg(MATCH))
+    .Some(Searched { at: modelcmp.app.Rect { x: start, y: r.y, w: width(said), h: 1 }, cursor: if typing { .Some(At { x: start + 2 + s.at, y: r.y }) } else { .None } })
+}
+
+/// What `q`, `U`, `D`, `X` and `Z` ask: the hint of the key that confirms, in its default key,
+/// and the question.
+struct Question { hint: str, title: str }
+fn question(a: modelcmp.app.App) -> Option<Question> {
+    match a.input.mode {
+        .Quit => .Some(Question { hint: "q quit", title: "quit?" }),
+        .Upgrade => if a.update().is_empty() { .None } else { .Some(Question { hint: "U upgrade", title: "upgrade to v${a.update()}?" }) },
+        .Unfavorite => .Some(Question { hint: "D unfavorite all", title: "unfavorite every model?" }),
+        .DeleteTask => .Some(Question { hint: "D delete", title: "delete ${a.input.key}?" }),
+        .Reset => .Some(Question { hint: "Z reset keys", title: "put every key back to its default?" }),
+        .Unexclude => .Some(Question { hint: "X unexclude all", title: if a.filters_exclude() { "unexclude every model, hidden ones included?" } else { "unexclude every model?" } }),
+        _ => .None,
+    }
+}
+
+/// What follows the key in a question's box, which a click on confirms too.
+const CONFIRMS: str = " confirms"
+
+/// The line of a question's box, `key` confirming it.
+fn ask_line(key: str) -> Line { line([styled(key, HINT_KEY), raw(CONFIRMS), raw(" · any other key cancels")]) }
+
+/// The key that confirms the question asked by `hint`, as it is bound now.
+fn asked_key(a: modelcmp.app.App, hint: str) -> str { modelcmp.keys.bound_keys(split_hint(hint).key, a.v.store.keys) }
+
+/// The prompt in the status bar: its label, the text being typed and the cursor's byte offset in it.
+fn prompt(a: modelcmp.app.App) -> Option<Typed> {
+    let i = a.input
+    match i.mode {
+        .Search => if filter_in_place(a) { .None } else { .Some(Typed { label: "/", text: if a.overlay_search() { a.overlay_query.clone() } else { a.query.clone() }, cur: i.cur }) },
+        .Bound => if filter_in_place(a) { .None } else { .Some(Typed { label: "${a.bound_name(i.col)} ${if i.min { "≥" } else { "≤" }} ", text: i.text.clone(), cur: i.cur }) },
+        .Note => if note_in_place(a) { .None } else { .Some(Typed { label: "note: ", text: i.text.clone(), cur: i.cur }) },
+        .Menu => {
+            let name = modelcmp.cols.col_name(i.col)
+            // Its search on its box, the bar names the dropdown.
+            if list_search_in_place(a) { return .Some(Typed { label: "$name ▾", text: "", cur: 0 }) }
+            .Some(Typed { label: if !i.list.typing && i.list.query.is_empty() { "$name ▾" } else { "$name ▾ /" }, text: i.list.query.clone(), cur: i.list.cur })
+        },
+        // Its title is on its box.
+        .Choose => .Some(Typed { label: "/", text: i.list.query.clone(), cur: i.list.cur }),
+        // A cap and a task are written on their line (`recommend`).
+        _ => .None,
+    }
+}
+
+/// What the status bar says under a question in a box, or a choice list with no search: what a
+/// pick or a key did or could not do, which the next key clears, as a pick that opens another
+/// list says what it saved, else the start's warning.
+fn said(a: modelcmp.app.App) -> Option<Span> {
+    if !a.status.is_empty() { return .Some(styled(a.status, fg(if a.failed { BAD } else { GOOD }))) }
+    if a.v.store.warning is .Some(w) { .Some(styled(w, fg(BAD))) } else { .None }
+}
+
+/// Whether the status bar says `said`, and no prompt.
+fn saying(a: modelcmp.app.App) -> bool {
+    let m = a.input.mode
+    if m == .Choose { return (!a.input.list.typing && a.input.list.query.is_empty()) || list_search_in_place(a) }
+    m == .Quit || m == .Upgrade || m == .Unfavorite || m == .Unexclude || m == .Reset || m == .DeleteTask
+}
+
+/// The keys the status bar has after its text starting at `x`, a prompt or `said` under a
+/// choice list, in a bar ending at `right`, and the column they start at.
+fn bar_keys(a: modelcmp.app.App, x: u64, right: u64) -> Option<Hints> {
+    let label = ""
+    if saying(a) {
+        if a.input.mode != .Choose { return .None }
+        if said(a) is .Some(s) { label = s.text.clone() }
+    } else if prompt(a) is .Some(p) { label = p.label.clone() } else { return .None }
+    // Those that would leave the label and a few typed cells too little room drop from the
+    // front, as the table's hints do (`fit_keys`).
+    let .Some(hint) = prompt_hint(a) else { return .None }
+    let room = right.saturating_sub(x + width(label) + 9)
+    let keys = fit_keys(hint.split("  "), room, a.lists_keys())
+    let w = keys_w(keys)
+    if w > 0 && w <= room { .Some(Hints { keys, x: right - (w + 1) }) } else { .None }
+}
+
+/// Every key a prompt or a list has in the status bar.
+fn prompt_hint(a: modelcmp.app.App) -> Option<str> {
+    let l = a.input.list
+    if a.input.mode == .Choose { return choose_keys(a) }
+    if a.input.mode != .Menu { return .Some("enter apply  esc cancel") }
+    let col = a.input.col
+    if l.typing { return .Some("↓ ↑ match  enter apply  esc cancel") }
+    // Its esc cancels the range first, and its keys have no search.
+    if l.visual.is_some() { return .Some("↓ ↑ extend  space enter toggle  e leave out  esc cancel") }
+    let keys = if col == 1 || col == modelcmp.cols.VIA { "/ search  v range  space enter toggle  e leave out  esc close" } else if col == modelcmp.cols.PRICE { "/ search  space enter toggle  e leave out  esc close" } else { "/ search  space enter toggle  esc close" }
+    .Some(if l.query.is_empty() { keys } else { kept_hint(keys) })
+}
+
+/// The keys of an open choice list or `f`'s grid, for the status bar: the search's while one
+/// is typed, `n N` and esc's clear while one is kept, and a range's while `v` highlights one,
+/// whose esc cancels it and not the search.
+fn choose_keys(a: modelcmp.app.App) -> Option<str> {
+    let l = a.input.list
+    if l.editing { return .Some(if a.input.edit.dir { "tab complete  enter opens  esc back" } else { std.text.join(field_hints(a.input.edit.about), "  ") }) }
+    if l.typing { return .Some("↓ ↑ match  enter apply  esc cancel") }
+    if l.visual.is_some() { return .Some("↓ ↑ extend  space enter opens all  esc cancel") }
+    let keys = match a.input.kind {
+        // `T` is said once there is a task of your own. `↓ ↑`, enter and esc work too, left
+        // unsaid: with them the keys are wider than 80 columns hold.
+        .Fav => if a.task_count() > modelcmp.fit.TASKS.len() { "/ search  space toggle  H model's harness  T edit" } else { "/ search  space enter toggle  H model's harness  esc f close" },
+        .Open => "/ search  v range  space enter opens  esc o close",
+        .Cols => "/ search  space enter toggle  esc | close",
+        .Theme => "↓ ↑ preview  / search  space enter saves  esc t close",
+        .Pick => "/ search  space enter picks  esc close",
+        .Harness => "/ search  space enter picks  esc P close",
+        .PickedVia => "/ search  space enter picks  esc skips",
+        .Bench => "/ search  space enter picks  esc B close",
+        .Via => "/ search  space enter picks  esc back",
+        .Launch => "/ search  space enter opens  esc x close",
+        .Keys => "/ search  space enter presses  esc K close",
+    }
+    .Some(if l.query.is_empty() { keys } else { kept_hint(keys) })
+}
+
+/// A list's keys while its search is kept, as enter keeps it: `n` `N` go to the matches and esc
+/// clears it.
+fn kept_hint(hint: str) -> str {
+    let h = hint.replace("/ search", "n N match")
+    let at = std.text.rfind(h, "  esc") catch { _ => return h }
+    "${h[0..at]}  esc clear"
+}
+
+// ---------- drawing ----------
+
+/// A prompt's keys from `from` on row `y`, in their colour, as in the hints of the table's bar.
+fn put_keys(mut b: Buf, a: modelcmp.app.App, h: Hints, y: u64) {
+    let x = h.x
+    for part in h.keys {
+        let s = split_hint(part)
+        x = b.put(x, y, modelcmp.keys.bound_keys(s.key, a.v.store.keys), b.w, HINT_KEY)
+        x = b.put(x, y, s.what, b.w, fg(MUTED)) + 2
+    }
+}
+
+/// Draws the status bar on the row `y`. Returns the cursor column while a search, note or bound
+/// is being typed.
+fn status(mut b: Buf, a: modelcmp.app.App, y: u64) -> Option<u64> {
+    let w = b.w
+    let p = pill_of(a)
+    let end: u64 = if p is .Some(q) { b.pill(0, y, q.label, q.color, w) } else { 0 }
+    let x = end + 1
+    if saying(a) {
+        // The question is in a box in the middle of the screen. Under it `said`, and a list's
+        // keys on the right, as when its search is typed, or the key that confirms the question
+        // where the hint that asked it was.
+        let keys = bar_keys(a, x, w)
+        if keys.is_none() { if question(a) is .Some(q) { keys = .Some(Hints { keys: q.hint.split("  "), x: asked_spot(a, w, q.hint) }) } }
+        let room = (if keys is .Some(k) { k.x.saturating_sub(1) } else { w }).saturating_sub(x)
+        if said(a) is .Some(s) { let _ = b.put(x, y, s.text, room, s.style) }
+        if keys is .Some(k) { put_keys(mut b, a, k, y) }
+        return .None
+    }
+    if prompt(a) is .Some(t) {
+        // The number stays as typed until enter, with its unit after it.
+        let unit = if a.input.mode == .Bound { bound_unit(a.input.col) } else { "" }
+        let typing = !a.input.is_list() || (a.input.list.typing && !list_search_in_place(a))
+        let keys = bar_keys(a, x, w)
+        let hx = if keys is .Some(k) { k.x } else { w }
+        // Text too long for the room scrolls sideways, so the cursor stays in view.
+        let room = hx.saturating_sub(x)
+        let s = in_view(width(t.label) + width(unit), t.text, t.cur, room)
+        let _ = b.put(x, y, "${t.label}${s.text}$unit", room, Style {})
+        if keys is .Some(k) { put_keys(mut b, a, k, y) }
+        return if typing { .Some(std.num.min(x + width(t.label) + s.at, hx.saturating_sub(1))) } else { .None }
+    }
+    let said = parts(a)
+    // Key hints fill what the left side leaves free; whole hints drop from the front on
+    // narrow terminals, `K all keys` the last to go (`fit_keys`).
+    let h = hint_layout(a, said, w)
+    let limit = h.x.saturating_sub(1)
+    for i in 0..said.len() {
+        if i > 0 { x = b.put(x, y, " · ", limit.saturating_sub(x), fg(MUTED)) }
+        for s in said[i].spans { x = b.put(x, y, s.text, limit.saturating_sub(x), said[i].style.patch(s.style)) }
+    }
+    // Hints: the key in colour, what it does in plain text.
+    x = h.x
+    for i in 0..h.keys.len() {
+        if h.keys[i] == SEP { x = b.put(x, y, SEP, w, fg(MUTED)) } else {
+            let s = split_hint(h.keys[i])
+            x = b.put(x, y, modelcmp.keys.bound_keys(s.key, a.v.store.keys), w, HINT_KEY)
+            x = b.put(x, y, s.what, w, Style {})
+        }
+        if i + 1 < h.keys.len() { x = b.put(x, y, "  ", w, Style {}) }
+    }
+    // The last hint stays however narrow the bar: where it ran over the pill, the pill wins.
+    if p is .Some(q) { if h.x < end { let _ = b.pill(0, y, q.label, q.color, w) } }
+    .None
+}
+
+// ---------- the tabs ----------
+
+/// What follows the name of tab `i`: on mine `+N`, the selected models out of reach it shows too.
+fn tab_plus(a: modelcmp.app.App, i: u64) -> str { if i == modelcmp.app.MINE && a.marked_out > 0 { " +${a.marked_out}" } else { "" } }
+
+/// The cells tab `i` takes: its left edge, then its key and its name with a space around each,
+/// the key first, as in the status bar's hints.
+fn tab_width(a: modelcmp.app.App, i: u64) -> u64 { std.text.char_count(modelcmp.app.TABS[i].name) + tab_plus(a, i).len() + 5 }
+
+/// Where each tab ends, in cells from the screen's left edge, the first starting one cell in:
+/// for the clicks and for the hints of the tabs cut off, which `tabs` draws `tab_width` apart.
+fn tab_ends(a: modelcmp.app.App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let end: u64 = 1
+    for i in 0..modelcmp.app.TABS.len() {
+        end += tab_width(a, i)
+        out.push(end)
+    }
+    out
+}
+
+/// Cells `lo..hi` of a line.
+@derive(Copy)
+struct Cells { lo: u64 = 0, hi: u64 = 0 }
+
+/// The tabs on the two lines above `frame`, as a browser's: one that is on is inside a frame of
+/// its own, whose sides run down into `frame`'s top line, open under it; a thin line parts
+/// two that are off. A panel's, the panel a box of its own over `frame`, stands on the line,
+/// closed. One with nothing to show is muted. The sort, `sort_w` cells at the border's right end,
+/// stays. Returns the cells of the frame's top border under the tab that is on, cut to the frame.
+fn tabs(mut b: Buf, frame: modelcmp.app.Rect, sort_w: u64, a: modelcmp.app.App) -> Cells {
+    let n = modelcmp.app.TABS.len()
+    let right = frame.x + frame.w
+    let panel = false
+    for i in modelcmp.app.RECOMMEND..n { if a.tab_on(i) { panel = true } }
+    let y = frame.y - 1
+    let x = frame.x + 1
+    let before = false
+    let span = Cells {}
+    // Not over the frame's right corner, nor past it; nor, on its border, over the sort.
+    let end = right.saturating_sub(1)
+    for i in 0..=n {
+        // A panel's cut off has no frame, which would be drawn in part, a corner alone at 80
+        // columns: the panel's title says it is on.
+        let is_on = i < n && a.tab_on(i)
+        let at = is_on && (i < modelcmp.app.RECOMMEND || x + tab_width(a, i) + 1 < right)
+        let top = " "
+        let side = "│"
+        let down = "─"
+        if !before && !at {
+            // Between two that are off, the thin line a browser has there.
+            if i == 0 || i == n { side = " " }
+        } else if panel {
+            top = if at { "╭" } else { "╮" }
+            down = "┴"
+        } else {
+            top = if before { "╮" } else { "╭" }
+            down = if before { "╰" } else { "╯" }
+        }
+        let _ = b.put(x, y - 1, top, end.saturating_sub(x), fg(MUTED))
+        let _ = b.put(x, y, side, end.saturating_sub(x), fg(MUTED))
+        // Away from a tab that is on the frame's border is left as it is, the sort on it too.
+        if before || at { let _ = b.put(x, frame.y, down, end.saturating_sub(sort_w + x), fg(MUTED)) }
+        if i == n { break }
+        let shown = is_on || a.tab_has(i)
+        // The `+N` in the colour of the ✓ its models have.
+        let k = a.key_of(modelcmp.app.TABS[i].key)
+        let name = modelcmp.app.TABS[i].name.clone()
+        let to = x + 3 + std.text.char_count(k)
+        let _ = b.put(x + 1, y, " $k ", end.saturating_sub(x + 1), if shown { HINT_KEY } else { fg(MUTED) })
+        let _ = b.put(to, y, name, end.saturating_sub(to), if is_on { Style { attr: BOLD } } else if shown { Style {} } else { fg(MUTED) })
+        let after = to + std.text.char_count(name)
+        let _ = b.put(after, y, "${tab_plus(a, i)} ", end.saturating_sub(after), fg(MARK).with(BOLD))
+        let w = tab_width(a, i)
+        if at {
+            let _ = b.put(x + 1, y - 1, std.text.repeat("─", w - 1), end.saturating_sub(x + 1), fg(MUTED))
+            if !panel { let _ = b.put(x + 1, frame.y, std.text.repeat(" ", w - 1), end.saturating_sub(sort_w + x + 1), Style {}) }
+            span = Cells { lo: std.num.min(x - frame.x, frame.w), hi: std.num.min(x + w + 1 - frame.x, frame.w) }
+        }
+        x += w
+        before = at
+    }
+    span
+}
+
+// ---------- the version ----------
+
+/// What ends the version where a click on it opens modelcmp's GitHub page.
+const LINK: str = "↗ "
+
+/// The version, right of the tabs, or the newer one that is out and the key that upgrades to it.
+fn version(a: modelcmp.app.App) -> str {
+    let new = a.update()
+    if new.is_empty() { " modelcmp v${a.version} $LINK" } else { " modelcmp v$new available: ${a.key_of('U')} upgrades " }
+}
+
+/// Where the version is on a screen `w` by `h`: at the right end of the tabs' line where the
+/// tabs leave it room. Where they do not, the bottom border is the columns' bar's, and only a
+/// newer version that is out is said there, first on it.
+fn version_at(a: modelcmp.app.App, w: u64, h: u64) -> Option<modelcmp.app.Rect> {
+    let vw = std.text.char_count(version(a))
+    let ends = tab_ends(a)
+    if ends[ends.len() - 1] + 2 + vw <= w { return .Some(modelcmp.app.Rect { x: w - vw, y: 1, w: vw, h: 1 }) }
+    if a.update().is_empty() { return .None }
+    // Cut at the frame's corner, as it is drawn.
+    .Some(modelcmp.app.Rect { x: 1, y: h - 2, w: std.num.min(1 + vw, w - 1).saturating_sub(1), h: 1 })
+}

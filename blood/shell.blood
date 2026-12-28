@@ -1,0 +1,637 @@
+/// The TUI at work: its terminal, its loop, and what it keeps between runs.
+namespace modelcmp.shell
+
+const MS: u64 = 1000000
+/// How long Hugging Face's "no GGUF copy" of a model is gone by before it is asked again, in
+/// seconds: one may be uploaded since.
+const GONE_FOR: u64 = 604800
+/// How many jobs run at once.
+const HANDS: u64 = 8
+
+/// What the loop goes by. `rev` counts the frames.
+struct Shell {
+    a: modelcmp.app.App
+    u: terminal.Screen
+    clicks: modelcmp.tui.Clicks = modelcmp.tui.Clicks {}
+    rev: u64 = 0
+    /// Something changed since the last frame.
+    dirty: bool = true
+    /// Whether a refresh and the newest release are under way, and how many sizes, and how many
+    /// programs started, are awaited.
+    refreshing: bool = false
+    newest: bool = false
+    sizing: u64 = 0
+    saying: u64 = 0
+    /// When Hugging Face said it had no GGUF copy of each model, in seconds, by key.
+    gone: std.Map<str, u64> = std.Map.new()
+    /// The settings changed since they were saved.
+    unsaved: bool = false
+    /// The terminal's colours as it tells them.
+    slots: Vec<Option<u32>> = []
+    out: Out = .On
+}
+
+/// Whether the loop goes on, and what it ended for.
+@derive(Eq)
+enum Out {
+    On
+    Quit
+    /// The commands of an upgrade, to run once the terminal is given back.
+    Upgrade(Vec<Vec<str>>)
+    /// The terminal is gone, or something could not be saved.
+    Failed(str)
+}
+
+// ---------- what is kept from one run to the next ----------
+
+/// The sizes of downloads, as Hugging Face said them in a run before, so it is asked once for a model.
+// ponytail: kept for good, so a repo uploaded again at another size reads stale: date the
+// entries and ask again past some age if that ever shows.
+const SIZES: str = "gguf-sizes.json"
+
+fn counts(name: str) -> std.Map<str, u64> needs { std.sys.Fs, std.sys.Env } { std.json.decode_bytes<std.Map<str, u64>>(std.sys.Fs.read(modelcmp.files.cached(name)) ?? []) ?? std.Map.new() }
+
+fn load_mine() -> std.BTreeMap<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let kept = std.json.decode_bytes<std.Map<str, str>>(std.sys.Fs.read(modelcmp.files.cached("mine.json")) ?? []) ?? std.Map.new()
+    kept.for_each({ k, v => out.insert(k.clone(), v.clone()) })
+    out
+}
+
+fn save_mine(mine: std.BTreeMap<str, str>) needs { std.sys.Fs, std.sys.Env } {
+    let out: std.Map<str, str> = std.Map.new()
+    mine.for_each({ k, v => out.insert(k.clone(), v.clone()) })
+    modelcmp.files.keep("mine.json", std.json.encode(out))
+}
+
+// ---------- the screen ----------
+
+/// Copies the buffer to the terminal's grid, whose cells pack as its own do.
+fn blit(b: modelcmp.tui.Buf, mut g: terminal.Grid) {
+    let xs: Vec<u64> = Vec.with_capacity(b.w)
+    let ys: Vec<u64> = Vec.with_capacity(b.w)
+    for y in 0..b.h {
+        xs.clear()
+        ys.clear()
+        let row = b.cells.view_of()[y * b.w..(y + 1) * b.w]
+        for c in row {
+            let pooled = c.glyph >= modelcmp.tui.POOLED
+            let glyph: u32 = if pooled { ' ' } else { c.glyph }
+            xs.push(terminal.pack_cell_a(glyph, terminal.Attr { bits: c.attr }, c.wide))
+            ys.push(c.fg.to_u64() | (c.bg.to_u64() << 32))
+        }
+        let _ = terminal.put_lanes(mut g, y, 0, xs, ys)
+        for x in 0..b.w {
+            let c = row[x]
+            if c.glyph >= modelcmp.tui.POOLED && c.wide > 0 { terminal.put_grapheme(mut g, x, y, b.symbol(x, y), terminal.Style { fg: terminal.unpack_color(c.fg), bg: terminal.unpack_color(c.bg), attr: terminal.Attr { bits: c.attr } }) }
+        }
+    }
+}
+
+/// Writes a frame. False when the terminal is gone.
+fn show(mut s: Shell, mut h: terminal.Host, b: modelcmp.tui.Buf, at: Option<modelcmp.tui.At>) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    blit(b, mut s.u.grid)
+    if at is .Some(p) { terminal.set_cursor(mut s.u.grid, p.x, p.y, true) } else { terminal.hide_cursor(mut s.u.grid) }
+    s.u.dirty = true
+    s.rev += 1
+    let n = s.u.present(s.rev)
+    h.show(mut s.u, n)
+}
+
+/// Draws the app, in the theme's colours.
+fn paint(mut s: Shell, mut h: terminal.Host) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock } {
+    s.a.data_age = modelcmp.refresh.age(s.a.v.data)
+    let b = modelcmp.tui.blank(s.u.cols.to_u64(), s.u.rows.to_u64())
+    let at = modelcmp.tui.draw(mut b, mut s.a)
+    s.a.more = b.clicks()
+    b.recolor(modelcmp.tui.paint_of(s.a))
+    if !show(mut s, mut h, b, at) { s.out = .Failed("the terminal is gone") }
+    s.dirty = false
+}
+
+/// The intro, a frame each 25 ms, the whole wordmark held before the table takes its place. Any
+/// key skips it, and is not passed on.
+fn intro(mut s: Shell, mut h: terminal.Host) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let t: u64 = 1
+    loop {
+        let b = modelcmp.tui.blank(s.u.cols.to_u64(), s.u.rows.to_u64())
+        let p = modelcmp.tui.intro_frame(mut b, t, s.a.version)
+        if p.end == 0 { break }
+        b.recolor(modelcmp.tui.paint_of(s.a))
+        if !show(mut s, mut h, b, .None) { break }
+        // Once it rounds into place, start the rainbow rather than hold it still.
+        if p.landed { t = std.num.max(t, 20) }
+        // A pointer move or a resize does not cut the frame short.
+        let until = h.now() + (if t >= p.end { 1100 } else { 25 }) * MS
+        while h.now() < until {
+            let evs = read(mut s, mut h, until)
+            if s.out != .On || evs.any({ e => e is .Press(_) }) { return () }
+        }
+        if t >= p.end { break }
+        t += 1
+    }
+}
+
+// ---------- input ----------
+
+enum Input { Press(modelcmp.app.Key), Point(modelcmp.tui.Pointer), Paste(str), Resized }
+
+fn code_of(code: u32, shift: bool) -> modelcmp.app.Code {
+    if code == terminal.KEY_TAB { return if shift { .BackTab } else { .Tab } }
+    if code == terminal.KEY_ENTER { return .Enter }
+    if code == terminal.KEY_ESCAPE { return .Esc }
+    if code == terminal.KEY_BACKSPACE { return .Backspace }
+    if code == terminal.KEY_DELETE { return .Delete }
+    if code == terminal.KEY_LEFT { return .Left }
+    if code == terminal.KEY_RIGHT { return .Right }
+    if code == terminal.KEY_UP { return .Up }
+    if code == terminal.KEY_DOWN { return .Down }
+    if code == terminal.KEY_HOME { return .Home }
+    if code == terminal.KEY_END { return .End }
+    if code == terminal.KEY_PAGE_UP { return .PageUp }
+    if code == terminal.KEY_PAGE_DOWN { return .PageDown }
+    // The terminal's own codes for keys that type nothing are past Unicode's or in its private use.
+    if code < 32 || code == terminal.KEY_INSERT || (code >= 0xe000 && code <= 0xf8ff) || code > 0x10ffff { return .Null }
+    .Char(code)
+}
+
+fn pointer(kind: u8, button: u8, col: u32, row: u32, mods: u8) -> modelcmp.tui.Pointer {
+    let did: modelcmp.tui.Did = .Other
+    if kind == terminal.MOUSE_PRESS && (button == 0 || button == 2) { did = .Down }
+    if kind == terminal.MOUSE_DRAG && button == 0 { did = .Drag }
+    if kind == terminal.MOUSE_RELEASE { did = .Up }
+    if kind == terminal.MOUSE_SCROLL_UP { did = .WheelUp }
+    if kind == terminal.MOUSE_SCROLL_DOWN { did = .WheelDown }
+    if kind == terminal.MOUSE_SCROLL_LEFT { did = .WheelLeft }
+    if kind == terminal.MOUSE_SCROLL_RIGHT { did = .WheelRight }
+    let shift = mods & terminal.MOD_SHIFT != 0
+    let ctrl = mods & terminal.MOD_CTRL != 0
+    modelcmp.tui.Pointer { did, right: button == 2, x: col.to_u64(), y: row.to_u64(), ctrl, shift, held: shift || ctrl || mods & terminal.MOD_ALT != 0 }
+}
+
+/// What came in by `until`, nothing at a timeout. What the terminal says of itself is taken here.
+fn read(mut s: Shell, mut h: terminal.Host, until: u64) -> Vec<Input> needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let out: Vec<Input> = []
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let n = h.read(s.u.wait_deadline(until), mut buf.items.slice_mut(0, 4096))
+    if n < 0 {
+        s.out = .Failed("the terminal is gone")
+        return out
+    }
+    s.u.keys_from_host(h)
+    let got = n.to_u64()
+    loop {
+        match s.u.read_event(buf[0..got]) {
+            .None => break,
+            .Key { code, mods, kind, .. } => {
+                if kind != terminal.KEY_RELEASE { out.push(.Press(modelcmp.app.Key { code: code_of(code, mods & terminal.MOD_SHIFT != 0), ctrl: mods & terminal.MOD_CTRL != 0, alt: mods & terminal.MOD_ALT != 0 })) }
+            },
+            .Mouse { kind, button, col, row, mods, .. } => {
+                let p = pointer(kind, button, col, row, mods)
+                if p.did != .Other && p.did != .Up { out.push(.Point(p)) }
+            },
+            .Paste { span } => {
+                let from = span.off.to_u64()
+                out.push(.Paste(std.text.from_utf8_lossy(s.u.rx.view_of()[from..from + span.len.to_u64()])))
+            },
+            .Resize { .. } => out.push(.Resized),
+            // With the terminal's own colours, what a marked row's faint fill is mixed from.
+            .Background { light, rgb } => {
+                if rgb.is_some() && s.a.term_bg != rgb {
+                    s.a.term_bg = rgb
+                    s.dirty = true
+                }
+            },
+            .Palette { slot, rgb } => {
+                if slot < 16 { s.slots[slot.to_u64()] = .Some(rgb) }
+                if s.a.term_ansi.is_empty() && s.slots.all({ x => x.is_some() }) {
+                    s.a.term_ansi = s.slots.map({ x => x ?? 0 })
+                    s.dirty = true
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// Asks the terminal for its background and its 16 colours, which `read` takes when they come.
+/// The fill they are for is a 24-bit colour, so a terminal that does not say it draws those is
+/// not asked: one may answer here and still garble them. It says so in `COLORTERM`, or, as `ssh`
+/// and `sudo` drop that, with a `TERM` only a terminal that draws them sets. Under WSL neither is
+/// set, and every Windows console that runs it draws them.
+fn ask_colors(mut h: terminal.Host) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+    let colors = std.sys.Env.var("COLORTERM") ?? ""
+    let term = std.sys.Env.var("TERM") ?? ""
+    let named = false
+    for t in ["kitty", "alacritty", "ghostty", "foot", "wezterm", "direct"] { if term.contains(t) { named = true } }
+    if colors != "truecolor" && colors != "24bit" && !named && std.sys.Env.var("WSL_DISTRO_NAME").is_none() { return () }
+    let ask = "\u{1b}]11;?\u{7}"
+    for i in 0..16 { ask.push("\u{1b}]4;$i;?\u{7}") }
+    let _ = h.write(ask)
+}
+
+// ---------- the loop ----------
+
+/// Reads the settings again when an agent changed them, so a key acts on its file and not on a
+/// stale copy.
+fn reload(mut s: Shell) needs { std.sys.Fs, std.sys.Clock } {
+    if !s.a.v.store.reload_if_changed() { return () }
+    s.a.load_bounds()
+    s.a.off_hidden()
+    s.a.rebuild_in_place()
+    s.dirty = true
+}
+
+/// Handles what came in together before the next frame, so a held key never falls behind.
+fn handle(mut s: Shell, mut h: terminal.Host, evs: Vec<Input>, todo: std.sync.Channel<modelcmp.jobs.Job>)
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    for ev in evs {
+        let effect: Option<modelcmp.app.Effect> = .None
+        match ev {
+            .Press(k) => {
+                s.clicks.forget()
+                effect = s.a.key(k)
+            },
+            .Paste(text) => s.a.paste(text),
+            .Resized => {},
+            .Point(p) => {
+                // A click goes by the screen it lands on: keys before it in this batch and an
+                // agent's change of the marks are drawn first, and so is a drag along a scroll
+                // bar, whose cells say how far to go from where the cursor was drawn.
+                let drag = p.did == .Drag && s.clicks.on_bar()
+                if (p.did == .Down || drag) && s.dirty { paint(mut s, mut h) }
+                let e = if drag { s.clicks.along(s.a.more, p) } else { p }
+                let on_ = modelcmp.tui.hit(s.a, s.u.cols.to_u64(), s.u.rows.to_u64(), e)
+                if p.did == .Down { s.clicks.grab(p, on_) }
+                let .Some(m) = s.clicks.dragged(e, on_) else { continue }
+                let .Some(act) = s.clicks.double(m, h.now()) else { continue }
+                effect = s.a.mouse(act)
+            },
+        }
+        s.dirty = true
+        // The bounds, wherever they changed, are kept for the CLI as the dropdowns' picks are.
+        if s.a.take_bounds_changed() { s.unsaved = true }
+        if effect is .Some(e) { act(mut s, e, todo) }
+        if s.out != .On { return () }
+        // The start's warning, kept while a question was open, is said once it closes,
+        // however it does, after an error the closing gave.
+        if s.a.input.mode == .None { warn(mut s) }
+    }
+}
+
+fn warn(mut s: Shell) {
+    let .Some(w) = std.mem.replace(mut s.a.v.store.warning, .None) else { return () }
+    s.a.fail_with(if s.a.failed { "${s.a.status} · $w" } else { w })
+}
+
+fn act(mut s: Shell, e: modelcmp.app.Effect, todo: std.sync.Channel<modelcmp.jobs.Job>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let job: Option<modelcmp.jobs.Job> = .None
+    match e {
+        .Save => s.unsaved = true,
+        .Quit => s.out = .Quit,
+        .Upgrade => {
+            // By its real path, which says what installed it.
+            let me = std.sys.Process.self_path() ?? ""
+            let cmds = upgrade_cmds(std.sys.Fs.resolve(me) ?? me, s.a.update())
+            if !cmds.is_empty() {
+                s.out = .Upgrade(cmds)
+                return ()
+            }
+            // Not Homebrew's nor cargo's to replace: the release's page has the binaries.
+            job = .Some(.Open { urls: ["https://github.com/danctorres/modelcmp/releases/latest"], by_hand: true })
+        },
+        .Open(url) => job = .Some(.Open { urls: [url.clone()], by_hand: false }),
+        .OpenAll(urls) => job = .Some(.Open { urls: urls.clone(), by_hand: false }),
+        .Copy(text) => job = .Some(.Copy { text: text.clone() }),
+        .Launch(cmd) => job = .Some(.Launch { cmd: cmd.clone(), dir: "" }),
+        .LaunchIn { dir, cmd } => job = .Some(.Launch { cmd: cmd.clone(), dir: dir.clone() }),
+        .Keys => modelcmp.tui.open_keys(mut s.a, s.u.cols.to_u64()),
+        .Refresh => {
+            s.gone.clear()
+            modelcmp.files.keep("gone.json", "{}")
+            s.refreshing = true
+            let _ = todo.send(.Refresh)
+        },
+        // The list is open and takes the size when it comes.
+        .Size { key, repo } => {
+            s.sizing += 1
+            let _ = todo.send(.Size { key: key.clone(), repo: repo.clone() })
+        },
+        // The app applies its own chooser items before they get here.
+        _ => {},
+    }
+    if job is .Some(j) {
+        s.saying += 1
+        let _ = todo.send(j.clone())
+    }
+}
+
+/// What the jobs said since the last frame.
+fn hear(mut s: Shell, news: std.sync.Channel<modelcmp.jobs.News>, told: std.sync.Channel<modelcmp.refresh.Told>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    while told.try_recv() is .Ok(t) {
+        match t {
+            .Step { text } => s.a.progress = text.clone(),
+            // The refresh goes on, and its news comes with the rest.
+            .Early { data } => s.a.set_data(data.clone()),
+        }
+        s.dirty = true
+    }
+    let answers: Vec<modelcmp.app.Answer> = []
+    while news.try_recv() is .Ok(n) {
+        match n {
+            .Refreshed { res, here } => {
+                s.refreshing = false
+                s.a.progress = ""
+                // As another TUI may have said and kept it since.
+                s.a.mine = load_mine()
+                s.a.refreshed(res.clone(), here)
+                s.dirty = true
+            },
+            .Newest { version } => {
+                s.newest = false
+                if !version.is_empty() {
+                    s.a.v.data.latest = version.clone()
+                    s.dirty = true
+                }
+            },
+            .Sized { key, said } => {
+                s.sizing -= 1
+                answers.push(modelcmp.app.Answer { key: key.clone(), said })
+            },
+            .Said { res } => {
+                s.saying -= 1
+                match res {
+                    .Ok(x) => s.a.say(x),
+                    .Err(x) => s.a.fail_with(x),
+                }
+                s.dirty = true
+            },
+        }
+    }
+    if answers.is_empty() { return () }
+    // One write and one rebuild for the answers that came together, not one each.
+    let gone = false
+    let known = false
+    for x in answers {
+        if x.said != .NoAnswer { s.dirty = true }
+        if x.said is .Size(_) { known = true }
+        if x.said == .Gone {
+            gone = true
+            s.gone.insert(x.key.clone(), modelcmp.files.now())
+        }
+    }
+    s.a.sized(answers)
+    if known { modelcmp.files.keep(SIZES, std.json.encode(s.a.sizes)) }
+    if gone { modelcmp.files.keep("gone.json", std.json.encode(s.gone)) }
+}
+
+/// The frame of a batch of input, then what it changed saved: it shows at once, not after its write.
+fn settle(mut s: Shell, mut h: terminal.Host) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let going = s.out == .On
+    // No frame follows a quit.
+    if going && s.dirty { paint(mut s, mut h) }
+    if std.mem.replace(mut s.unsaved, false) {
+        if s.a.v.store.save() is .Err(e) {
+            if s.out == .Quit { s.out = .Failed("could not save: $e") } else {
+                s.a.fail_with("could not save: $e")
+                if s.out == .On { paint(mut s, mut h) }
+            }
+        }
+    }
+    if std.mem.replace(mut s.a.mine_changed, false) { save_mine(s.a.mine) }
+}
+
+fn turn(mut s: Shell, mut h: terminal.Host, first: Vec<Input>, todo: std.sync.Channel<modelcmp.jobs.Job>)
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    reload(mut s)
+    let evs = first.clone()
+    while !evs.is_empty() && s.out == .On {
+        handle(mut s, mut h, evs, todo)
+        if s.out == .On { evs = read(mut s, mut h, 1) }
+    }
+    settle(mut s, mut h)
+}
+
+/// Runs until a quit, an upgrade or the terminal's end (`Shell.out`).
+fn event_loop(mut s: Shell, mut h: terminal.Host, todo: std.sync.Channel<modelcmp.jobs.Job>, news: std.sync.Channel<modelcmp.jobs.News>, told: std.sync.Channel<modelcmp.refresh.Told>)
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let minute: u64 = h.now()
+    while s.out == .On {
+        // Before the draw, so one that ended under the intro is in the first frame.
+        hear(mut s, news, told)
+        settle(mut s, mut h)
+        if s.out != .On { break }
+        // Wake every 200 ms while a refresh or the newest release is awaited, else once a minute
+        // to repaint the data's age in the frame. A size awaited is looked for often, as `x`'s
+        // list is open for it, and so is what a copy, a new terminal or a page opened says. The
+        // sizes still to ask for, of the local rows on screen and the ones Via marks `↓`, are
+        // asked once the cursor has rested, not for each row it passes.
+        // ponytail: polled, as the Rust version is. `terminal.WakeChannel` wakes the loop instead
+        // if 200 ms ever shows.
+        let rest = s.a.size_wanted()
+        let wait: u64 = if s.sizing + s.saying > 0 { 30 } else if rest { 150 } else if s.refreshing || s.newest { 200 } else { 60000 }
+        let evs = read(mut s, mut h, h.now() + wait * MS)
+        if s.out != .On { break }
+        if evs.is_empty() {
+            // No input in that time: the cursor rested.
+            if rest && s.sizing == 0 {
+                for q in s.a.size_ask() {
+                    s.sizing += 1
+                    let _ = todo.send(.Size { key: q.key.clone(), repo: q.repo.clone() })
+                }
+            }
+            if h.now() - minute > 60000 * MS {
+                minute = h.now()
+                s.dirty = true
+            }
+            continue
+        }
+        // The settings' lock from the first input to the save after its frame, so an agent's
+        // write cannot land in between.
+        match try modelcmp.files.lock(modelcmp.store.path()) {
+            .Ok(fd) => {
+                turn(mut s, mut h, evs, todo)
+                std.sys.Fs.close_quiet(move fd)
+            }
+            .Err(_) => turn(mut s, mut h, evs, todo),
+        }
+    }
+}
+
+// ---------- upgrades ----------
+
+/// The commands that upgrade the binary at `exe` to release `new`, by what installed it: Homebrew
+/// keeps it in its Cellar, cargo in its `bin`. None for one put there by hand.
+pub fn upgrade_cmds(exe: str, new: str) -> Vec<Vec<str>> {
+    if new.is_empty() { return [] }
+    // `upgrade` alone goes by a list of formulae up to a day old.
+    if exe.contains("/Cellar/") { return [["brew", "update"], ["brew", "upgrade", "danctorres/tap/modelcmp"]] }
+    if exe.contains("/.cargo/bin/") { return [["cargo", "install", "--locked", "--git", "https://github.com/danctorres/modelcmp", "--tag", "v$new"]] }
+    []
+}
+
+fn stop(msg: str) -> modelcmp.commands.Exit { modelcmp.commands.Exit { msg: msg.clone() } }
+
+/// Runs the upgrade, then starts the new modelcmp in this one's place: its intro shows the version.
+fn upgrade(cmds: Vec<Vec<str>>, version: str) needs { std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { modelcmp.commands.Exit } {
+    for cmd in cmds {
+        let line = std.text.join(cmd, " ")
+        std.sys.Stdio.eprintln("$$ $line")
+        let end = modelcmp.commands.inherit(cmd) catch { e => fail stop("$line: ${e.kind.message()}") }
+        if !(end is .Code { code: 0 }) { fail stop("$line: ${modelcmp.commands.ended(end)}") }
+    }
+    // By the name it was started with, not this binary's path: Homebrew's holds the version.
+    let name = "modelcmp"
+    if std.sys.Env.arg0_bytes() is .Some(b) { name = b.to_str() ?? "modelcmp" }
+    // Homebrew's formula follows the release by some minutes: until then its upgrade does nothing
+    // and says so here, where starting the same modelcmp again would wipe it off the screen.
+    if (modelcmp.probe.run([name.clone(), "--version"], 10) ?? "").trim() == "modelcmp $version" { fail stop("still modelcmp v$version after the upgrade, try again in a few minutes") }
+    update_skill()
+    let argv: Vec<str> = [name.clone()]
+    argv.append_cloned(std.os.args())
+    let path = if name.contains("/") { name.clone() } else { modelcmp.harness.path_of(name) ?? name.clone() }
+    std.sys.exec_replace(path, argv, std.sys.Env.snapshot()) catch { _ => fail stop("upgraded, but could not start the new version") }
+}
+
+/// Updates the skill installed with `npx skills add -g`, as it names the tasks and flags of a
+/// release. A failure keeps no upgrade from starting: it is said on the terminal's own screen,
+/// which the new version's leaves as it is.
+fn update_skill() needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let .Some(home) = std.sys.home_dir() else { return () }
+    if modelcmp.files.stat("$home/.agents/skills/modelcmp").is_none() { return () }
+    let line = "npx skills update modelcmp -g"
+    std.sys.Stdio.eprintln("$$ $line")
+    // `-y` installs the skills CLI where npx no longer has it, in place of asking.
+    let end = modelcmp.commands.inherit(["npx", "-y", "skills", "update", "modelcmp", "-g"]) ?? .Unknown
+    if !(end is .Code { code: 0 }) { std.sys.Stdio.eprintln("modelcmp: $line: ${modelcmp.commands.ended(end)}, the skill stays as it was") }
+}
+
+// ---------- start to end ----------
+
+/// Opens the TUI, and exits when it closes: what is still downloading then ends with the process.
+/// `force` refreshes whatever the data's age, and `cached` is the share of `--cache`.
+pub fn run(version: str, force: bool, cached: f64)
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, http.Client, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+    fails { modelcmp.commands.Exit }
+{
+    // Run by an agent or a script there is no terminal to draw on: say so before any download or
+    // harness is started, not after.
+    if !std.sys.Stdio.is_tty(1) { fail stop("the TUI needs a terminal, see modelcmp --help") }
+    // The first start of a version, so the first ever or the first after an upgrade, plays the
+    // intro. Noted now, while the settings are fresh from the file.
+    let store = modelcmp.store.load()
+    let new = store.seen != version
+    if new { seen(mut store, version) }
+    // Start from the cache however old, or with no cache from an empty table, and download behind
+    // the intro and the table (`--refresh` too), so nothing waits for it and a failure shows in
+    // the frame.
+    let data = modelcmp.refresh.load_cache() ?? modelcmp.cache.Data {}
+    let a = modelcmp.app.new(modelcmp.view.View {
+        any: modelcmp.refresh.any_available(data)
+        data
+        store
+        cached
+        here: modelcmp.harness.machine()
+        memory: modelcmp.local.memory()
+    })
+    a.version = version.clone()
+    a.exe = std.sys.Process.self_path() ?? "modelcmp"
+    a.dir = std.sys.Fs.resolve(".") ?? ""
+    a.mine = load_mine()
+    a.sizes = counts(SIZES)
+    let gone = counts("gone.json")
+    let now = modelcmp.files.now()
+    gone.retain({ _, at => now.saturating_sub(at) < GONE_FOR })
+    gone.for_each({ k, _ => a.asked.insert(k.clone(), .Gone) })
+    a.rebuild()
+    let caps = terminal.caps_from_env()
+    // The themes and the faint fills are 24-bit colours, written as such whatever the
+    // terminal says, as the Rust version does.
+    caps.color = .Truecolor
+    caps.force_truecolor = true
+    caps.in_screen = false
+    // The cells a cluster takes are counted as the layout does.
+    caps.force_width = .Some(.Unicode)
+    caps.width_method = .Unicode
+    let h = terminal.Host.open_options(terminal.HostOptions { kitty: false })
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        fail stop("the TUI needs a terminal, see modelcmp --help")
+    }
+    ask_colors(mut h)
+    let size = h.size()
+    let s = Shell { a, u: terminal.Screen.from_caps(caps, .Dark, size.ws_col, size.ws_row), gone }
+    for _ in 0..16 { s.slots.push(.None) }
+    let todo: std.sync.Channel<modelcmp.jobs.Job> = std.sync.Channel.new(0)
+    let news: std.sync.Channel<modelcmp.jobs.News> = std.sync.Channel.new(0)
+    let told: std.sync.Channel<modelcmp.refresh.Told> = std.sync.Channel.new(0)
+    let tell = told.sink()
+    let env = std.sys.Env.snapshot()
+    scope {
+        let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..HANDS { hands.push_linear(fork { modelcmp.jobs.work(todo, news, tell, env) }) }
+        start(mut s, force, todo)
+        if new { intro(mut s, mut h) }
+        event_loop(mut s, mut h, todo, news, told)
+        let _ = terminal.Host.close(move h)
+        leave(s)
+        Vec.drain_with(move hands, { move t => std.tasks.Task.cancel(move t) })
+    }
+    std.sync.Sink.release(move tell)
+    std.sync.Channel.release(move told)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move todo)
+}
+
+/// Unsaved, the intro plays again at the next start; the store's own warning says why.
+fn seen(mut store: modelcmp.store.Store, version: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    match try modelcmp.files.lock(modelcmp.store.path()) {
+        .Ok(fd) => {
+            let _ = store.reload_if_changed()
+            store.seen = version.clone()
+            let _ = store.save()
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .Err(_) => {}
+    }
+}
+
+/// The refresh a start does, or only the question of the newest release, and what the first frame says.
+fn start(mut s: Shell, force: bool, todo: std.sync.Channel<modelcmp.jobs.Job>) needs { std.sys.Clock } {
+    if force || modelcmp.refresh.stale(s.a.v.data) || modelcmp.refresh.of_another_day(s.a.v.data) {
+        let _ = s.a.refresh()
+        s.refreshing = true
+        let _ = todo.send(.Refresh)
+    } else {
+        s.newest = true
+        let _ = todo.send(.Newest)
+    }
+    // After the refresh starts, which clears the status: it is your marks and notes that are at
+    // stake. What the last refresh said is the frame's `⚠` and `!`'s.
+    warn(mut s)
+    // With no refresh to say it, what changed in `mine` since the last time it was said: an
+    // agent's refresh of the cache may have found it.
+    if !s.refreshing && s.a.status.is_empty() { if s.a.mine_news() is .Some(n) { s.a.say(n) } }
+}
+
+/// Ends the process, once the terminal is given back.
+fn leave(s: Shell) needs { std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let code: u8 = 0
+    match s.out {
+        .Failed(e) => {
+            std.sys.Stdio.eprintln("modelcmp: $e")
+            code = 1
+        },
+        .Upgrade(cmds) => {
+            // A save that fails keeps no upgrade from running: it is said before.
+            if s.a.failed && s.a.status.starts_with("could not save") { std.sys.Stdio.eprintln("modelcmp: ${s.a.status}") }
+            if (try upgrade(cmds, s.a.version)) is .Err(e) {
+                std.sys.Stdio.eprintln("modelcmp: ${e.msg}")
+                code = 1
+            }
+        },
+        _ => {},
+    }
+    std.sys.Process.exit(code)
+}

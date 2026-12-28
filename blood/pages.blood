@@ -1,0 +1,302 @@
+/// The pages that sites have for each model, and what else is joined to a model by its name.
+namespace modelcmp.pages
+
+/// Repos OpenRouter names that Hugging Face has no page for, gone or private, as of 2026-10-05.
+// ponytail: kept by hand, as Hugging Face lists no repos to check against and limits requests.
+// Ask it for each repo once a refresh if these keep turning up.
+const HF_GONE: [str; 3] = [
+    "inference-net/schematron-v2-llama-3.2-3b", "inference-net/schematron-v2-granite-4.0-h-micro",
+    "microsoft/WizardLM-2-8x22B",
+]
+
+/// How long Hugging Face's "no such repo" is gone by before it is asked again, in seconds.
+const HF_NONE_FOR: u64 = 2592000
+
+/// The model pages a site's sitemap lists, by name: `claude-opus-5-5`. None when it is not one.
+pub fn sitemap(xml: str, site: str) -> std.Set<str> {
+    let out: std.Set<str> = std.Set.new()
+    let parts = xml.split("<loc>https://$site/models/")
+    for i in 1..parts.len() {
+        if !parts[i].contains("<") { continue }
+        let p = modelcmp.text.before_first(parts[i], "<")
+        if !p.is_empty() && !p.contains("/") { out.insert(p) }
+    }
+    out
+}
+
+/// The sitemaps of model pages that Epoch's `index` names: one, and more once Epoch splits it.
+pub fn model_sitemaps(index: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = index.split("<loc>")
+    for i in 1..parts.len() {
+        let url = modelcmp.text.before_first(parts[i], "<")
+        if parts[i].contains("<") && url.starts_with("https://epoch.ai/sitemap-models-") { out.push(url) }
+    }
+    out
+}
+
+/// The keys of the models that cannot reason. A row naming a reasoning setting of one is a
+/// model of its own: "Phi-4-reasoning" is not Phi-4 set to reason.
+pub fn plain(models: Vec<modelcmp.model.Model>) -> std.Set<str> {
+    let out: std.Set<str> = std.Set.new()
+    for m in models { if !m.reasoning { out.insert(m.key.clone()) } }
+    out
+}
+
+/// Whether `name` ends in a reasoning setting of a model in `plain`.
+fn own_reasoner(name: str, plain: std.Set<str>) -> bool {
+    let w = modelcmp.names.words(name)
+    let n = modelcmp.names.setting_at(w)
+    modelcmp.names.setting(w.slice(n, w.len())) == .Some(true) && plain.contains(std.text.join(w.slice(0, n), ""))
+}
+
+/// Whether a name says it reasons. An effort alone does not: "-low" is a page beside the model's.
+fn spelled(name: str) -> Option<bool> {
+    let w = modelcmp.names.words(name)
+    modelcmp.names.reasons(w.slice(modelcmp.names.setting_at(w), w.len()))
+}
+
+fn shorter(a: str, b: str) -> bool { if a.len() != b.len() { a.len() < b.len() } else { a < b } }
+
+fn aa_key(slug: str, effort: bool) -> str { std.text.join(modelcmp.names.aa_words(slug, effort), " ") }
+
+/// Set each model's `aa` from Artificial Analysis's `pages`: the page named as Epoch or
+/// models.dev names the model, else the one with the same words in any order, leaving out the
+/// vendor and "instruct": "Claude Sonnet 4.5" is `claude-4-5-sonnet`, "Llama 3.3 70B"
+/// `llama-3-3-instruct-70b`. Dates, "preview" and "exp" count, as they name another release:
+/// "Gemini 2.5 Pro (Jun 2025)" is not `gemini-2-5-pro`. A reasoning setting need not match:
+/// "Claude Haiku 4.5 Thinking" is `claude-4-5-haiku-reasoning`, the page that reasons as the
+/// name says, else the model's shortest: "o4 Mini High" is `o4-mini`.
+// ponytail: the sitemap misses some pages, so those models get no link rather than a guessed one.
+pub fn aa_pages(mut models: Vec<modelcmp.model.Model>, pages: std.Set<str>) {
+    // The shortest first, so the first of a name is the one it takes.
+    let all: Vec<str> = []
+    for p in pages.items_view() { all.push(p.clone()) }
+    all.sort_by({ a, b => if shorter(a, b) { .Less } else { .Greater } })
+    let by_key: std.Map<str, str> = std.Map.new()
+    let by_model: std.Map<str, Vec<str>> = std.Map.new()
+    for p in all {
+        let k = aa_key(p, false)
+        if !by_key.contains(k) { by_key.insert(k, p.clone()) }
+        by_model.push_entry(aa_key(p, true), p.clone())
+    }
+    let plain = plain(models)
+    for i in 0..models.len() {
+        let slug = std.text.join(modelcmp.names.words(models[i].name), "-")
+        if pages.contains(slug) {
+            models[i].aa = .Some(slug)
+            continue
+        }
+        models[i].aa = by_key.get_cloned(aa_key(slug, false))
+        if models[i].aa.is_some() { continue }
+        let of_model = by_model.get_cloned(aa_key(slug, true)) ?? []
+        let asked = spelled(slug)
+        for p in of_model { if models[i].aa.is_none() && asked.is_some() && spelled(p) == asked { models[i].aa = .Some(p.clone()) } }
+        if models[i].aa.is_none() && !of_model.is_empty() && !own_reasoner(models[i].name, plain) { models[i].aa = .Some(of_model[0].clone()) }
+    }
+}
+
+/// Keep each model's `epoch` only when it is one of Epoch's `pages`, as Epoch has none for
+/// some models it scored, and sends a few of those names to another model's page. A model
+/// Epoch did not score has the page that is named as it, unless that names another model too:
+/// `command-a` is "Command A+", and could be Command A. Without `pages` none is kept, as a
+/// name alone may be a page Epoch does not have: a refresh then gives the last refresh's.
+pub fn epoch_listed(mut models: Vec<modelcmp.model.Model>, pages: std.Set<str>) {
+    let rows: std.Map<str, u64> = std.Map.new()
+    for i in 0..models.len() {
+        if models[i].epoch is .Some(p) { if !pages.contains(p) { models[i].epoch = .None } }
+        let name = models[i].epoch ?? modelcmp.names.epoch_slug(models[i].name)
+        rows.insert(name.clone(), (rows.get_cloned(name) ?? 0) + 1)
+    }
+    for i in 0..models.len() {
+        if models[i].epoch.is_some() { continue }
+        let slug = modelcmp.names.epoch_slug(models[i].name)
+        if pages.contains(slug) && rows.get_cloned(slug) == .Some(1) { models[i].epoch = .Some(slug) }
+    }
+}
+
+/// Gives each model its FrontierCode score of `rows`, and says how many got one. A name is a
+/// model's own, or one Epoch knows it by: "Muse Wonder 1.0" is Muse Wonder. Cognition names
+/// Anthropic's without the "Claude".
+pub fn score_coding(mut models: Vec<modelcmp.model.Model>, rows: Vec<modelcmp.epoch.Coded>, ep: modelcmp.epoch.Scores) -> u64 {
+    let scored: u64 = 0
+    for r in rows {
+        let named = [modelcmp.text.norm(r.name), modelcmp.text.norm("Claude ${r.name}")]
+        let keys: Vec<str> = [named[0].clone(), named[1].clone()]
+        for k in named {
+            let g = ep.alias.get_cloned(k)
+            if g.is_none() { g = ep.ids.get_cloned(k) }
+            if g is .Some(x) { keys.push(ep.groups[x].key.clone()) }
+        }
+        for k in keys {
+            let .Some(i) = named_by(models, k) else { continue }
+            let best = models[i].scores.get_cloned(modelcmp.model.FRONTIERCODE) ?? 0.0
+            models[i].scores.insert(modelcmp.model.FRONTIERCODE.clone(), best.max(r.score))
+            scored += 1
+            break
+        }
+    }
+    scored
+}
+
+/// The model of the key `k`, else the one that absorbed it.
+fn named_by(models: Vec<modelcmp.model.Model>, k: str) -> Option<u64> {
+    for i in 0..models.len() { if models[i].key == k { return .Some(i) } }
+    for i in 0..models.len() { if models[i].aka.contains(k) { return .Some(i) } }
+    .None
+}
+
+// ---------- Hugging Face ----------
+
+/// Gives each model OpenRouter lists the Hugging Face repo its `list` names for it, when it
+/// names one that has a page (`HF_GONE`): `{"data": [{"id": ..., "hugging_face_id": ...}]}`.
+/// A model it does not list gets the repo named as the model is, `Qwen/Qwen3.8-Flash-Next` for
+/// `qwen38flashnext`. False when it is not that.
+pub fn hf_listed(mut models: Vec<modelcmp.model.Model>, list: [u8]) -> bool {
+    let .Ok(v) = try std.json.Value.parse_bytes(list) else { return false }
+    let .Some(data) = v.get_view("data") else { return false }
+    if !data.is_array() { return false }
+    let named: std.Map<str, str> = std.Map.new()
+    for i in 0..data.len() {
+        let .Some(r) = data.at_view(i) else { return false }
+        let .Some(idv) = r.get_view("id") else { return false }
+        let .Some(id) = idv.as_str() else { return false }
+        let .Some(h) = r.get_view("hugging_face_id") else { continue }
+        if h.is_null() { continue }
+        let .Some(repo) = h.as_str() else { return false }
+        if modelcmp.model.is_repo(repo) && !modelcmp.names.among(HF_GONE, repo) { named.insert(id, repo) }
+    }
+    // A model OpenRouter lists under another name ("Qwen 3.8 Flash") has its repo's too.
+    let by_name: std.Map<str, str> = std.Map.new()
+    for e in named.entries() {
+        let k = modelcmp.text.norm(modelcmp.text.after_first(e.1, "/"))
+        if !by_name.contains(k) { by_name.insert(k, e.1.clone()) }
+    }
+    for i in 0..models.len() {
+        models[i].hf = .None
+        if models[i].openrouter is .Some(id) { models[i].hf = named.get_cloned(id) }
+        if models[i].hf.is_none() { models[i].hf = by_name.get_cloned(models[i].key) }
+    }
+    true
+}
+
+/// What Hugging Face said of an id it was asked for: the repo as it spells it, or none, and when
+/// it said so, in seconds. Kept in `hf.json` by the id in lower case, so an id with a repo is
+/// asked for once, and one with none again after `HF_NONE_FOR`.
+// ponytail: a repo found is kept for good, so one deleted since stays linked: ask again past
+// some age if dead links show.
+pub struct Said { repo: Option<str>, at: u64 }
+
+/// Developer -> where most of its repos are.
+fn orgs(models: Vec<modelcmp.model.Model>) -> std.Map<str, str> {
+    let counts: std.Map<str, std.BTreeMap<str, u64>> = std.Map.new()
+    for m in models {
+        // Not `hf_repo`: a copy pulled here is whoever's quantized it.
+        let .Some(repo) = m.hf else { continue }
+        if m.developer.is_empty() || !repo.contains("/") { continue }
+        let org = modelcmp.text.before_first(repo, "/")
+        let of = counts.get_cloned(m.developer) ?? std.BTreeMap.new()
+        of.insert(org.clone(), (of.get_cloned(org) ?? 0) + 1)
+        counts.insert(m.developer.clone(), of)
+    }
+    let out: std.Map<str, str> = std.Map.new()
+    for e in counts.entries() {
+        let most: u64 = 0
+        for o in e.1.entries_cloned() {
+            if o.1 < most { continue }
+            most = o.1
+            out.insert(e.0.clone(), o.0.clone())
+        }
+    }
+    out
+}
+
+/// Whether the model is open and has no repo yet.
+fn unlinked(m: modelcmp.model.Model) -> bool { m.open_weights && m.hf_repo().is_none() }
+
+/// What models.dev and its providers call the model.
+fn ids_of(m: modelcmp.model.Model) -> Vec<str> {
+    let out: Vec<str> = []
+    if m.md is .Some(id) { out.push(id.clone()) }
+    for o in m.offers { out.push(o.id.clone()) }
+    out
+}
+
+fn plain_id(id: str) -> bool {
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '/' && b != '.' && b != '_' && b != '-' { return false }
+    }
+    modelcmp.model.is_repo(id)
+}
+
+/// The ids Hugging Face may have the open model `m` under, in lower case: the ones its
+/// providers and models.dev give it, then their names under `org`, where its developer keeps
+/// its repos (`Qwen/qwen3.5-2b` of Alibaba's `qwen3.5-2b`).
+fn guesses(m: modelcmp.model.Model, org: Option<str>) -> Vec<str> {
+    let ids = ids_of(m)
+    let all: Vec<str> = []
+    for id in ids { all.push(modelcmp.names.lower_ascii(modelcmp.names.untagged(id))) }
+    if org is .Some(o) { for id in ids { all.push(modelcmp.names.lower_ascii("$o/${modelcmp.names.id_name(id)}")) } }
+    let out: Vec<str> = []
+    let seen: std.Set<str> = std.Set.new()
+    for id in all { if plain_id(id) && seen.insert(id.clone()) { out.push(id.clone()) } }
+    out
+}
+
+/// The ids to ask Hugging Face for, in order, at most `most`: those of the open models left
+/// without a repo that `found` does not have.
+pub fn hf_unasked(models: Vec<modelcmp.model.Model>, found: std.Map<str, Said>, now: u64, most: u64) -> Vec<str> {
+    let orgs = orgs(models)
+    let new: std.BTreeSet<str> = std.BTreeSet.new()
+    for m in models {
+        if !unlinked(m) { continue }
+        for id in guesses(m, orgs.get_cloned(m.developer)) {
+            let ask = if found.get_cloned(id) is .Some(s) { s.repo.is_none() && now.saturating_sub(s.at) >= HF_NONE_FOR } else { true }
+            if ask { new.insert(id.clone()) }
+        }
+    }
+    let out = new.to_vec_cloned()
+    out.truncate(most)
+    out
+}
+
+/// Gives the open models left without a repo (`hf_listed`) the one Hugging Face has under an
+/// id of theirs (`guesses`), the one named as they are first, then their developer's own,
+/// else the one another model has that is named as they are or as a provider names them
+/// (`zai-org/GLM-5.2` for `zhipuai/glm-5.2`).
+// ponytail: a repo under another name than any provider's (`CohereLabs/c4ai-command-r-08-2024`)
+// stays unlinked. Search Hugging Face by the developer's org if those are missed.
+pub fn hf_found(mut models: Vec<modelcmp.model.Model>, found: std.Map<str, Said>) {
+    let orgs = orgs(models)
+    for i in 0..models.len() {
+        if !unlinked(models[i]) { continue }
+        let org = orgs.get_cloned(models[i].developer)
+        let best: Option<str> = .None
+        let rank: u64 = 9
+        for id in guesses(models[i], org) {
+            let .Some(s) = found.get_cloned(id) else { continue }
+            let .Some(repo) = s.repo else { continue }
+            // One provider calls a distill by the name of the model it is distilled from.
+            let named = modelcmp.text.norm(modelcmp.names.id_name(repo)) == models[i].key
+            let own = org == .Some(modelcmp.text.before_first(repo, "/"))
+            let r: u64 = (if named { 0 } else { 2 }) + (if own { 0 } else { 1 })
+            if r < rank {
+                rank = r
+                best = .Some(repo)
+            }
+        }
+        models[i].hf = best
+    }
+    let by_name: std.Map<str, str> = std.Map.new()
+    for m in models {
+        let .Some(repo) = m.hf_repo() else { continue }
+        let k = modelcmp.text.norm(modelcmp.names.id_name(repo))
+        if !by_name.contains(k) { by_name.insert(k, repo) }
+    }
+    for i in 0..models.len() {
+        if !unlinked(models[i]) { continue }
+        models[i].hf = by_name.get_cloned(models[i].key)
+        for id in ids_of(models[i]) { if models[i].hf.is_none() { models[i].hf = by_name.get_cloned(modelcmp.text.norm(modelcmp.names.id_name(id))) } }
+    }
+}

@@ -1,0 +1,101 @@
+/// The welcome screen: the wordmark and its rainbow.
+namespace modelcmp.tui
+
+/// Half blocks, two square pixels to a cell.
+const LOGO: [str; 8] = [
+    "                          ▄▄            ███                                ",
+    "                          ██             ██                                ",
+    "███████▄  ▄█████▄    ▄██████   ▄█████▄   ██    ▄█████▄   ███████▄ ██▄████▄ ",
+    "██ ██ ██ ██▀   ▀██  ██▀   ██  ██▀   ▀██  ██   ██▀   ▀██  ██ ██ ██ ██▀   ▀██",
+    "██ ██ ██ ██     ██  ██    ██  █████████  ██   ██         ██ ██ ██ ██     ██",
+    "██ ██ ██ ██▄   ▄██  ██▄   ██  ██▄   ▄▄▄  ██▄  ██▄   ▄██  ██ ██ ██ ███▄▄▄██▀",
+    "██ ██ ██  ▀█████▀    ▀████▀██  ▀█████▀    ▀██  ▀█████▀   ██ ██ ██ ██ ▀▀▀▀  ",
+    "                                                                  ▀▀       ",
+]
+/// The wordmark where the big one has no room, a tiled or split window: the same letters, smaller.
+const SMALL: [str; 4] = [
+    "                    ██        ██                        ",
+    "██▀██▀█▄ ▄█▀▀█▄ ▄█▀▀██ ▄████▄ ██  ▄█▀▀▀▀ ██▀██▀█▄ ██▀▀█▄",
+    "██ ██ ██ ▀█▄▄█▀ ▀█▄▄██ ▀█▄▄▄▄ ▀█▄ ▀█▄▄▄▄ ██ ██ ██ ██▄▄█▀",
+    "                                                  ██    ",
+]
+/// Under the wordmark, after a blank row.
+const TAGLINE: str = "the right AI model for each agent, automatically"
+
+/// A wordmark's corner, the rows under it that the tagline and the version take, and its rows.
+struct Mark { x: u64, y: u64, under: u64, logo: Vec<str> }
+
+/// Where the first wordmark that fits goes in `w` by `h` cells, centred, and the rows under it
+/// that the tagline and the version take, as far as there is room for them (0, 2 or 3).
+fn logo_at(w: u64, h: u64) -> Option<Mark> {
+    let logos: Vec<Vec<str>> = [LOGO.to_vec(), SMALL.to_vec()]
+    for logo in logos {
+        let lw = std.text.char_count(logo[0])
+        if w < lw || h < logo.len() { continue }
+        // A blank row and the tagline, then the version.
+        let spare = h - logo.len()
+        let under: u64 = if spare < 2 { 0 } else if spare == 2 { 2 } else { 3 }
+        return .Some(Mark { x: (w - lw) / 2, y: (spare - under) / 2, under, logo: logo.clone() })
+    }
+    .None
+}
+
+/// The hue wheel up to the accent, so the last step into magenta is a small one.
+const RAINBOW: [u32; 5] = [RED, YELLOW, GREEN, CYAN, BLUE]
+/// Columns the rainbow crosses per frame.
+const SPEED: u64 = 2
+/// Frames each colour lasts in a cell, so the bands are `STEP * SPEED` columns wide.
+const STEP: u64 = 3
+/// Frames the glide takes at most: it ends as soon as the wordmark rounds into place.
+const SLIDE: u64 = 20
+
+/// What a frame of the intro says: the last frame, and whether the wordmark is in place.
+@derive(Copy)
+pub struct Played { end: u64, landed: bool }
+
+/// Frame `t` of the intro of the first launch, and of the first after an upgrade: the wordmark dim,
+/// gliding up from below the screen and easing to a stop in the middle, then a rainbow rolling
+/// across it on a diagonal, each cell running red to blue before it settles on the accent, the
+/// tagline typing in under it as the rainbow passes and the version showing under that once it is
+/// whole. A window too small for the wordmark has the small one, and one too small for that has
+/// none, `end` 0. From 1, as frame 0 would put the wordmark just off the screen.
+pub fn intro_frame(mut b: Buf, t: u64, version: str) -> Played {
+    let .Some(m) = logo_at(b.w, b.h) else { return Played { end: 0, landed: false } }
+    let w = std.text.char_count(m.logo[0])
+    let rows = m.logo.len()
+    let tw = TAGLINE.len()
+    // The wave reaches a cell `SLIDE + (c + 2 * (rows - 1 - r)) / SPEED` frames in, the
+    // bottom row first as cells are twice as tall as wide, and the last cell settles
+    // `RAINBOW.len() * STEP` frames after that.
+    let end = SLIDE + (w + 2 * (rows - 1) + SPEED - 1) / SPEED + RAINBOW.len * STEP
+    // Ease out: from the bottom edge, fast at first and slowing into place.
+    let left = 1.0 - std.num.min(t, SLIDE).to_f64() / SLIDE.to_f64()
+    let off = ((b.h - m.y).to_f64() * left * left * left).round().to_u64()
+    for r in 0..rows {
+        let y = m.y + off + r
+        if y >= b.h { break }
+        let c: u64 = 0
+        for ch in m.logo[r].chars() {
+            let at = SLIDE + (c + 2 * (rows - 1 - r)) / SPEED
+            let style = fg(MUTED)
+            if t >= at {
+                let k = (t - at) / STEP
+                style = fg(if k < RAINBOW.len { RAINBOW[k] } else { ACCENT }).with(BOLD)
+            }
+            let _ = b.put(m.x + c, y, std.text.from_scalar(ch), 1, style)
+            c += 1
+        }
+    }
+    // Each character as the wave's front passes over it: two rows under the bottom one,
+    // so 4 columns ahead of the front there.
+    let typed = if t > SLIDE { std.num.min(((t - SLIDE) * SPEED + 4).saturating_sub((w - tw) / 2), tw) } else { 0 }
+    let below = m.y + off + rows + 1
+    if m.under > 0 && typed > 0 && below < b.h {
+        let _ = b.put((b.w - tw) / 2, below, TAGLINE[0..typed], tw, fg(RESET))
+        if m.under == 3 && typed == tw {
+            let v = "v$version"
+            let _ = b.put((b.w - v.len()) / 2, below + 1, v, v.len(), fg(MUTED))
+        }
+    }
+    Played { end, landed: off == 0 }
+}

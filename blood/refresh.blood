@@ -1,0 +1,715 @@
+/// The model data: downloaded, merged and cached, and read back.
+namespace modelcmp.refresh
+
+const SECOND: u64 = 1000000000
+
+/// Where each download is, the ones a refresh needs first (`EPOCH`), then the ones it can do
+/// without, then Arena's (`ARENA`), which it does not wait for to show the rest.
+const HEAD: [str; 8] = [
+    "https://models.dev/api.json",
+    // Epoch's scores.
+    "https://epoch.ai/data/benchmark_data.zip",
+    // Artificial Analysis's page names, to link a model there: its public sitemap, no key.
+    "https://artificialanalysis.ai/sitemap.xml",
+    // The index of Epoch's sitemaps, which names those of its model pages: it has none for some
+    // models it scored and some for models it did not.
+    "https://epoch.ai/sitemap-index.xml",
+    // OpenRouter's models, for the Hugging Face repo it names for each.
+    "https://openrouter.ai/api/v1/models",
+    // OpenRouter's benchmark leaderboard, its GPQA diamond runs on the models it serves over the
+    // last 90 days (CC BY 4.0): the speed of the runs.
+    "https://openrouter.ai/api/v1/datasets/exports/benchmark-leaderboard/latest.csv",
+    "https://api.github.com/repos/danctorres/modelcmp/releases/latest",
+    // Cognition's leaderboard of its FrontierCode, a page and no data file: Epoch's zip has
+    // version 1.1 of it, which 2.0 replaced.
+    "https://cognition.com/frontiercode",
+]
+const MODELS: u64 = 0
+const EPOCH: u64 = 1
+const AA_PAGES: u64 = 2
+const EPOCH_PAGES: u64 = 3
+const OPENROUTER: u64 = 4
+const GPQA: u64 = 5
+const RELEASE: u64 = 6
+const CODING: u64 = 7
+/// Arena's agent leaderboard, then those of `model.ARENA_MORE`, then the pages of `model.ARENA_BOARDS`.
+const ARENA: u64 = 8
+
+const SIGNALS: [str; 5] = ["agent_task_outcome_explicit", "agent_tool_hallucination", "agent_steerability", "agent_bash_reliability", "agent_praise_complaint"]
+
+struct Paged { config: str, pages: u64 }
+
+/// The pages the overall rows of each of `model.ARENA_BOARDS` are on, in its order.
+const BOARDS: [Paged; 2] = [Paged { config: "text", pages: 5 }, Paged { config: "webdev", pages: 2 }]
+
+/// How long the downloads a refresh can do without are waited for once it has the others.
+const GRACE: u64 = 10
+
+pub const MAX_AGE: u64 = 86400
+/// How old a cache without Arena's scores, or some of Epoch's, may be when they did not come:
+/// tried again long before `MAX_AGE`.
+const RETRY: u64 = 3600
+/// Past this age a command waits for the refresh instead of answering from the cache: a sandbox
+/// that kills background processes would otherwise never get new data.
+const MAX_BEHIND: u64 = 172800
+/// How long FrontierCode's scores are kept from an earlier refresh while the page gives none.
+const CODING_KEPT: u64 = 5184000
+/// How many ids Hugging Face is asked for in one refresh.
+const HF_ASKS: u64 = 400
+
+/// What a warning from the cached data's refresh starts with (`said`).
+pub const LAST_REFRESH: str = "last refresh: "
+/// Between the warnings of a refresh, which `!` and `modelcmp` split on to list them.
+pub const SEP: str = " · "
+
+// ponytail: one page of 100 rows, twice what the agent leaderboard has, and a warning past that
+// (`arena.Board.cut`). Page with `offset` then.
+fn arena_url(config: str, offset: u64) -> str {
+    "https://datasets-server.huggingface.co/rows?dataset=lmarena-ai/leaderboard-dataset&config=$config&split=latest&offset=$offset&length=100"
+}
+
+fn urls() -> Vec<str> {
+    let out: Vec<str> = []
+    for u in HEAD { out.push(u.clone()) }
+    out.push(arena_url("agent", 0))
+    for c in SIGNALS { out.push(arena_url(c, 0)) }
+    for b in BOARDS { for p in 0..b.pages { out.push(arena_url(b.config, p * 100)) } }
+    out
+}
+
+/// The site of `url`, as the warnings name it.
+fn site(url: str) -> str {
+    let host = url.split("/")[2].clone()
+    for p in ["api.", "datasets-server."] { if host.starts_with(p) { host = host[p.len()..].clone() } }
+    host
+}
+
+// ---------- how fresh the data is ----------
+
+pub fn age(d: modelcmp.cache.Data) -> u64 needs { std.sys.Clock } { modelcmp.files.now().saturating_sub(d.fetched) }
+
+/// Whether you have access to any model: with none, every model counts as in reach. One
+/// only your machine runs is none, as no task picks it.
+pub fn any_available(d: modelcmp.cache.Data) -> bool {
+    for m in d.models { if m.available && !m.local() { return true } }
+    false
+}
+
+/// Whether the version `a`, "0.10.1", is newer than `b`.
+fn newer(a: str, b: str) -> bool {
+    let x = a.split(".")
+    let y = b.split(".")
+    for i in 0..std.num.max(x.len(), y.len()) {
+        // A version with more numbers is the newer one, `0.8.0` after `0.8`.
+        if i >= y.len() { return true }
+        if i >= x.len() { return false }
+        let p = std.num.parse_u64(x[i]) ?? 0
+        let q = std.num.parse_u64(y[i]) ?? 0
+        if p != q { return p > q }
+    }
+    false
+}
+
+/// The newest release when it is newer than the build `version`, else empty.
+pub fn update(d: modelcmp.cache.Data, version: str) -> str {
+    if !d.latest.is_empty() && newer(d.latest, version) { d.latest.clone() } else { "" }
+}
+
+/// Of no use to this build, whatever its age.
+fn unfit(d: modelcmp.cache.Data) -> bool needs { std.sys.Clock } {
+    // Dated ahead of the clock, it would never grow old.
+    d.fetched > modelcmp.files.now() || d.format != modelcmp.cache.FORMAT || d.benches != modelcmp.fit.task_benches()
+}
+
+pub fn stale(d: modelcmp.cache.Data) -> bool needs { std.sys.Clock } {
+    // What Epoch missed is said at every load, so it is asked for again.
+    let missed = d.arena_missed || !d.missed.is_empty() || d.coding_kept == .Some(0)
+    age(d) > MAX_AGE || (missed && age(d) > RETRY) || unfit(d)
+}
+
+fn answers_stale(d: modelcmp.cache.Data) -> bool needs { std.sys.Clock } { age(d) <= MAX_BEHIND && !unfit(d) }
+
+/// Whether it was fetched on another day than today, by the local clock. The TUI's first
+/// start of a day refreshes behind the table, where a command would wait for the download.
+pub fn of_another_day(d: modelcmp.cache.Data) -> bool needs { std.sys.Clock } { local_day(d.fetched) != local_day(modelcmp.files.now()) }
+
+fn local_day(secs: u64) -> str needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: secs.to_i64() * 1000000000 }
+    match try std.time.local(t) {
+        .Ok(d) => std.text.show(d.date),
+        .Err(_) => "${secs / 86400}",
+    }
+}
+
+/// What a load of the cache says: what its refresh said, as that one's, else what `missed`
+/// leaves empty.
+pub fn said(d: modelcmp.cache.Data) -> Option<str> { if d.warning is .Some(w) { .Some("$LAST_REFRESH$w") } else { unscored(d) } }
+
+/// What `missed` leaves empty, said at every load until a refresh brings it.
+pub fn unscored(d: modelcmp.cache.Data) -> Option<str> {
+    if d.missed.is_empty() { .None } else { .Some("epoch.ai sent no ${std.text.join(d.missed, ", ")} scores") }
+}
+
+// ---------- one refresh ----------
+
+/// What a refresh tells whoever shows it.
+pub enum Told {
+    /// How far it is (`progress`), at every step.
+    Step { text: str }
+    /// The data as soon as it is downloaded, when harnesses are still listing their models.
+    Early { data: modelcmp.cache.Data }
+}
+
+/// What the tasks of a refresh send as they end.
+enum News {
+    Page { i: u64, res: Result<Vec<u8>, str> }
+    /// None when the listing failed, hung or was cut short.
+    Listed { harness: str, ids: Option<Vec<str>> }
+    Asked { found: std.Map<str, modelcmp.pages.Said> }
+}
+
+/// What came so far, and the names of the steps still awaited.
+struct Inbox {
+    pages: Vec<Result<Vec<u8>, str>>
+    came: Vec<bool>
+    listed: std.BTreeMap<str, Option<Vec<str>>> = std.BTreeMap.new()
+    found: Option<std.Map<str, modelcmp.pages.Said>> = .None
+    total: u64 = 0
+    awaited: Vec<str> = []
+}
+
+fn Inbox.step(mut b: Inbox, name: str) {
+    b.total += 1
+    b.awaited.push(name.clone())
+}
+
+fn Inbox.answered(mut b: Inbox, name: str) {
+    for i in 0..b.awaited.len() {
+        if b.awaited[i] != name { continue }
+        let rest = b.awaited.slice(0, i)
+        rest.append_cloned(b.awaited.slice(i + 1, b.awaited.len()))
+        b.awaited = rest
+        return
+    }
+}
+
+fn Inbox.take(mut b: Inbox, n: News, urls: Vec<str>) {
+    match n {
+        .Page { i, res } => {
+            // One given up on is no longer awaited, and what it brings no longer read.
+            if b.came[i] { return }
+            b.came[i] = true
+            b.pages[i] = res.clone()
+            b.answered(site(urls[i]))
+        }
+        .Listed { harness, ids } => {
+            b.answered(harness)
+            b.listed.insert(harness.clone(), ids.clone())
+        }
+        .Asked { found } => {
+            b.answered("huggingface.co")
+            b.found = .Some(found.clone())
+        }
+    }
+}
+
+/// Whether all of the downloads `from_..to` came.
+fn Inbox.has(b: Inbox, from_: u64, to: u64) -> bool {
+    for i in from_..to { if !b.came[i] { return false } }
+    true
+}
+
+fn Inbox.give_up(mut b: Inbox, from_: u64, to: u64, urls: Vec<str>) {
+    for i in from_..to {
+        if b.came[i] { continue }
+        b.came[i] = true
+        b.answered(site(urls[i]))
+    }
+}
+
+/// How far a refresh is: the steps answered of `total`, and with one or two left what is
+/// `awaited`: `7/9, waiting for opencode`.
+fn progress(total: u64, awaited: Vec<str>) -> str {
+    let names: Vec<str> = []
+    for n in awaited { if !names.contains(n) { names.push(n.clone()) } }
+    let count = "${total - awaited.len()}/$total"
+    if names.is_empty() || names.len() > 2 { count } else { "$count, waiting for ${std.text.join(names, ", ")}" }
+}
+
+fn Inbox.progress(b: Inbox) -> str { progress(b.total, b.awaited) }
+
+/// What went wrong, " (http status: 501)", without the address: nothing for an answer that came.
+fn why(r: Result<Vec<u8>, str>) -> str {
+    let .Err(e) = r else { return "" }
+    if e.contains(": ") { " (${modelcmp.text.after_first(e, ": ")})" } else { "" }
+}
+
+fn body(r: Result<Vec<u8>, str>) -> Vec<u8> { if r is .Ok(b) { b.clone() } else { [] } }
+
+/// As text, with what is not UTF-8 left out.
+fn lossy(bytes: Vec<u8>) -> str { std.text.from_utf8_lossy(bytes) }
+
+struct Kept { harness: std.BTreeMap<str, Vec<str>>, silent: Vec<str> }
+
+/// The listings a refresh keeps, and the harnesses that gave none: one that did not answer
+/// keeps what it listed `before`, as one bad run is not a day without its models.
+fn keep_listed(now: std.BTreeMap<str, Option<Vec<str>>>, before: std.BTreeMap<str, Vec<str>>) -> Kept {
+    let out = Kept { harness: std.BTreeMap.new(), silent: [] }
+    for e in now.entries_cloned() {
+        if e.1 is .Some(ids) {
+            out.harness.insert(e.0.clone(), ids.clone())
+        } else {
+            out.silent.push(e.0.clone())
+            if before.get_cloned(e.0) is .Some(ids) { out.harness.insert(e.0.clone(), ids) }
+        }
+    }
+    out
+}
+
+/// The listings of the last refresh. Not the ones that refresh kept from the one before, unless
+/// `kept`: a harness silent twice in a row, as one you logged out of, no longer has the models it
+/// once listed.
+fn listings(was: modelcmp.cache.Data, kept: bool) -> std.BTreeMap<str, Vec<str>> {
+    let out: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    for e in was.harness.entries_cloned() { if kept || !was.kept.contains(e.0) { out.insert(e.0.clone(), e.1.clone()) } }
+    out
+}
+
+/// The merged data of the downloads that came, but for the links and Arena's, or why there is none.
+struct Merged { data: modelcmp.cache.Data, uncoded: Option<str> }
+
+fn merged(b: Inbox, old: modelcmp.cache.Data, now: u64) -> Merged fails { modelcmp.epoch.Problem } {
+    let ep = modelcmp.epoch.parse(body(b.pages[EPOCH]))?
+    let models = modelcmp.merge.merge(body(b.pages[MODELS]), ep)?
+    let d = modelcmp.cache.Data { format: modelcmp.cache.FORMAT, fetched: now, benches: modelcmp.fit.task_benches(), missed: ep.missed.clone(), models }
+    modelcmp.merge.epoch_named(mut d.models, ep)
+    let failed = ""
+    if b.pages[CODING] is .Err(e) {
+        failed = if e.contains(": ") { modelcmp.text.after_first(e, ": ") } else { e.clone() }
+    } else if modelcmp.pages.score_coding(mut d.models, modelcmp.epoch.frontiercode(lossy(body(b.pages[CODING]))), ep) == 0 {
+        failed = "no scores in its page"
+    }
+    let uncoded: Option<str> = .None
+    if !failed.is_empty() {
+        let so = if keep_coding(mut d, old, now) { "its scores are kept from an earlier refresh" } else { "the Coding column is empty" }
+        uncoded = .Some("could not get FrontierCode from cognition.com ($failed), so $so")
+    }
+    // Only Tok/s hangs on OpenRouter's runs: without them the refresh still succeeds, and says so.
+    match b.pages[GPQA] {
+        .Ok(csv) => {
+            let speeds = modelcmp.epoch.speeds(csv)
+            for i in 0..d.models.len() { if d.models[i].openrouter is .Some(id) { d.models[i].tps = speeds.get_cloned(id) } }
+        }
+        .Err(e) => d.warning = .Some("could not get OpenRouter's GPQA diamond runs ($e), so no model has a speed"),
+    }
+    Merged { data: d, uncoded }
+}
+
+/// Gives the models the FrontierCode scores the cache has, when they came within
+/// `CODING_KEPT`: one bad page is not a day without the column. Whether there were any.
+fn keep_coding(mut d: modelcmp.cache.Data, old: modelcmp.cache.Data, now: u64) -> bool {
+    d.coding_kept = .Some(0)
+    let came = old.coding_kept ?? old.fetched
+    if old.format != modelcmp.cache.FORMAT || now.saturating_sub(came) > CODING_KEPT { return false }
+    let scores: std.Map<str, f64> = std.Map.new()
+    for m in old.models { if m.scores.get_cloned(modelcmp.model.FRONTIERCODE) is .Some(s) { scores.insert(m.key.clone(), s) } }
+    for i in 0..d.models.len() { if scores.get_cloned(d.models[i].key) is .Some(s) { d.models[i].scores.insert(modelcmp.model.FRONTIERCODE.clone(), s) } }
+    d.coding_kept = .Some(came)
+    !scores.is_empty()
+}
+
+/// Links the models to the pages the sites list, else to those linked at the last refresh, as one
+/// bad download is not a day without its links. What to say of each site that did not list its own.
+fn link(mut d: modelcmp.cache.Data, b: Inbox, old: modelcmp.cache.Data) -> Vec<str> {
+    let said: Vec<str> = []
+    let fit = old.format == modelcmp.cache.FORMAT
+    let aa = modelcmp.pages.sitemap(lossy(body(b.pages[AA_PAGES])), "artificialanalysis.ai")
+    let epoch = modelcmp.pages.sitemap(lossy(body(b.pages[EPOCH_PAGES])), "epoch.ai")
+    if aa.is_empty() {
+        if fit { for m in old.models { if m.aa is .Some(p) { let _ = aa.insert(p.clone()) } } }
+        said.push(unpaged("artificialanalysis.ai", aa.is_empty()))
+    }
+    if epoch.is_empty() {
+        if fit { for m in old.models { if m.epoch is .Some(p) { let _ = epoch.insert(p.clone()) } } }
+        said.push(unpaged("epoch.ai", epoch.is_empty()))
+    }
+    modelcmp.pages.aa_pages(mut d.models, aa)
+    modelcmp.pages.epoch_listed(mut d.models, epoch)
+    said
+}
+
+fn unpaged(site: str, none: bool) -> str { "$site did not list its pages: links to it ${if none { "may be missing" } else { "are kept from the last refresh" }}" }
+
+/// What a refresh says of Arena's leaderboards: of the agent one, then of the others.
+struct Ranked { unranked: Option<str> = .None, uncut: Vec<str> = [] }
+
+/// Gives the models Arena's scores, those of the last refresh for a leaderboard that did not
+/// come, and none once Arena has published none for `arena.MAX_AGE`.
+fn rank(mut d: modelcmp.cache.Data, b: Inbox, old: modelcmp.cache.Data, now: u64) -> Ranked {
+    let out = Ranked {}
+    let kept = if old.format == modelcmp.cache.FORMAT { modelcmp.arena.cached(old, now) } else { modelcmp.arena.Arena {} }
+    let ranked = modelcmp.arena.parse(body(b.pages[ARENA]))
+    d.arena_missed = ranked.is_none()
+    let a = modelcmp.arena.Arena {}
+    if ranked is .Some(agent) { a.agent = agent.clone() } else if !kept.agent.scores.is_empty() {
+        a.agent = kept.agent.clone()
+        a.more = kept.more.clone()
+    }
+    let current = modelcmp.arena.fresh(a.agent.date, now)
+    if ranked.is_none() {
+        let so = if current { "its scores are kept from the last refresh" } else { "the Agentic column is empty" }
+        out.unranked = .Some("could not get Arena's agent leaderboard from huggingface.co${why(b.pages[ARENA])}, so $so")
+    } else if !current {
+        out.unranked = .Some("Arena's agent leaderboard is from ${a.agent.date}, too old to show, so the Agentic column is empty")
+    } else if a.agent.cut {
+        out.unranked = .Some("Arena's agent leaderboard has more rows than were read: some models have no Arena score")
+    }
+    if !current { a = modelcmp.arena.Arena {} }
+    // A leaderboard kept from the last refresh has its signals too.
+    // ponytail: with the leaderboard new, a signal that did not come, or is of another day, is
+    // empty until the next refresh, with no warning. Keep that one from the cache if it shows.
+    for i in 0..SIGNALS.len {
+        let .Some(s) = modelcmp.arena.parse(body(b.pages[ARENA + 1 + i])) else { continue }
+        if s.date == a.agent.date { a.more.insert(modelcmp.model.ARENA_MORE[i].clone(), s.scores.clone()) }
+    }
+    // Of its own day, and current, else the one of the last refresh while it is: one bad page is
+    // not a day without it.
+    let at = ARENA + 1 + SIGNALS.len
+    for i in 0..BOARDS.len {
+        let name = modelcmp.model.ARENA_BOARDS[i].name.clone()
+        let pages: Vec<Option<Vec<u8>>> = []
+        let failed = ""
+        for p in at..at + BOARDS[i].pages {
+            pages.push(if b.pages[p] is .Ok(x) { .Some(x.clone()) } else { .None })
+            if failed.is_empty() { failed = why(b.pages[p]) }
+        }
+        at += BOARDS[i].pages
+        let board = modelcmp.arena.board(pages)
+        // One that came but is too old is not asked for again within the hour, nor warned of.
+        let came = board.is_some()
+        if !came { d.arena_missed = true }
+        if board is .Some(x) { if !modelcmp.arena.fresh(x.date, now) { board = .None } }
+        if board.is_none() { board = kept.boards.get_cloned(name) }
+        if board is .Some(x) {
+            if x.cut { out.uncut.push("Arena's $name leaderboard has more rows than were read: some models have no $name rating") }
+            a.boards.insert(name.clone(), x.clone())
+        } else if !came {
+            out.uncut.push("could not get Arena's $name leaderboard from huggingface.co$failed, so no model has a $name rating")
+        }
+    }
+    a.score(mut d.models)
+    d.arena_date = a.agent.date.clone()
+    d.arena_dates = a.dates()
+    out
+}
+
+/// The data to show while harnesses are still listing: what they had in the cache stays until
+/// they answer. Nor is Arena waited for, the slowest download: its columns have the cache's scores.
+fn early_data(d: modelcmp.cache.Data, b: Inbox, awaited: Vec<str>, was: modelcmp.cache.Data, now: u64) -> modelcmp.cache.Data needs { std.sys.Fs, std.sys.Env } {
+    let first = d.clone()
+    first.warning = .None
+    first.harness = keep_listed(b.listed, listings(was, false)).harness
+    // Whether or not the last refresh kept it: its marks do not go to come back.
+    for h in awaited { if was.harness.get_cloned(h) is .Some(ids) { first.harness.insert(h.clone(), ids) } else { first.listing = true } }
+    if was.format == modelcmp.cache.FORMAT {
+        let a = modelcmp.arena.cached(was, now)
+        if !modelcmp.arena.fresh(a.agent.date, now) { a = modelcmp.arena.Arena { boards: a.boards.clone() } }
+        a.score(mut first.models)
+        first.arena_date = a.agent.date.clone()
+        first.arena_dates = a.dates()
+    }
+    modelcmp.harness.apply_available(mut first, repos())
+    first
+}
+
+/// Model key -> the repo `modelcmp get` downloaded it from.
+pub fn repos() -> std.Map<str, str> needs { std.sys.Fs, std.sys.Env } {
+    std.json.decode_bytes<std.Map<str, str>>(std.sys.Fs.read(modelcmp.files.cached("repos.json")) ?? []) ?? std.Map.new()
+}
+
+/// What Hugging Face said of each id, as kept in `hf.json`: `{"qwen/qwq-32b": ["Qwen/QwQ-32B", 1759]}`.
+fn hf_kept() -> std.Map<str, modelcmp.pages.Said> needs { std.sys.Fs, std.sys.Env } {
+    let out: std.Map<str, modelcmp.pages.Said> = std.Map.new()
+    if modelcmp.files.kept("hf.json") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let .Some(repo) = values[i].at_view(0) else { continue }
+            let .Some(at) = values[i].at_view(1) else { continue }
+            out.insert(keys[i].clone(), modelcmp.pages.Said { repo: repo.as_str(), at: at.as_u64() ?? 0 })
+        }
+    }
+    out
+}
+
+fn hf_json(found: std.Map<str, modelcmp.pages.Said>) -> str {
+    let rows: Vec<str> = []
+    for e in found.entries() { rows.push("${std.json.encode(e.0)}:[${std.json.encode(e.1.repo)},${e.1.at}]") }
+    "{${std.text.join(rows, ",")}}"
+}
+
+/// The harnesses installed here, by their place in `harness.HARNESSES`.
+fn asked(here: modelcmp.harness.Machine) -> Vec<u64> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<u64> = []
+    for i in 0..modelcmp.harness.HARNESSES.len { if modelcmp.harness.has(modelcmp.harness.HARNESSES[i].name, here) { out.push(i) } }
+    out
+}
+
+/// Waits for the downloads before Arena's, and gives until when Arena's may take. At the first
+/// failure of one a refresh cannot do without, none of the others is waited for. Once those two
+/// are in, the rest get `GRACE` and no more.
+fn first_wave(news: std.sync.Channel<News>, mut b: Inbox, urls: Vec<str>, tell: std.sync.Sink<Told>) -> u64 needs { std.sys.Clock } {
+    let end: u64 = 0
+    while !b.has(0, ARENA) {
+        let _ = tell.send(.Step { text: b.progress() })
+        let wait = if end > 0 { end.saturating_sub(std.sys.Clock.now()) } else { 3600 * SECOND }
+        let .Ok(n) = news.recv_timeout(wait) else { break }
+        b.take(n, urls)
+        if (b.came[MODELS] && b.pages[MODELS].is_err()) || (b.came[EPOCH] && b.pages[EPOCH].is_err()) { break }
+        if end == 0 && b.has(0, EPOCH + 1) { end = std.sys.Clock.now() + GRACE * SECOND }
+    }
+    if end > 0 { end } else { std.sys.Clock.now() }
+}
+
+/// Waits for the rest: Arena's downloads until `end`, and the `harnesses` and Hugging Face until
+/// they answer, which each has a limit of its own for.
+fn second_wave(news: std.sync.Channel<News>, mut b: Inbox, urls: Vec<str>, harnesses: u64, end: u64, tell: std.sync.Sink<Told>) needs { std.sys.Clock } {
+    while !b.has(ARENA, urls.len()) || b.listed.len() < harnesses || b.found.is_none() {
+        let _ = tell.send(.Step { text: b.progress() })
+        let all = b.has(ARENA, urls.len())
+        let wait = if all { 3600 * SECOND } else { end.saturating_sub(std.sys.Clock.now()) }
+        match news.recv_timeout(wait) {
+            .Ok(n) => b.take(n, urls),
+            .Err(_) => {
+                if all { break }
+                b.give_up(ARENA, urls.len(), urls)
+            }
+        }
+    }
+    let _ = tell.send(.Step { text: b.progress() })
+}
+
+/// Download the sources and ask the harnesses, all at once, merge, write cache. `tell` gets
+/// `Early` only if `wanted`: a command waits for the whole of it anyway. For a caller that holds
+/// the cache's lock (`refresh`).
+fn held(tell: std.sync.Sink<Told>, wanted: bool) -> Result<modelcmp.cache.Data, str>
+    needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path = modelcmp.files.cached("data.json")
+    let was = modelcmp.cache.parse_any(std.sys.Fs.read(path) ?? []) ?? modelcmp.cache.Data {}
+    let here = modelcmp.harness.machine()
+    let around = modelcmp.probe.around(here, modelcmp.store.load().models_dir)
+    let harnesses = asked(here)
+    let urls = urls()
+    let b = Inbox { pages: [], came: [] }
+    for u in urls {
+        b.step(site(u))
+        b.pages.push(.Err("$u: no reply"))
+        b.came.push(false)
+    }
+    for i in harnesses { b.step(modelcmp.harness.HARNESSES[i].name) }
+    let news: std.sync.Channel<News> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move news)
+    let said: Vec<str> = []
+    let failed: Option<str> = .None
+    // Out here, as the tasks may read them until the scope ends.
+    let d = modelcmp.cache.Data {}
+    let found = hf_kept()
+    let ids: Vec<str> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..urls.len() {
+            tasks.push_linear(fork {
+                let got = if i == EPOCH_PAGES { modelcmp.fetch.epoch_pages(urls[i]) } else { modelcmp.fetch.within(urls[i], 60) }
+                let _ = news.send(.Page { i, res: got })
+            })
+        }
+        for i in harnesses {
+            tasks.push_linear(fork {
+                let h = modelcmp.harness.HARNESSES[i]
+                let _ = news.send(.Listed { harness: h.name.clone(), ids: modelcmp.probe.ids(h, around) })
+            })
+        }
+        let end = first_wave(news, mut b, urls, tell)
+        for i in [MODELS, EPOCH] { if failed.is_none() { if b.pages[i] is .Err(e) { failed = .Some(e.clone()) } } }
+        b.give_up(0, ARENA, urls)
+        let now = modelcmp.files.now()
+        let uncoded: Option<str> = .None
+        if failed.is_none() {
+            match try merged(b, was, now) {
+                .Ok(m) => {
+                    d = m.data.clone()
+                    uncoded = m.uncoded.clone()
+                }
+                .Err(e) => failed = .Some(e.why.clone()),
+            }
+        }
+        if failed.is_none() {
+            said = link(mut d, b, was)
+            // ponytail: no repo is kept from the last refresh, as the pages are. Read them from the
+            // cache in `link` if a refresh without OpenRouter should keep its links.
+            if uncoded is .Some(w) { said.push(w.clone()) }
+            if !modelcmp.pages.hf_listed(mut d.models, body(b.pages[OPENROUTER])) { said.push("openrouter.ai did not list its models: links to huggingface.co may be missing") }
+            // Only the update notice hangs on it, so without it the refresh still succeeds.
+            d.latest = modelcmp.fetch.release_tag(body(b.pages[RELEASE]))
+            while news.try_recv() is .Ok(n) { b.take(n, urls) }
+            let awaited: Vec<str> = []
+            for i in harnesses { if !b.listed.contains(modelcmp.harness.HARNESSES[i].name) { awaited.push(modelcmp.harness.HARNESSES[i].name.clone()) } }
+            if wanted && !awaited.is_empty() { let _ = tell.send(.Early { data: early_data(d, b, awaited, was, now) }) }
+            b.step("huggingface.co")
+            ids = modelcmp.pages.hf_unasked(d.models, found, now, HF_ASKS)
+            tasks.push_linear(fork {
+                let all = found.clone()
+                modelcmp.fetch.hf_ask(ids, mut all)
+                let _ = news.send(.Asked { found: all })
+            })
+            second_wave(news, mut b, urls, harnesses.len(), end, tell)
+        }
+        // What is still under way ends with it: a harness is killed.
+        Vec.drain_with(move tasks, { move t => std.tasks.Task.cancel(move t) })
+    }
+    if failed is .Some(e) { return .Err(e.clone()) }
+    if b.found is .Some(all) {
+        modelcmp.pages.hf_found(mut d.models, all)
+        modelcmp.files.keep("hf.json", hf_json(all))
+    }
+    let ranked = rank(mut d, b, was, modelcmp.files.now())
+    if ranked.unranked is .Some(w) { said.push(w.clone()) }
+    for i in harnesses { if !b.listed.contains(modelcmp.harness.HARNESSES[i].name) { b.listed.insert(modelcmp.harness.HARNESSES[i].name.clone(), .None) } }
+    // Of this refresh's answers: a harness of its developer's models lists none only when it is
+    // sure to be logged out, and copilot none when it is.
+    for i in harnesses {
+        let h = modelcmp.harness.HARNESSES[i]
+        if h.probe != .Provider && h.probe != .Copilot { continue }
+        if (b.listed.get_cloned(h.name) ?? .None) is .Some(ids) { if ids.is_empty() { said.push("${h.name} is installed but not logged in, so its models are left out") } }
+    }
+    said.append_cloned(ranked.uncut)
+    let kept = keep_listed(b.listed, listings(was, false))
+    d.harness = kept.harness.clone()
+    let lost: Vec<str> = []
+    for h in kept.silent { if d.harness.contains(h) { d.kept.push(h.clone()) } else { lost.push(h.clone()) } }
+    // Epoch's own, then the ones of the whole refresh.
+    let all: Vec<str> = []
+    if d.warning is .Some(w) { all.push(w.clone()) }
+    if unscored(d) is .Some(w) { all.push(w.clone()) }
+    if !d.kept.is_empty() { all.push("${unlisted(d.kept)}, so the ones from the last refresh are kept") }
+    if !lost.is_empty() { all.push(unlisted(lost)) }
+    all.append_cloned(said)
+    d.warning = if all.is_empty() { .None } else { .Some(std.text.join(all, SEP)) }
+    // An unwritable cache costs the next start a download, not this one its data. What no cache
+    // holds, said only now.
+    if (try modelcmp.files.write(path, d.to_json())) is .Err(e) {
+        all.push("could not cache the data in $path: ${std.text.show(e)}")
+        d.warning = .Some(std.text.join(all, SEP))
+    }
+    modelcmp.harness.apply_available(mut d, repos())
+    .Ok(d)
+}
+
+fn unlisted(hs: Vec<str>) -> str { "${std.text.join(hs, ", ")} did not list ${if hs.len() > 1 { "their" } else { "its" }} models" }
+
+/// `held` under the cache's lock: the TUI's refresh and a command's (`load`) run one at a time,
+/// and a command that comes second reads what the first wrote.
+pub fn refresh(tell: std.sync.Sink<Told>) -> Result<modelcmp.cache.Data, str>
+    needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match try modelcmp.files.lock(modelcmp.files.cached("data.json")) {
+        .Ok(fd) => {
+            let r = held(tell, true)
+            std.sys.Fs.close_quiet(move fd)
+            r
+        }
+        .Err(_) => held(tell, true),
+    }
+}
+
+// ---------- the cache, or a refresh ----------
+
+/// The data as a command gets it, and what to say of it.
+pub struct Loaded { data: modelcmp.cache.Data, warning: Option<str> }
+
+pub fn load_cache() -> Option<modelcmp.cache.Data> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(d) = modelcmp.cache.parse(std.sys.Fs.read(modelcmp.files.cached("data.json")) ?? []) else { return .None }
+    modelcmp.harness.apply_available(mut d, repos())
+    .Some(d)
+}
+
+/// When a command's refresh last failed to download, and why, while it is not to be tried again:
+/// offline, every command would otherwise wait on a refresh of its own to fail.
+fn failed() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let v = modelcmp.files.kept("failed.json")
+    let .Some(f) = v.get_view("epoch") else { return .None }
+    let .Some(at) = f.at_view(0) else { return .None }
+    let .Some(e) = f.at_view(1) else { return .None }
+    let ago = modelcmp.files.now().saturating_sub(at.as_u64() ?? 0)
+    if ago >= RETRY { return .None }
+    .Some("${e.as_str() ?? ""}, ${modelcmp.fmt.age(ago)} ago, not tried again until ${modelcmp.fmt.age(RETRY - ago)} from now or --refresh")
+}
+
+/// Refresh the cache in a process that outlives this one, unless a refresh is under way. False
+/// when none could start, or in that process itself, which waits for its refresh.
+fn refresh_behind() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("MODELCMP_BEHIND").is_some() { return false }
+    if modelcmp.files.is_locked(modelcmp.files.cached("data.json")) { return true }
+    let .Ok(exe) = try std.sys.Process.self_path() else { return false }
+    // Any command that loads the data does. Not `--refresh`: one that finds the cache refreshed
+    // meanwhile leaves it, and a failure is kept for the next command to say.
+    modelcmp.probe.start(["sh", "-c", "MODELCMP_BEHIND=1 exec \"$$0\" recommend", exe])
+}
+
+fn kept_from(d: modelcmp.cache.Data, e: str) -> Loaded needs { std.sys.Clock } {
+    Loaded { data: d.clone(), warning: .Some("refresh failed ($e), so this is the cached data from ${modelcmp.fmt.age(age(d))} ago") }
+}
+
+/// When the cache was last written, which a refresh of another run changes.
+fn written() -> i64 needs { std.sys.Fs, std.sys.Env } { if modelcmp.files.stat(modelcmp.files.cached("data.json")) is .Some(s) { s.modified.ns } else { 0 } }
+
+/// Cached data, refreshing if missing or stale: behind the answer when `answers_stale`.
+/// Falls back to stale cache when offline.
+pub fn load(force: bool) -> Result<Loaded, str>
+    needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    // Before the read, so that a refresh another run makes after it is read below.
+    let read = written()
+    let cached = load_cache()
+    if !force { if cached is .Some(d) {
+        if !stale(d) { return .Ok(Loaded { data: d.clone(), warning: said(d) }) }
+        if answers_stale(d) && failed().is_none() && refresh_behind() {
+            std.sys.Stdio.eprintln("note: the model data is ${modelcmp.fmt.age(age(d))} old, refreshing it in the background")
+            return .Ok(Loaded { data: d.clone(), warning: said(d) })
+        }
+    } }
+    // One refresh at a time: agents that find the cache stale together wait for the first and
+    // read what it wrote.
+    match try modelcmp.files.lock(modelcmp.files.cached("data.json")) {
+        .Ok(fd) => {
+            let r = load_held(force, read, cached)
+            std.sys.Fs.close_quiet(move fd)
+            r
+        }
+        .Err(_) => load_held(force, read, cached),
+    }
+}
+
+fn load_held(force: bool, read: i64, cached: Option<modelcmp.cache.Data>) -> Result<Loaded, str>
+    needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if !force {
+        // Unwritten, it is the same cache, not read twice.
+        if written() != read { if load_cache() is .Some(d) { if !stale(d) { return .Ok(Loaded { data: d.clone(), warning: said(d) }) } } }
+        if cached is .Some(d) { if failed() is .Some(e) { return .Ok(kept_from(d, e)) } }
+    }
+    // A refresh can take up to a minute, which with nothing said looks like a hang.
+    std.sys.Stdio.eprintln("downloading model data, cached for 24h...")
+    let unread: std.sync.Channel<Told> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move unread)
+    let tell = unread.sink()
+    defer std.sync.Sink.release(move tell)
+    match held(tell, false) {
+        .Ok(d) => {
+            let warning = d.warning.clone()
+            let data = d.clone()
+            data.warning = .None
+            .Ok(Loaded { data, warning })
+        }
+        .Err(e) => {
+            let .Some(d) = cached else { return .Err("could not download model data: $e") }
+            modelcmp.files.keep("failed.json", "{\"epoch\":[${modelcmp.files.now()},${std.json.encode(e)}]}")
+            .Ok(kept_from(d, e))
+        }
+    }
+}

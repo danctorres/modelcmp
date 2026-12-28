@@ -1,0 +1,34 @@
+namespace modelcmp.fit
+
+test "a task is scored by its one measure" {
+    let m = modelcmp.model.Model {}
+    m.scores.insert("ProofBench", 0.74)
+    m.scores.insert("FrontierCode", 0.413)
+    m.scores.insert("APEX-Agents", 0.582)
+    // No ECI is no overall, whatever benchmarks the model has.
+    assert task_score(m, "overall").is_none()
+    assert modelcmp.fmt.fixed(task_score(m, "coding") ?? 0.0, 3) == "41.300"
+    m.eci = .Some(160.0)
+    m.vision = true
+    assert task_score(m, "overall") == .Some(160.0)
+    assert task_score(m, "vision") == .Some(160.0)
+    m.arena = .Some(1.5)
+    // Agentic needs tool calling.
+    assert task_score(m, "agentic").is_none()
+    m.tool_call = true
+    assert task_score(m, "agentic") == .Some(1.5)
+    assert line_score(m, Ranking { task: task("agentic"), bench: .Some("APEX-Agents") }).is_some()
+}
+
+test "a basis is what ranks the task" {
+    assert basis(TASKS[0]) == "ECI"
+    assert basis(TASKS[1]) == "FrontierCode"
+    assert basis(TASKS[2]) == "Arena"
+    assert basis(TASKS[3]) == "ECI"
+}
+
+test "scores round as they show" {
+    assert line_rounded(Ranking { task: task("coding") }, 46.5) == 46.0
+    assert line_rounded(Ranking { task: task("agentic") }, 1.26) == 1.3
+    assert line_rounded(Ranking { task: task("agentic"), bench: .Some("APEX-Agents") }, 1.26) == 1.0
+}

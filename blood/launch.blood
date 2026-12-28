@@ -1,0 +1,105 @@
+/// The command that starts a harness on a model, and the runners that can download one.
+namespace modelcmp.launch
+
+/// The Via dropdown's entry that is no harness, after the harnesses: the models your machine
+/// can download with `x`.
+pub const DOWNLOAD: str = "↓ downloadable"
+
+/// Harness -> the ids it listed (`cache.Data.harness`).
+fn own_id(listed: std.BTreeMap<str, Vec<str>>, harness: str, id: str) -> str {
+    for i in listed.get_cloned(harness) ?? [] { if modelcmp.model.canonical(harness, i) == id { return i.clone() } }
+    id.clone()
+}
+
+/// The command that starts `harness` on `m`, if the harness has it: opencode, pi and omp take
+/// `provider/model` as they listed it (`listed`, pi's `openai-codex/...` for models.dev's `openai/...`),
+/// the others (claude, codex, gemini, copilot) the bare model id. ollama runs its tag, llama-cli the
+/// repo it downloaded or the file you did.
+pub fn launch_cmd(m: modelcmp.model.Model, harness: str, listed: std.BTreeMap<str, Vec<str>>, here: modelcmp.harness.Machine, cached: f64) -> Option<Vec<str>> {
+    let .Some(i) = m.offer_via(harness, cached) else { return .None }
+    let provider = m.offers[i].provider.clone()
+    let id = m.offers[i].id.clone()
+    if m.offers[i].local && harness == provider {
+        let cmd: Vec<str> = [harness.clone()]
+        if harness == modelcmp.model.LLAMA && !here.llama.is_empty() { cmd = here.llama.clone() }
+        cmd.push(if harness == modelcmp.model.OLLAMA { "run" } else if id.ends_with(".gguf") { "-m" } else { "-hf" })
+        cmd.push(id)
+        return .Some(cmd)
+    }
+    if harness == "opencode" || harness == "pi" || harness == "omp" { id = own_id(listed, harness, "$provider/$id") }
+    .Some([harness.clone(), "--model", id])
+}
+
+/// `provider/model` as opencode takes it, else pi, else omp, when one has the model (`launch_cmd`):
+/// the offer you'd pay may be one only another harness reaches. With neither, that offer's, or
+/// the bare tag `ollama run` takes, or the repo or file `llama-cli` does.
+pub fn model_id(m: modelcmp.model.Model, listed: std.BTreeMap<str, Vec<str>>, here: modelcmp.harness.Machine, cached: f64) -> str {
+    for h in ["opencode", "pi", "omp"] { if launch_cmd(m, h, listed, here, cached) is .Some(c) { return c[c.len() - 1].clone() } }
+    let .Some(i) = m.price(cached) else { return m.key.clone() }
+    if m.offers[i].local { m.offers[i].id.clone() } else { "${m.offers[i].provider}/${m.offers[i].id}" }
+}
+
+/// The harness you run `m` on (`H`), while it can start the model (`launch_cmd`); empty with none.
+pub fn runs_on(store: modelcmp.store.Store, m: modelcmp.model.Model, cached: f64) -> str {
+    let h = store.runs_on.get_cloned(m.key) ?? ""
+    if m.offer_via(h, cached).is_some() { h } else { "" }
+}
+
+/// The command `x` and `--cmd` start on `m`, among `only` when it names any: the harness you run
+/// it on (`H`), else your preferred one, but not ollama or llama.cpp for a model another harness
+/// runs in full, then as `command` goes on.
+pub fn harness_cmd(store: modelcmp.store.Store, m: modelcmp.model.Model, only: Vec<str>, listed: std.BTreeMap<str, Vec<str>>, here: modelcmp.harness.Machine, cached: f64) -> Option<Vec<str>> {
+    start_cmd(store, m, runs_on(store, m, cached), only, listed, here, cached)
+}
+
+/// `harness_cmd` with `own` the harness the model runs on: with none, what `H`'s `any harness` starts.
+pub fn start_cmd(store: modelcmp.store.Store, m: modelcmp.model.Model, own: str, only: Vec<str>, listed: std.BTreeMap<str, Vec<str>>, here: modelcmp.harness.Machine, cached: f64) -> Option<Vec<str>> {
+    let first: Vec<str> = []
+    if !own.is_empty() { first.push(own.clone()) }
+    if !store.harness.is_empty() && (!modelcmp.model.runs_here(store.harness) || m.local()) { first.push(store.harness.clone()) }
+    command(m, first, only, if only.is_empty() { store.via_not.clone() } else { [] }, listed, here, cached)
+}
+
+/// The id `Y` and `--id` give: the one the harness `harness_cmd` starts takes, else `model_id`.
+pub fn harness_id(store: modelcmp.store.Store, m: modelcmp.model.Model, only: Vec<str>, listed: std.BTreeMap<str, Vec<str>>, here: modelcmp.harness.Machine, cached: f64) -> str {
+    if harness_cmd(store, m, only, listed, here, cached) is .Some(c) { return c[c.len() - 1].clone() }
+    model_id(m, listed, here, cached)
+}
+
+fn asked(only: Vec<str>, h: str) -> bool {
+    for x in only { if std.text.eq_ignore_ascii_case(x, h) { return true } }
+    only.is_empty()
+}
+
+/// The command that starts a harness on `m`: the first of `first` to have the model (the
+/// model's harness, then your preferred one), else its developer's own, else the harness
+/// running modelcmp, else the first that does, in Via's order and among `only` when it names
+/// any. Those three skip the harnesses in `not` (left out in Via) while another has the model.
+pub fn command(m: modelcmp.model.Model, first: Vec<str>, only: Vec<str>, not: Vec<str>, listed: std.BTreeMap<str, Vec<str>>, here: modelcmp.harness.Machine, cached: f64) -> Option<Vec<str>> {
+    let order = first.clone()
+    // Then its developer's own harness, claude for a Claude model, then the one running modelcmp,
+    // before one of anyone's models.
+    let rest = modelcmp.harness.first_party()
+    if !here.ours.is_empty() { rest.push(here.ours.clone()) }
+    rest.append_cloned(modelcmp.harness.vias())
+    for h in rest { if !not.contains(h) { order.push(h.clone()) } }
+    if !not.is_empty() { order.append_cloned(rest) }
+    for h in order {
+        if !asked(only, h) { continue }
+        let c = launch_cmd(m, h, listed, here, cached)
+        if c.is_some() { return c }
+    }
+    .None
+}
+
+pub struct Getter { runner: str, how: str }
+
+/// The runners that can get you the model, each with how it is said.
+pub fn getters(m: modelcmp.model.Model, here: modelcmp.harness.Machine) -> Vec<Getter> {
+    let out: Vec<Getter> = []
+    if m.hf_repo().is_none() { return out }
+    for h in here.have { if !m.via.contains(h) { out.push(Getter { runner: h.clone(), how: "download and run" }) } }
+    // Not for one a runner here has: nothing is installed for a model that already runs.
+    if !m.here() { for h in here.install { out.push(Getter { runner: h.clone(), how: "install, download and run" }) } }
+    out
+}

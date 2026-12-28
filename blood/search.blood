@@ -1,0 +1,180 @@
+/// What a search finds: the table's `/`, a panel's and a list's.
+namespace modelcmp.search
+
+/// Chars `from` up to `to` of a text.
+@derive(Copy, Eq)
+pub struct Span { from: u64, to: u64 }
+
+/// A word of the search in the field `at`.
+@derive(Copy, Eq)
+pub struct Hit { at: u64, span: Span }
+
+/// An ASCII letter or digit.
+fn alnum(c: u32) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+fn digit(c: u32) -> bool { c >= '0' && c <= '9' }
+fn low(c: u32) -> u32 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Whether a word starts at `c` after `prev`: at the beginning, after a space or punctuation, or
+/// where letters turn to digits or back ("Qwen3", "4o").
+fn starts(prev: u32, c: u32) -> bool { alnum(c) && (!alnum(prev) || digit(prev) != digit(c)) }
+
+/// Where every word of the search `q` starts a word of one of `fields`, any case, punctuation
+/// ignored, for highlighting. "opus 4.5", "anthropic opus" and "gpt5" match a name and
+/// developer; "mini" misses Gemini. None when a word misses them all. With `typos`, a word of 3+
+/// letters that starts no word may be one slip off one ("opsu").
+pub fn hits(q: str, fields: Vec<str>, typos: bool) -> Option<Vec<Hit>> {
+    let out: Vec<Hit> = []
+    // A "+" is dropped, not spelled out as in a key: `word_hit` reads the fields without it.
+    for word in std.text.split_whitespace(q) {
+        let w = word.replace("+", "")
+        let t = modelcmp.text.norm(w)
+        // A word of letters `norm` drops, as "日本語" or "é", is found as typed, as a panel's
+        // search finds it. One of punctuation alone is left out.
+        if t.is_empty() {
+            if !lettered(w) { continue }
+            let hit = first(fields, { s => 
+                let f = found(s, w)
+                if f.is_empty() { .None } else { .Some(f[0]) }
+            })
+            if hit is .Some(h) { out.push(h) } else { return .None }
+            continue
+        }
+        let hit = first(fields, { s => exact_hit(s, t) })
+        if hit.is_none() && typos && t.len() >= 3 && letters(t) { hit = first(fields, { s => typo_hit(s, t) }) }
+        if hit is .Some(h) { out.push(h) } else { return .None }
+    }
+    .Some(out)
+}
+
+/// The first of `fields` that `find` finds the word in.
+fn first(fields: Vec<str>, find: str -> Option<Span>) -> Option<Hit> {
+    for at in 0..fields.len() { if find(fields[at]) is .Some(span) { return .Some(Hit { at, span }) } }
+    .None
+}
+
+/// Whether `w` has a letter `norm` drops. ponytail: any char past ASCII counts as one, so a
+/// search for a lone "—" finds the names with it rather than all.
+fn lettered(w: str) -> bool {
+    for c in w.chars() { if c >= 128 || alnum(c) { return true } }
+    false
+}
+
+fn letters(t: str) -> bool {
+    for i in 0..t.len() { if digit(t.byte(i).to_u32()) { return false } }
+    true
+}
+
+/// The chars of `s` that normalized `t` covers where it starts a word of `s` (`starts`). Read in
+/// place, as a search asks it of every field of every model at each key.
+fn exact_hit(s: str, t: str) -> Option<Span> {
+    let prev: u32 = ' '
+    let at: u64 = 0
+    let i: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let c: u32 = d.c
+        if starts(prev, c) && low(c) == t.byte(0).to_u32() {
+            if covers(s, t, at, i) is .Some(end) { return .Some(Span { from: i, to: end }) }
+        }
+        prev = c
+        at += d.len
+        i += 1
+    }
+    .None
+}
+
+/// The char after the last one of `s` that `t` covers from byte `from`, char `first`, on.
+fn covers(s: str, t: str, from: u64, first: u64) -> Option<u64> {
+    let at = from
+    let i = first
+    let k: u64 = 0
+    while k < t.len() {
+        if at >= s.len() { return .None }
+        let d = std.text.decode_char(s, at)
+        let c: u32 = d.c
+        at += d.len
+        i += 1
+        if !alnum(c) { continue }
+        if low(c) != t.byte(k).to_u32() { return .None }
+        k += 1
+    }
+    .Some(i)
+}
+
+/// `exact_hit` one slip away from `t` (`one_typo`).
+fn typo_hit(s: str, t: str) -> Option<Span> {
+    // `s` normalized, the char index in `s` of each of its bytes, and where its words start.
+    let n: Vec<u8> = []
+    let pos: Vec<u64> = []
+    let from: Vec<u64> = []
+    let prev: u32 = ' '
+    let i: u64 = 0
+    for ch in s.chars() {
+        let c: u32 = ch
+        if alnum(c) {
+            if starts(prev, c) { from.push(n.len()) }
+            n.push(low(c).to_u8())
+            pos.push(i)
+        }
+        prev = c
+        i += 1
+    }
+    let want = std.bytes.of_str(t)
+    for k in from {
+        for l in [t.len(), t.len() + 1, t.len() - 1] {
+            if k + l <= n.len() && one_typo(n.slice(k, k + l), want) { return .Some(Span { from: pos[k], to: pos[k + l - 1] + 1 }) }
+        }
+    }
+    .None
+}
+
+fn same(a: Vec<u8>, i: u64, b: Vec<u8>, j: u64) -> bool {
+    if a.len().saturating_sub(i) != b.len().saturating_sub(j) { return false }
+    for k in i..a.len() { if a[k] != b[k - i + j] { return false } }
+    true
+}
+
+/// `a` is `b` with one letter wrong, missing, extra, or swapped with the next.
+fn one_typo(a: Vec<u8>, b: Vec<u8>) -> bool {
+    let p: u64 = 0
+    while p < a.len() && p < b.len() && a[p] == b[p] { p += 1 }
+    let x = a.len() - p
+    let y = b.len() - p
+    if x == 0 && y == 0 { return false }
+    if x == y { return same(a, p + 1, b, p + 1) || (x >= 2 && a[p] == b[p + 1] && a[p + 1] == b[p] && same(a, p + 2, b, p + 2)) }
+    if x == y + 1 { return same(a, p + 1, b, p) }
+    x + 1 == y && same(a, p, b, p + 1)
+}
+
+fn lowered(s: str) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for c in s.chars() {
+        // A char at a time, as one that lowers to two would shift the rest.
+        if c < 128 { v.push(low(c)) } else { v.push(std.text.scalar_at(std.text.lower(std.text.from_scalar(c)), 0)) }
+    }
+    v
+}
+
+/// The char ranges where `q` occurs in `s`, any case: what a search of a panel or a list
+/// matched, the one test of it everywhere, what is underlined as what the cursor goes to.
+pub fn found(s: str, q: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    if q.is_empty() { return out }
+    let a = lowered(s)
+    let b = lowered(q)
+    let i: u64 = 0
+    while i + b.len() <= a.len() {
+        let hit = true
+        for k in 0..b.len() {
+            if a[i + k] != b[k] {
+                hit = false
+                break
+            }
+        }
+        if hit { out.push(Span { from: i, to: i + b.len() }) }
+        i += 1
+    }
+    out
+}
+
+pub fn has(s: str, q: str) -> bool { !found(s, q).is_empty() }

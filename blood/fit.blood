@@ -1,0 +1,191 @@
+/// Task fit: which model is good for what.
+///
+/// Overall is Epoch's ECI as Epoch publishes it, and vision is ranked by it. Coding and agentic
+/// are one measure's score each, the same for every model (`Task.bench`): FrontierCode's and
+/// Arena's agent score. A model without that score has none for the task.
+namespace modelcmp.fit
+
+@derive(Copy, Eq)
+pub enum Need { None, Tools, Vision }
+
+pub struct Task {
+    name: str
+    /// When a model high on this task is the right pick.
+    when: str
+    /// What ranks it when that is not a score of its own, said in recommend as `ranked by`.
+    ranked: Option<str>
+    /// The one measure that scores the task, for every model the same, as `Model.picked` has it.
+    /// Without it the task is ranked by Epoch's ECI.
+    bench: Option<str>
+    need: Need
+}
+
+/// A task is a capability software engineering needs, judged by `when`. Listed with the general
+/// pick first, then the ones a tier picks for, coding, agentic and vision.
+pub const TASKS: [Task; 4] = [
+    Task { name: "overall", when: "a tiebreaker, or work that fits no other task", ranked: .None, bench: .None, need: .None },
+    Task {
+        name: "coding"
+        when: "a well-specified bug or feature that must come out mergeable, the result matters more than the run"
+        ranked: .None
+        bench: .Some(modelcmp.model.FRONTIERCODE)
+        need: .None
+    },
+    Task {
+        name: "agentic"
+        when: "long unattended runs, migrations, loops until tests pass, where not going astray matters more than the best fix"
+        ranked: .None
+        bench: .Some(modelcmp.model.ARENA_AGENT)
+        need: .Tools
+    },
+    Task { name: "vision", when: "screenshots, UI mockups, diagrams as input", ranked: .Some("overall"), bench: .None, need: .Vision },
+]
+
+/// Epoch's benchmarks about a task, as `benchmark_metadata.csv` names them, which the column's
+/// dropdown lists after the task's score.
+const CODING_BENCHES: [str; 9] = [
+    "FrontierSWE", "CursorBench", modelcmp.model.ALE_BENCH, "DeepSWE", "MirrorCode", "GSO-Bench", "WeirdML v3",
+    "Surface Evolver Bench", "FrontierCode 1.1",
+]
+const AGENTIC_BENCHES: [str; 5] = ["APEX-Agents", "Remote Labor Index", "OSWorld 2.0", "EBR-bench", "SpireClimb"]
+
+/// The benchmarks the ECI column's dropdown lists: of those about no built-in task, the ones
+/// that score the most new models and still tell most of them apart.
+const OVERALL_BENCHES: [str; 10] = [
+    "CritPt v2", "FrontierMath T4", "SimpleQA Verified", "Chess Puzzles", "Mystery Game Puzzles", "LMCA",
+    "Furniture Assembly", "ARC-AGI-2", "SimpleBench", "Blueprint-Bench 2",
+]
+
+/// The index in `TASKS` of the task named `name`.
+pub fn task(name: str) -> Option<u64> {
+    for i in 0..TASKS.len() { if TASKS[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Every benchmark of Epoch's a task or the ECI column's dropdown uses, sorted: not Arena's, nor
+/// Cognition's.
+pub fn task_benches() -> Vec<str> {
+    let v: Vec<str> = []
+    for b in CODING_BENCHES { v.push(b.clone()) }
+    for b in AGENTIC_BENCHES { v.push(b.clone()) }
+    for b in OVERALL_BENCHES { v.push(b.clone()) }
+    v.sort()
+    v
+}
+
+/// What ranks task `t`, as `--json`'s `basis` and `show` say it: "ECI", its benchmark's name or
+/// "Arena".
+pub fn basis(t: Task) -> str {
+    match t.bench {
+        .None => "ECI",
+        .Some(b) => if b == modelcmp.model.ARENA_AGENT { "Arena" } else { b.clone() },
+    }
+}
+
+/// Whether the model has what the task needs, tool calling or vision.
+pub fn qualifies(m: modelcmp.model.Model, t: Task) -> bool {
+    match t.need {
+        .Tools => m.tool_call,
+        .Vision => m.vision,
+        .None => true,
+    }
+}
+
+/// The task's score, Epoch's ECI or its `Task.bench` as `Model.picked` has it, if the model
+/// qualifies for the task.
+pub fn fit(m: modelcmp.model.Model, t: Task) -> Option<f64> {
+    if !qualifies(m, t) { return .None }
+    match t.bench {
+        .None => m.eci,
+        .Some(b) => m.picked(b),
+    }
+}
+
+/// The model's score on the task named `name` (`fit`), when it qualifies.
+pub fn task_score(m: modelcmp.model.Model, name: str) -> Option<f64> {
+    let .Some(i) = task(name) else { return .None }
+    fit(m, TASKS[i])
+}
+
+pub struct Benches {
+    /// The entry for the column's own score.
+    own: str
+    /// The benchmarks listed after it, each shown alone when picked.
+    more: Vec<str>
+}
+
+/// The benchmarks the dropdown of the task column `id` lists. Arena's go where they belong: its
+/// chat rating in ECI's, its WebDev rating in Coding's, and the signals its agent score is made of
+/// first in Agentic's.
+pub fn benched(id: str) -> Option<Benches> {
+    let more: Vec<str> = []
+    if id == "eci" {
+        for b in OVERALL_BENCHES { more.push(b.clone()) }
+        more.push(modelcmp.model.ARENA_BOARDS[0].name.clone())
+        return .Some(Benches { own: "ECI", more })
+    }
+    if id == "coding" {
+        for b in CODING_BENCHES { more.push(b.clone()) }
+        more.push(modelcmp.model.ARENA_BOARDS[1].name.clone())
+        return .Some(Benches { own: modelcmp.model.FRONTIERCODE, more })
+    }
+    if id == "agentic" {
+        for b in modelcmp.model.ARENA_MORE { more.push(b.clone()) }
+        for b in AGENTIC_BENCHES { more.push(b.clone()) }
+        return .Some(Benches { own: modelcmp.model.ARENA_AGENT, more })
+    }
+    .None
+}
+
+/// Every benchmark the task columns' dropdowns list, each column's own score first: what a
+/// task of your own can be ranked by.
+pub fn all_benches() -> Vec<str> {
+    let v: Vec<str> = []
+    for id in ["eci", "coding", "agentic"] {
+        if benched(id) is .Some(b) {
+            v.push(b.own.clone())
+            for x in b.more { v.push(x.clone()) }
+        }
+    }
+    v
+}
+
+/// What ranks a task's line: the built-in task, an index in `TASKS`, when it is one, and the
+/// benchmark picked for it, in its column or for a task of your own. A task of your own with no
+/// benchmark has nothing: its models are on its line only as favorites.
+pub struct Ranking {
+    task: Option<u64> = .None
+    bench: Option<str> = .None
+}
+
+/// Whether anything ranks the line.
+pub fn Ranking.ranks(r: Ranking) -> bool { r.task.is_some() || r.bench.is_some() }
+
+/// A model's score on a task's line, as the task's column shows it: the task's own, or the
+/// benchmark picked for it (`Ranking`), which a built-in task still asks what it needs of.
+pub fn line_score(m: modelcmp.model.Model, r: Ranking) -> Option<f64> {
+    if r.bench is .Some(b) {
+        if r.task is .Some(t) && !qualifies(m, TASKS[t]) { return .None }
+        return m.picked(b)
+    }
+    let .Some(t) = r.task else { return .None }
+    fit(m, TASKS[t])
+}
+
+/// Whether a line ranked by `r` shows scores signed and to a tenth, as the table's Agentic
+/// column does (`cols.show`): Arena's agent score, or one of its signals picked in the column.
+/// The rest are whole points.
+pub fn tenths(r: Ranking) -> bool {
+    if r.bench is .Some(b) {
+        for s in modelcmp.model.ARENA_MORE { if s == b { return true } }
+        return b == modelcmp.model.ARENA_AGENT
+    }
+    let .Some(t) = r.task else { return false }
+    TASKS[t].name == "agentic"
+}
+
+/// A score on a line ranked by `r` rounded as the line shows it, which is how it ranks: a
+/// half to even, so 46.5 reads 46.
+pub fn line_rounded(r: Ranking, s: f64) -> f64 {
+    if tenths(r) { (s * 10.0).round_ties_even() / 10.0 } else { s.round_ties_even() }
+}

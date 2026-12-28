@@ -1,0 +1,31 @@
+namespace modelcmp.search
+
+fn at(q: str, name: str, typos: bool) -> str {
+    let .Some(h) = hits(q, [name.clone(), "Anthropic"], typos) else { return "-" }
+    std.text.join(h.map({ x => "${x.at}:${x.span.from}-${x.span.to}" }), " ")
+}
+
+test "a search finds words at their start, whatever the punctuation" {
+    assert at("opus 4.5", "Claude Opus 4.5", false) == "0:7-11 0:12-15"
+    assert at("anthropic opus", "Claude Opus 4.5", false) == "1:0-9 0:7-11"
+    assert at("gpt5", "GPT-5.2", false) == "0:0-5"
+    assert at("mini", "Gemini 3", false) == "-"
+    assert at("3", "Qwen3", false) == "0:4-5"
+    assert at("—", "Opus", false) == "-"
+    assert at("!", "Opus", false) == ""
+}
+
+test "a typo of one slip is found only when asked" {
+    assert at("opsu", "Opus", false) == "-"
+    assert at("opsu", "Opus", true) == "0:0-4"
+    assert at("opuss", "Opus", true) == "0:0-4"
+    assert at("opu", "Ops 5", true) == "0:0-3"
+    assert at("op", "Xp", true) == "-"
+    assert at("gemnii", "Gemini 3", true) == "0:0-6"
+}
+
+test "a panel's search finds text anywhere, any case" {
+    assert found("Énorme é", "é") == [Span { from: 0, to: 1 }, Span { from: 7, to: 8 }]
+    assert found("aaa", "aa") == [Span { from: 0, to: 2 }, Span { from: 1, to: 3 }]
+    assert !has("abc", "")
+}

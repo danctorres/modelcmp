@@ -1,0 +1,177 @@
+/// Who trained a model and where they are from, whichever source named them.
+namespace modelcmp.orgs
+
+struct Pair { from_: str, to: str }
+
+/// The spellings of developers, in lower case, and the one shown.
+const SPELLED: [Pair; 31] = [
+    Pair { from_: "openai", to: "OpenAI" }, Pair { from_: "google", to: "Google" },
+    Pair { from_: "google deepmind", to: "Google" }, Pair { from_: "qwen", to: "Alibaba" },
+    Pair { from_: "alibaba", to: "Alibaba" }, Pair { from_: "meta", to: "Meta" },
+    Pair { from_: "meta-llama", to: "Meta" }, Pair { from_: "meta-models", to: "Meta" },
+    Pair { from_: "meta ai", to: "Meta" }, Pair { from_: "mistral", to: "Mistral" },
+    Pair { from_: "mistralai", to: "Mistral" }, Pair { from_: "mistral ai", to: "Mistral" },
+    Pair { from_: "deepseek", to: "DeepSeek" }, Pair { from_: "xai", to: "xAI" },
+    Pair { from_: "x-ai", to: "xAI" }, Pair { from_: "spacexai", to: "xAI" },
+    Pair { from_: "z-ai", to: "Z.ai" }, Pair { from_: "zhipuai", to: "Z.ai" },
+    Pair { from_: "thudm", to: "Z.ai" }, Pair { from_: "bytedance", to: "ByteDance" },
+    Pair { from_: "bytedance-seed", to: "ByteDance" }, Pair { from_: "volcengine", to: "ByteDance" },
+    Pair { from_: "ibm", to: "IBM" }, Pair { from_: "ibm-granite", to: "IBM" },
+    Pair { from_: "xiaomimimo", to: "Xiaomi" }, Pair { from_: "inclusionai", to: "inclusionAI" },
+    Pair { from_: "moonshot", to: "Moonshot" }, Pair { from_: "moonshotai", to: "Moonshot" },
+    Pair { from_: "kimi", to: "Moonshot" }, Pair { from_: "minimax", to: "MiniMax" },
+    Pair { from_: "nvidia", to: "NVIDIA" },
+]
+
+/// What the names of a developer's models start with.
+const FAMILIES: [Pair; 42] = [
+    Pair { from_: "claude", to: "Anthropic" },
+    Pair { from_: "gemini", to: "Google" },
+    Pair { from_: "gemma", to: "Google" },
+    Pair { from_: "gpt", to: "OpenAI" },
+    Pair { from_: "llama", to: "Meta" },
+    Pair { from_: "musespark", to: "Meta" },
+    Pair { from_: "qwen", to: "Alibaba" },
+    Pair { from_: "deepseek", to: "DeepSeek" },
+    Pair { from_: "grok", to: "xAI" },
+    Pair { from_: "mistral", to: "Mistral" },
+    Pair { from_: "codestral", to: "Mistral" },
+    Pair { from_: "devstral", to: "Mistral" },
+    Pair { from_: "kimi", to: "Moonshot" },
+    Pair { from_: "glm", to: "Z.ai" },
+    Pair { from_: "minimax", to: "MiniMax" },
+    Pair { from_: "nemotron", to: "NVIDIA" },
+    Pair { from_: "mimo", to: "Xiaomi" },
+    Pair { from_: "ling", to: "inclusionAI" },
+    Pair { from_: "ministral", to: "Mistral" },
+    Pair { from_: "pixtral", to: "Mistral" },
+    Pair { from_: "mixtral", to: "Mistral" },
+    Pair { from_: "voxtral", to: "Mistral" },
+    Pair { from_: "leanstral", to: "Mistral" },
+    Pair { from_: "nvidia", to: "NVIDIA" },
+    Pair { from_: "phi", to: "Microsoft" },
+    Pair { from_: "maicode", to: "Microsoft" },
+    Pair { from_: "codex", to: "OpenAI" },
+    Pair { from_: "doubao", to: "ByteDance" },
+    Pair { from_: "ernie", to: "Baidu" },
+    Pair { from_: "hunyuan", to: "Tencent" },
+    Pair { from_: "tencent", to: "Tencent" },
+    Pair { from_: "qvq", to: "Alibaba" },
+    Pair { from_: "nova", to: "Amazon" },
+    Pair { from_: "sonar", to: "Perplexity" },
+    Pair { from_: "perplexity", to: "Perplexity" },
+    Pair { from_: "jamba", to: "AI21" },
+    Pair { from_: "command", to: "Cohere" },
+    Pair { from_: "aya", to: "Cohere" },
+    Pair { from_: "longcat", to: "Meituan" },
+    Pair { from_: "mercury", to: "Inception Labs" },
+    Pair { from_: "meta", to: "Meta" },
+    Pair { from_: "google", to: "Google" },
+]
+
+/// The countries of developers Epoch scores no model of, as `short_country` names them.
+const COUNTRIES: [Pair; 23] = [
+    Pair { from_: "Baidu", to: "China" },
+    Pair { from_: "PaddlePaddle", to: "China" },
+    Pair { from_: "Meituan", to: "China" },
+    Pair { from_: "inclusionAI", to: "China" },
+    Pair { from_: "BAAI", to: "China" },
+    Pair { from_: "OpenDataLab", to: "China" },
+    Pair { from_: "Sakana", to: "Japan" },
+    Pair { from_: "Shisa AI", to: "Japan" },
+    Pair { from_: "KT", to: "South Korea" },
+    Pair { from_: "Motif Technologies", to: "South Korea" },
+    Pair { from_: "Sarvam", to: "India" },
+    Pair { from_: "Aleph Alpha", to: "Germany" },
+    Pair { from_: "Mixedbread", to: "Germany" },
+    Pair { from_: "LightOn AI", to: "France" },
+    Pair { from_: "Swiss AI", to: "Switzerland" },
+    Pair { from_: "Liquid", to: "USA" },
+    Pair { from_: "Writer", to: "USA" },
+    Pair { from_: "Voyage", to: "USA" },
+    Pair { from_: "Allen AI", to: "USA" },
+    Pair { from_: "Prism ML", to: "USA" },
+    Pair { from_: "Particle AI", to: "USA" },
+    Pair { from_: "Fireworks", to: "USA" },
+    Pair { from_: "Cloudflare", to: "USA" },
+]
+
+/// Providers that sell only their own models.
+const FIRST_PARTY: [str; 12] = [
+    "anthropic", "google", "openai", "xai", "mistral", "deepseek", "cohere", "ai21", "upstage", "perplexity", "stepfun",
+    "inception",
+]
+
+/// Short developer names, the same whichever source named them.
+pub fn short_org(name: str) -> str {
+    // "Z.ai (Zhipu AI),Tsinghua University" -> "Z.ai"; "~anthropic" -> "anthropic".
+    let s = modelcmp.text.before_first(modelcmp.text.before_first(name, ","), "(").trim()
+    while s.starts_with("~") { s = s[1..].clone() }
+    let low = std.text.lower(s)
+    for p in SPELLED { if p.from_ == low { return p.to.clone() } }
+    if s.is_empty() { return "" }
+    let first: u64 = 1
+    while !s.is_char_boundary(first) { first += 1 }
+    "${std.text.upper(s[..first])}${s[first..]}"
+}
+
+/// A developer's name without what `unify_developers` drops: one key for all its spellings.
+pub fn dev_key(d: str) -> str {
+    let k = modelcmp.text.norm(d)
+    loop {
+        let cut: u64 = 0
+        for x in ["ai", "org", "labs", "corp", "research", "inc"] {
+            if cut == 0 && k.len() > x.len() && k.ends_with(x) { cut = x.len() }
+        }
+        if cut == 0 { return k }
+        k = k[..k.len() - cut].clone()
+    }
+}
+
+/// Epoch's country names, the long ones as they are said.
+pub fn short_country(c: str) -> str {
+    if c == "United States of America" { "USA" } else if c == "United Kingdom" { "UK" } else if c == "United Arab Emirates" { "UAE" } else { c.clone() }
+}
+
+/// Developer (`dev_key`) -> its country, of those Epoch does not say.
+pub fn countries() -> std.BTreeMap<str, str> {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for p in COUNTRIES { out.insert(dev_key(p.from_), p.to.clone()) }
+    out
+}
+
+/// Whether `provider` is the developer itself, not a reseller of its models.
+pub fn is_lab(provider: str, developer: str) -> bool {
+    let dev = modelcmp.text.norm(developer)
+    !dev.is_empty() && modelcmp.text.norm(short_org(provider)) == dev
+}
+
+/// The developer a model family's name implies, for ids with no vendor prefix.
+pub fn developer_from_name(name: str) -> str {
+    let n = modelcmp.text.norm(name)
+    for p in FAMILIES { if n.starts_with(p.from_) { return p.to.clone() } }
+    ""
+}
+
+/// The developer a provider's model id implies: the prefix of "google/gemini-2.5-flash",
+/// or the provider itself when it sells only its own models.
+pub fn developer_hint(pid: str, id: str) -> str {
+    // Cloudflare's "@cf/ibm-granite/granite-4.0" names its own namespace before the vendor.
+    let mid = if id.starts_with("@") && id.contains("/") { modelcmp.text.after_first(id, "/") } else { id.clone() }
+    let sep = "/"
+    // Bedrock writes "nvidia.nemotron-nano" or, with a region, "us.amazon.nova-premier";
+    // SAP AI Core writes "anthropic--claude-4.6-sonnet".
+    if pid == "amazon-bedrock" {
+        sep = "."
+        for r in ["us.", "eu.", "apac.", "global."] {
+            if mid.starts_with(r) {
+                mid = mid[r.len()..].clone()
+                break
+            }
+        }
+    } else if !mid.contains("/") {
+        sep = "--"
+    }
+    if mid.contains(sep) { return short_org(modelcmp.text.before_first(mid, sep)) }
+    if modelcmp.names.among(FIRST_PARTY, pid) { short_org(pid) } else { "" }
+}

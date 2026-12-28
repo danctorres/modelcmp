@@ -1,0 +1,70 @@
+namespace modelcmp.cols
+
+fn bound(id: str, s: str, max: bool) -> Option<f64> {
+    let .Some(i) = by_id(id) else { return .None }
+    read(i, s, max)
+}
+
+test "column indexes match the table" {
+    assert TEXT + COLS.len() == VIA
+    assert col_id(PRICE) == "price"
+    assert col_id(ECI) == "eci"
+    assert col_id(AGENTIC) == "agentic"
+    assert col_id(MEASURED) == "tps"
+}
+
+test "release bounds run to the end of what they name" {
+    assert bound("release", "2026-06", false) == .Some(2026.06)
+    assert bound("release", "2026-06", true) == .Some(2026.0631)
+    assert bound("release", "2026", true) == .Some(2026.1231)
+    assert bound("release", "2026.6.5", true) == .Some(2026.0605)
+    assert bound("release", "2026-13", false).is_none()
+    assert bound("release", "june", false).is_none()
+    assert month(2026.0918) == "2026-09"
+    assert month(2026.0) == "2026"
+}
+
+test "a context bound is in thousands or in tokens" {
+    assert bound("ctx", "600", false) == .Some(600.0)
+    assert bound("ctx", "600000", false) == .Some(600.0)
+    assert bound("ctx", "nan", false).is_none()
+    assert bound("price", "2x", true).is_none()
+}
+
+test "cells show scores, signs and list prices" {
+    let coding = by_id("coding") ?? 0
+    let agentic = by_id("agentic") ?? 0
+    assert shown(agentic, 8.7, false, .None) == "+8.7"
+    assert shown(agentic, 8.7, false, .Some("APEX-Agents")) == "9"
+    assert shown(coding, 46.5, false, .None) == "46"
+    assert shown(1, 2.25, true, .None) == "~2.2"
+    assert meets(coding, .None, 63.6, 64.0, std.f64.INFINITY)
+}
+
+test "hidden columns move the sort and the groups" {
+    let hide: std.BTreeSet<str> = std.BTreeSet.new()
+    assert shown_sort(hide) == Sort { col: AGENTIC, best_first: true }
+    hide.insert("agentic")
+    hide.insert("price")
+    assert shown_sort(hide) == Sort { col: ECI, best_first: true }
+    assert group_starts(hide) == [0, 4, 8, 11, 12]
+    hide.insert("eci")
+    assert shown_sort(hide) == Sort { col: 0, best_first: false }
+}
+
+test "a pick its dropdown no longer lists is gone" {
+    let picks: std.BTreeMap<str, str> = std.BTreeMap.new()
+    picks.insert("coding", "DeepSWE")
+    picks.insert("eci", "Dropped")
+    picks.insert("agentic", "Agent")
+    assert stored_bench(picks, ECI + 1) == .Some("DeepSWE")
+    assert pick_gone(picks, ECI)
+    assert !pick_gone(picks, AGENTIC)
+    assert bench_label("DeepSWE") == "DeepSWE · Epoch AI"
+    assert bench_label("Chat") == "Chat · Arena"
+}
+
+test "the price says its cached share" {
+    assert col_about(PRICE, 0.9).contains("90% cached")
+    assert col_about(PRICE, 0.0).contains(" 0% cached")
+}

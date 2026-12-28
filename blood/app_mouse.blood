@@ -1,0 +1,333 @@
+/// What the mouse does in the TUI.
+namespace modelcmp.app
+
+/// The wheel scrolls whatever `j k` move and sideways moves the column cursor; a click
+/// selects a row, and a double click opens what its cell shows: the details from the name or
+/// the developer, a harness in Via, as `x` does, from a number the page it comes from, and
+/// the note to write, as `i` does;
+/// a click on a header sorts by it, as `s` does, and on its ▾ opens the dropdown. A click on
+/// an entry does what enter does: in a dropdown and `f`'s tasks it toggles the entry and the
+/// list stays open until a click outside; in the other choice lists it picks the entry. In
+/// compare and recommend a click moves the cursor to the model or task, and a double click
+/// does what enter does.
+pub fn App.mouse(mut a: App, m: Mouse) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    // A click is no key typed for the task that was ended.
+    a.ended = false
+    let effect = a.on_mouse(m)
+    a.snap_fav_col()
+    a.follow()
+    effect
+}
+
+fn App.on_mouse(mut a: App, given: Mouse) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    let m = given
+    if m is .Press(code) { return a.on_key(plain(code)) }
+    // A filter's × first leaves what is open or typed, as a click anywhere else does: a list
+    // closes, a search is kept as enter keeps it, anything else goes as esc takes it. Then
+    // the filter goes, where the table is all that is left.
+    if m is .Unfilter { f, .. } {
+        if a.input.is_list() { let _ = a.close_list() }
+        else if a.input.mode != .None { let _ = a.input_key(plain(if a.input.mode == .Search { .Enter } else { .Esc })) }
+        // Where it is drawn: the table, and recommend, whose `from` line says them too.
+        return if (a.panel == .Table || a.panel == .Recommend) && a.input.mode == .None { a.drop_filter(f) } else { .None }
+    }
+    // A prompt over the panel and the panel's filter take an esc of their own first. The
+    // details' search is their own, the compare they were opened from getting its back as
+    // esc leaves them. An entry or a note being written is only left, its panel staying open.
+    let editing = a.input.mode == .Choose && a.input.list.editing
+    if m == .Close && !editing && a.input.mode != .Note && a.input.mode != .Task && a.input.mode != .Cap {
+        if a.input.mode != .None { let _ = a.on_key(plain(.Esc)) }
+        if a.overlay_search() { a.overlay_query = "" }
+        return a.on_key(plain(.Esc))
+    }
+    // A prompt keeps the wheel still, and a click anywhere else leaves it as esc does: an
+    // entry or a note being written, a bound, and what `q`, `U`, `D` and `X` ask. One on the
+    // note being written or on the status bar's prompt is no click here (`tui.hit`). A search
+    // is kept as enter keeps it, and the click is then on what it found.
+    if editing || (a.input.mode != .None && !a.input.is_list()) {
+        if m is .Scroll(_) { return .None }
+        if m is .Cols(_) { return .None }
+        if a.input.mode != .Search { return a.input_key(plain(.Esc)) }
+        let _ = a.input_key(plain(.Enter))
+    }
+    // The cell of a scroll bar the cursor is at already: nowhere to go, where a count of
+    // none would be one step.
+    if m == .Page(0) || m == .Across(0) { return .None }
+    if given is .Page(n) { m = .Scroll(n) }
+    if given is .Across(n) { m = .Cols(n) }
+    let list = a.input.is_list()
+    // As a key does, and not under a prompt either.
+    if a.input.mode == .None || (list && !a.input.list.typing) {
+        a.status = ""
+        a.failed = false
+        a.count = 0
+        a.g_pending = .None
+    }
+    if m is .Scroll(n) {
+        if list || a.input.mode == .None { a.move_by(n, false) }
+        return .None
+    }
+    if list { return a.list_mouse(m) }
+    if a.input.mode != .None { return .None }
+    // The sideways wheel does what h and l do: compare's columns, recommend's cells.
+    if m is .Cols(n) && (a.panel == .Table || a.panel == .Compare || a.panel == .Recommend) {
+        return a.table_key(if n < 0 { .Char('h') } else { .Char('l') }, n.abs())
+    }
+    if m is .Model(s) {
+        let _ = a.stop_at(s)
+        return .None
+    }
+    // Compare leaves out `space`: it would drop the model from the view.
+    if m is .Open(s) { return if a.stop_at(s) { a.on_key(plain(.Enter)) } else { .None } }
+    if m is .MarkModel(s) { return if a.stop_at(s) && a.panel == .Recommend { a.on_key(plain(.Char(' '))) } else { .None } }
+    // A tab shows alone from a panel or the details too; in the table ✓ ★ ✗ go on or off, as
+    // `S` `F` `E`.
+    if m is .Tab(i) && i < TABS.len() {
+        if a.panel != .Table || i < MARKED || i >= RECOMMEND { return a.set_tab(i) }
+        return a.table_key(.Char(TABS[i].key), 1)
+    }
+    if a.panel != .Table { return .None }
+    a.row_mouse(m)
+}
+
+/// Close the open list as a click outside it does, with its search.
+fn App.close_list(mut a: App) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    a.input.list.typing = false
+    a.input.list.cur = 0
+    a.input.list.query = ""
+    a.input_key(plain(.Esc))
+}
+
+fn App.list_mouse(mut a: App, m: Mouse) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    if m is .Cols(_) { return .None }
+    if m is .ToCol { .. } { return .None }
+    // A click is for its entry alone, as a plain click in the table drops the range, and
+    // one outside then closes the list with its esc. The sideways wheel keeps it.
+    a.input.list.visual = .None
+    let len = a.input.items.len()
+    match m {
+        .Item(n) => {
+            if n >= len { return .None }
+            a.input.list.sel = n
+            a.drop_dead_search()
+            a.input_key(plain(.Enter))
+        },
+        .Tick { row, col } => {
+            if row >= len { return .None }
+            a.input.list.sel = row
+            if a.input.mode == .Choose { a.input.list.col = std.num.min(col, BOXES - 1) }
+            a.drop_dead_search()
+            a.input_key(plain(.Enter))
+        },
+        .Row(n) if a.choosing_favs() => {
+            a.input.list.sel = std.num.min(n, len.saturating_sub(1))
+            a.snap_fav_col()
+            .None
+        },
+        .Exclude(n) => {
+            if a.input.mode != .Menu || n >= len { return .None }
+            a.input.list.sel = n
+            a.drop_dead_search()
+            a.input_key(plain(.Char('e')))
+        },
+        // A click on another tab leaves the theme list for it, as `tab` does.
+        .Tab(i) => {
+            if a.tab_on(i) { return .None }
+            a.input = Input {}
+            a.on_mouse(m)
+        },
+        // Outside, or anything else that is not an entry: close it, with its search.
+        _ => a.close_list(),
+    }
+}
+
+/// A click on a stop of compare, recommend or help moves the cursor to it. False when it did
+/// more, as a click on a label, a cap or a ▾ does, or the stop is of another panel: nothing then
+/// follows a double or a right click there.
+fn App.stop_at(mut a: App, s: Stop) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if a.panel == .Compare {
+        if s is .Compare(i) {
+            a.compare_sel = i
+            return true
+        }
+        if s is .CompareCol(c) {
+            // A click on a column's label sorts by it, as on the table's header.
+            a.compare_col = c
+            a.sort_compare()
+        }
+        return false
+    }
+    if a.panel == .Help {
+        if s is .Help(i) {
+            a.help_sel = i
+            return true
+        }
+        return false
+    }
+    if a.panel != .Recommend { return false }
+    match s {
+        // On a task's name, past what one of your own is about, else on the tier's
+        // model, so a double click there opens it.
+        .Recommend { task, i } => {
+            a.on_line(task, i, if i == 0 { NAME_CELL } else { MODEL_CELL })
+            return true
+        },
+        .Among(i) => {
+            a.among = .Some(a.among_on())
+            let _ = a.pick_among(i)
+        },
+        .Preferred => {
+            a.among = .Some(PREFERRED)
+            a.ask_harness()
+        },
+        .Cap { task, tier } => {
+            a.on_line(task, tier + 1, NAME_CELL)
+            a.edit_cap(tier)
+        },
+        .Menu { task, i } => {
+            a.on_line(task, i, if i == 0 { NAME_CELL } else { MODEL_CELL })
+            a.recommend_menu()
+        },
+        .About(task) => {
+            a.on_line(task, 0, MODEL_CELL)
+            a.edit_task()
+        },
+        .Harness { task, i } => {
+            a.on_line(task, i, HARNESS_CELL)
+            a.ask_tier_via()
+        },
+        _ => {},
+    }
+    false
+}
+
+fn App.on_line(mut a: App, task: u64, i: u64, cell: u64) {
+    a.task_cur = task
+    a.task_sel = i
+    a.among = .None
+    a.rec_col = cell
+}
+
+/// A plain click replaces the selection, as in a file manager. False past the last row.
+fn App.click_row(mut a: App, n: u64) -> bool {
+    if n >= a.rows.len() { return false }
+    a.deselect()
+    a.select(n)
+    true
+}
+
+fn App.row_mouse(mut a: App, m: Mouse) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    match m {
+        .ToCol { scroll, col } => {
+            a.hscroll = scroll
+            a.col = col
+        },
+        .Row(n) => { let _ = a.click_row(n) },
+        .At { row, col } => { if a.click_row(row) { a.col = col } },
+        .Mark(n) => {
+            if n >= a.rows.len() { return .None }
+            let inside = a.is_selected(n)
+            if a.selecting() {
+                for k in a.targets() { if !a.v.store.marked.contains(k) { a.v.store.marked.push(k.clone()) } }
+                a.deselect()
+            }
+            a.select(n)
+            // Marking the range only adds marks, so no row drops out.
+            if inside { a.rebuild_in_place() } else { a.toggle_mark() }
+            return .Some(.Save)
+        },
+        .Box(n) => {
+            if !a.click_row(n) { return .None }
+            a.toggle_mark()
+            return .Some(.Save)
+        },
+        // Only the clicked row, even in a highlight, where `f` refuses several.
+        .Star(n) => { if a.click_row(n) { a.ask_fav(a.key_at(a.rows[n])) } },
+        // Only the clicked row, even in a highlight, where `e` takes all of it.
+        .Exclude(n) => {
+            if !a.click_row(n) { return .None }
+            a.v.store.toggle_excluded(a.key_at(a.rows[n]))
+            a.rebuild_in_place()
+            return .Some(.Save)
+        },
+        .Harness { row, j } => return a.click_harness(row, j),
+        .Cell { row, col } => return a.open_cell(row, col),
+        .Pick(n) => {
+            if n >= a.rows.len() { return .None }
+            // The range, if any, becomes picked rows, then the clicked row toggles.
+            for k in 0..a.rows.len() { if a.in_range(k) && !a.picked.contains(k) { a.picked.push(k) } }
+            a.visual = .None
+            if a.picked.contains(n) { a.picked.retain({ k => k != n }) } else { a.picked.push(n) }
+            a.select(n)
+        },
+        .Extend(n) => {
+            if a.rows.is_empty() { return .None }
+            if a.visual.is_none() { a.visual = .Some(a.selected()) }
+            a.select(n)
+        },
+        .Top => a.go_to(0),
+        .Header(c) => {
+            if c >= modelcmp.cols.NCOLS { return .None }
+            a.col = c
+            return a.table_key(.Char('s'), 1)
+        },
+        .Menu(c) => {
+            if !modelcmp.cols.has_menu(c) { return .None }
+            a.col = c
+            return a.table_key(.Char('d'), 1)
+        },
+        _ => {},
+    }
+    .None
+}
+
+/// Double click on harness `j` of a row's Via: as `x` and a pick of the harness, which asks the
+/// folder on its entry.
+fn App.click_harness(mut a: App, row: u64, j: u64) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    if !a.click_row(row) { return .None }
+    let i = a.rows[row]
+    let .Some(h) = a.v.data.models[i].via.get_cloned(j) else { return .None }
+    let .Some(cmd) = a.cmd_on(i, h) else { return .None }
+    let size = a.ask_launch(i)
+    if a.input.mode != .Choose { return size }
+    a.input.list.sel = index_of(a.input.items, .Launch(cmd))
+    let effect = a.input_key(plain(.Enter))
+    if effect.is_some() { effect } else { size }
+}
+
+/// Double click on a cell: the details from the name or the developer, the note to write, else
+/// the page its number comes from.
+fn App.open_cell(mut a: App, row: u64, col: u64) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    if !a.click_row(row) { return .None }
+    if col < modelcmp.cols.TEXT { return a.table_key(.Enter, 1) }
+    if col == modelcmp.cols.NOTES { return a.table_key(.Char('i'), 1) }
+    let i = a.rows[row]
+    // An empty cell has nothing to open.
+    if a.val(i, col).is_none() { return .None }
+    // Where each comes from: the release, prices and context from models.dev, the rest from the
+    // source that measures it, Arena for its own score, Cognition for FrontierCode and OpenRouter
+    // for the speed.
+    let site = "epoch.ai"
+    let page: Option<str> = .None
+    let bench = a.col_bench(col)
+    let links = a.v.data.models[i].links()
+    if col < modelcmp.cols.ECI {
+        site = "models.dev"
+        page = a.v.data.models[i].price_page(a.v.cached)
+    } else if if bench is .Some(b) { modelcmp.cols.arena_bench(b) } else { col == modelcmp.cols.AGENTIC } {
+        site = "arena.ai"
+        page = a.v.data.models[i].arena_page()
+        // A rating opens its own leaderboard, the rest the agent one.
+        for b in modelcmp.model.ARENA_BOARDS { if bench == .Some(b.name.clone()) { page = .Some(b.page.clone()) } }
+    } else if col == modelcmp.cols.ECI + 1 && bench.is_none() {
+        page = .Some("https://cognition.com/frontiercode")
+    } else {
+        if col == modelcmp.cols.MEASURED { site = "openrouter.ai" }
+        for l in links { if l.site == site { page = .Some(l.url.clone()) } }
+    }
+    let .Some(url) = page else {
+        a.refuse("${a.name_at(i)} has no page on $site")
+        return .None
+    }
+    .Some(.Open(url.clone()))
+}
