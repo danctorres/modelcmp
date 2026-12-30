@@ -1,0 +1,813 @@
+/// The TUI's screen: the frame, the tabs, the table, the panel or the list over it and the
+/// status bar, and what a click on any of them is on.
+namespace modelcmp.tui
+
+/// The theme in effect: the one under the cursor in the theme panel, else the saved one; with
+/// none, the terminal's own colours.
+pub fn paint_of(a: modelcmp.app.App) -> Paint {
+    let theme = modelcmp.themes.palette(a.theme_preview() ?? a.v.store.theme.clone())
+    Paint { theme, accents: if theme is .Some(t) { modelcmp.themes.accents(t) } else { [] }, term_bg: a.term_bg, slots: a.term_ansi.clone() }
+}
+
+// ---------- drawing ----------
+
+/// What the frame says of the refresh at the right end of its bottom line, and its colour.
+struct State { text: str, color: u32 }
+
+/// Under way, failed, or how old the data is, in `room` cells.
+fn refresh_state(a: modelcmp.app.App, room: u64) -> State {
+    let age = "${data_said(a)} "
+    if a.refreshing {
+        // Where the count and what it waits for would run over the version, the count goes alone.
+        let said = refreshing(a.progress)
+        return State { text: if std.text.char_count(said) > room { refreshing(modelcmp.text.before_first(a.progress, ",")) } else { said }, color: YELLOW }
+    }
+    if a.refresh_failed { return State { text: "refresh failed · $age", color: BAD } }
+    let old = stale(a)
+    // Until a refresh without any: `!` lists them. Short, as the columns' bar has the rest.
+    if a.loud() {
+        // Without the key where naming it would run over the version.
+        let color = if old { BAD } else { YELLOW }
+        for s in ["⚠ ${a.key_of('!')} issues · $age", "⚠ issues · $age", "⚠ issues"] { if std.text.char_count(s) <= room { return State { text: s.clone(), color } } }
+        return State { text: "⚠", color }
+    }
+    State { text: age, color: if old { BAD } else { MUTED } }
+}
+fn refreshing(p: str) -> str { "⟳ refreshing $p${if p.is_empty() { "" } else { " " }}" }
+
+/// Where the search or a bound is written on the line after the tab that is on, what the lines
+/// of the filters leave of the first, and how many are under it.
+struct Filters { typed: Option<Written> = .None, cut: Cells = Cells {}, under: u64 = 0 }
+
+/// A line of filters being filled, and where it ends.
+struct Filled { spans: Vec<Span>, x: u64 }
+
+/// The filters, in yellow as a picked dropdown's ▾, each with a × a click drops it with,
+/// right after the tab that is on, so a switch from mine to all shows they still narrow
+/// it. While the table is in view, as a panel's box covers the line, and under the theme's
+/// list, whose tab is on, after the table's tab as ever. The search or a bound
+/// being typed is written there, first so it shows however many follow, scrolling
+/// sideways as a note in its cell does. Whole filters only: those with no room there go
+/// on lines of their own under it, in the header's box above the header, as recommend's
+/// `from` line wraps them, leaving the table a row. The status bar says those that still
+/// have no room, and the one typed with no room for it.
+fn filter_lines(mut b: Buf, body: modelcmp.app.Rect, mut a: modelcmp.app.App, tab: Cells, sort_w: u64) -> Filters {
+    let out = Filters {}
+    a.unfilter_at = []
+    if a.panel != .Table { return out }
+    let at_tab = a.table_tab()
+    let after = if a.tab_on(at_tab) { tab.hi } else { tab_ends(a)[at_tab] + 1 }
+    // Under the theme list they stop a line short of its tab, whose sides run into the line.
+    let end = body.w.saturating_sub(sort_w + 2)
+    if tab.lo > after { end = std.num.min(end, tab.lo - 1) }
+    let start = std.num.max(after, 1) + 1
+    let first = start + 1
+    let now = Filled { spans: [raw(" ")], x: first }
+    if typed(a) is .Some(t) {
+        let lw = width(t.label)
+        if end > start + lw + t.unit.len() + 3 {
+            let s = in_view(lw + t.unit.len(), t.text, t.cur, end - start - 2)
+            let tag = "${t.label}${s.text}${t.unit}"
+            out.typed = .Some(Written { at: modelcmp.app.Rect { x: body.x + start, y: body.y, w: width(tag) + 2, h: 1 }, cursor: At { x: body.x + now.x + lw + s.at, y: body.y } })
+            now.x += width(tag)
+            now.spans.push(styled(tag, fg(MATCH)))
+        }
+    }
+    // Each line's spans and where they end, the frame's first. As many under it as leave
+    // the table a row.
+    let room = body.h.saturating_sub(2).saturating_sub(head(a) + 1)
+    let done: Vec<Filled> = []
+    for said in filters(a) { if !filter_put(said, body, room, mut done, mut now, mut first, mut end, mut a.unfilter_at) { break } }
+    done.push(now)
+    if done[0].x > start + 1 { out.cut = Cells { lo: start - 1, hi: done[0].x + 2 } }
+    out.under = done.len() - 1
+    for i in 0..done.len() {
+        let from = if i == 0 { start } else { 1 }
+        if done[i].x <= from + 1 { continue }
+        done[i].spans.push(raw(" "))
+        b.put_line(line(done[i].spans.clone()), body.x + from, body.y + i, done[i].x + 1 - from)
+    }
+    out
+}
+
+/// Puts the filter `said` on the line being filled or the next. False when the lines run out on
+/// it: it is taken off them whole, as the status bar says it whole, not a part of it the lines
+/// have too.
+fn filter_put(said: Vec<Said>, body: modelcmp.app.Rect, room: u64, mut done: Vec<Filled>, mut now: Filled, mut first: u64, mut end: u64, mut at_: Vec<modelcmp.app.Unfilter>) -> bool {
+    let whole: u64 = 0
+    for s in said { whole += width(s.text) + 3 }
+    whole -= 1
+    let lines = done.len()
+    let spans = now.spans.len()
+    let was_x = now.x
+    let spots = at_.len()
+    for j in 0..said.len() {
+        let s = said[j].text.clone()
+        // Two spaces between two filters, one between the parts of one, and room for
+        // its ` ×` and a space before the line. A filter goes whole on the next line
+        // where this one has no room for it, from the frame's line too where the next
+        // has room for it whole, and a part where this one has none for that part.
+        let at = if now.x == first { now.x } else if j == 0 { now.x + 2 } else { now.x + 1 }
+        if (j == 0 && at + whole >= end && (now.x > first || whole + 3 < body.w)) || at + width(s) + 2 >= end {
+            // On the next line, between the box's sides, cut to it where longer.
+            if now.x > first || done.is_empty() {
+                if done.len() == room || body.w < 7 {
+                    if done.len() > lines { now.spans = done[lines].spans.clone() }
+                    done.truncate(lines)
+                    now.spans.truncate(spans)
+                    now.x = was_x
+                    at_.truncate(spots)
+                    return false
+                }
+                done.push(std.mem.replace(mut now, Filled { spans: [raw(" ")], x: 2 }))
+                first = 2
+                end = body.w - 1
+                at = 2
+            }
+            s = truncate_cells(s, end.saturating_sub(at + 3))
+        }
+        if at > now.x { now.spans.push(spaces(at - now.x)) }
+        now.x = at + width(s) + 2
+        at_.push(modelcmp.app.Unfilter { at: modelcmp.app.Rect { x: body.x + at, y: body.y + done.len(), w: now.x + 1 - at, h: 1 }, f: said[j].f })
+        now.spans.push(styled(s, fg(MATCH)))
+        now.spans.push(styled(" ×", fg(MUTED)))
+    }
+    true
+}
+
+/// What the column under the cursor means, centred and cut to clear the sort on either
+/// side; where that would run under the tab that is on or the filters, centred in the
+/// widest stretch of the line they leave, the rightmost of two as wide.
+fn about_col(mut b: Buf, body: modelcmp.app.Rect, a: modelcmp.app.App, sort_w: u64, cuts: Vec<Cells>) {
+    let said = " ${a.col_name(a.col)}: ${a.col_about(a.col)} "
+    let end = body.w.saturating_sub(sort_w + 1)
+    let about = modelcmp.view.truncate(said, std.num.max(body.w.saturating_sub(2 * (sort_w + 2)), 1))
+    let n = std.text.char_count(about)
+    let x = body.w.saturating_sub(n) / 2
+    if cuts.any({ c => x < c.hi && x + n > c.lo }) {
+        let free: Vec<Cells> = []
+        let from: u64 = 1
+        for c in cuts {
+            free.push(Cells { lo: from, hi: std.num.max(std.num.min(c.lo, end), from) })
+            from = std.num.max(from, c.hi)
+        }
+        free.push(Cells { lo: from, hi: std.num.max(end, from) })
+        let best = Cells {}
+        for f in free { if f.hi - f.lo >= best.hi - best.lo { best = f } }
+        end = best.hi
+        let room = best.hi - best.lo
+        // Too little room says nothing, rather than a `…` alone.
+        about = if room < 8 { "" } else { modelcmp.view.truncate(said, room) }
+        x = best.lo + room.saturating_sub(std.text.char_count(about)) / 2
+    }
+    let _ = b.put(body.x + x, body.y, about, end.saturating_sub(x), fg(MUTED))
+}
+
+/// The frame with the tabs, the filters and the table. The table's header is in a box, closed at
+/// its ends: the line along its top, which parts it from the tabs, and the rule under it. The rows
+/// have no sides, and under them a line for what is written there, or with columns out of view
+/// their bar alone, which is one. Returns the text cursor of what is written in it.
+fn frame(mut b: Buf, body: modelcmp.app.Rect, mut a: modelcmp.app.App, faint: bool) -> Option<At> {
+    let bottom = body.y + body.h - 1
+    let right = body.x + body.w
+    // The ↗ in the keys' colour says a click opens the page. On the tabs' line where they leave it
+    // room, else on the bottom border.
+    let said = version(a)
+    let at = version_at(a, b.w, b.h)
+    let below = at is .Some(r) && r.y != 1
+    // The columns' bar keeps its two arrows and a thumb left of it, so a narrow terminal
+    // cuts what is said here, not the bar.
+    let room = body.w.saturating_sub(7 + (if below { width(said) } else { 0 }))
+    let st = refresh_state(a, room)
+    // Last on the bottom row, against the screen's edge: no corner follows it, nor a space.
+    let state = modelcmp.view.truncate(std.text.trim_end(st.text), room)
+    let state_w = width(state)
+    a.issues_at = if state.starts_with("⚠") { .Some(modelcmp.app.Rect { x: right.saturating_sub(state_w), y: bottom, w: state_w, h: 1 }) } else { .None }
+    // The sort is on its column's header. The border says it only where the header cannot: a
+    // column scrolled out of view, and Via by the download's size alone, whose order is not
+    // the column's text.
+    let l = layout(a, body.w.saturating_sub(2))
+    let arrow = if a.descending { "↓" } else { "↑" }
+    let sort = if a.by_size() { " $arrow by ${a.col_name(a.sort_col)} size " } else if !l.shows(a.sort_col) { " $arrow by ${a.col_name(a.sort_col)} " } else { "" }
+    let sort_w = std.text.char_count(sort)
+    // On a screen with no line for the header the box has no corners to turn down into it.
+    let dash = std.text.repeat("─", body.w - 2)
+    let _ = b.put(body.x, body.y, if body.h > 2 { "╭$dash╮" } else { "─$dash─" }, body.w, fg(MUTED))
+    let _ = b.put(right - 1 - std.num.min(sort_w, body.w - 2), body.y, sort, body.w - 2, fg(MUTED))
+    if l.bar.shown >= l.bar.n { let _ = b.put(body.x, bottom, "─$dash─", body.w, fg(MUTED)) } else { let _ = b.put(body.x, bottom, std.text.repeat(" ", body.w), body.w, fg(MUTED)) }
+    // The key that lists the issues is in the keys' colour, before its word, as a hint's.
+    let lead = "⚠ ${a.key_of('!')} "
+    let notice = if state.starts_with(lead) { line([styled(" ⚠ ", fg(st.color)), styled(a.key_of('!'), HINT_KEY), styled(" ${state[lead.len()..state.len()]}", fg(st.color))]) } else { text_in(" $state", fg(st.color)) }
+    let nw = std.num.min(notice.width(), body.w)
+    if at is .Some(r) {
+        let style = if a.update().is_empty() { fg(MUTED) } else { fg(YELLOW) }
+        let x = b.put(r.x, r.y, said, r.w, style)
+        if said.ends_with(LINK) && x >= 2 { b.restyle(modelcmp.app.Rect { x: x - 2, y: r.y, w: 2, h: 1 }, fg(KEY)) }
+    }
+    b.put_line(notice, right - nw, bottom, nw)
+    let tab = tabs(mut b, body, sort_w, a)
+    let f = filter_lines(mut b, body, mut a, tab, sort_w)
+    // The table and its header under the lines they took.
+    let inner = modelcmp.app.Rect { x: body.x + 1, y: body.y + 1 + f.under, w: body.w.saturating_sub(2), h: body.h.saturating_sub(2 + f.under) }
+    a.filter_lines = f.under
+    a.page = inner.h.saturating_sub(head(a))
+    let cuts: Vec<Cells> = []
+    for c in [tab, f.cut] { if c.hi > c.lo { cuts.push(c) } }
+    cuts.sort_by({ x, y => x.lo.cmp(y.lo) })
+    about_col(mut b, body, a, sort_w, cuts)
+    let note = table(mut b, inner, mut a, l, faint)
+    // The dropdown's search on its box's top line, the text cursor in it while typed.
+    let search: Option<Searched> = .None
+    if a.input.mode == .Menu && (a.input.list.typing || !a.input.list.query.is_empty()) {
+        if menu_box(inner, menu_x(inner, layout(a, inner.w), a.input.col), a) is .Some(m) { search = border_search(mut b, m.at, "", a.input.list.query, a.input.list.typing, a.input.list.cur) }
+    }
+    // Where the note or the filter being written is drawn, which the details' panel draws next.
+    a.written_at = .None
+    let cursor: Option<At> = .None
+    if search is .Some(s) {
+        a.written_at = .Some(s.at)
+        cursor = s.cursor
+    }
+    for w in [f.typed, note] {
+        if w is .Some(t) {
+            a.written_at = .Some(t.at)
+            cursor = .Some(t.cursor)
+        }
+    }
+    // The header's box closes at its two ends, by the filters' lines too, and the rule under
+    // it is its foot: each where the screen has a line for it.
+    for y in body.y + 1..std.num.min(inner.y + 2, inner.y + inner.h) {
+        let foot = y > inner.y
+        let _ = b.put(body.x, y, if foot { "╰" } else { "│" }, 1, fg(MUTED))
+        let _ = b.put(right - 1, y, if foot { "╯" } else { "│" }, 1, fg(MUTED))
+    }
+    // The frame has the bars: the rows' on its right border, and on its bottom one that of
+    // the columns, between the version and the refresh state. Where those
+    // leave it no room it still has its two arrows and a thumb, over them.
+    b.vbar(right - 1, inner.y + head(a), Scrolled { top: a.offset, shown: a.page, n: a.rows.len() }, .Some(a.selected()))
+    let hi = std.num.min(std.num.max(right.saturating_sub(state_w + 2), body.x + 5), right)
+    let lo = body.x + 2 + (if below { width(said) } else { 0 })
+    b.hbar(bottom, std.num.max(std.num.min(lo, hi.saturating_sub(4)), body.x + 1), hi, l.bar, .Some(l.bar_cur), l.bar_seen)
+    cursor
+}
+
+/// Draws the app, and gives where the text cursor is.
+pub fn draw(mut b: Buf, mut a: modelcmp.app.App) -> Option<At> {
+    if b.h < 4 || b.w < 4 { return .None }
+    // The tabs have the first two lines, the frame the rest down to the status bar.
+    let body = modelcmp.app.Rect { x: 0, y: 2, w: b.w, h: b.h - 3 }
+    let y = b.h - 1
+    let written = frame(mut b, body, mut a, paint_of(a).faint())
+    // Help and the issues show over the panel they were opened from, as every box over what is
+    // behind it.
+    if a.panel == .Help || a.panel == .Issues { under(mut b, body, mut a, 0) }
+    let over = panel(mut b, body, mut a, false)
+    // A choice list, before the status bar, which says its search where its box has no room.
+    let listed: Option<At> = .None
+    if a.input.mode == .Choose { listed = choice_box(mut b, mut a) }
+    // Under a question the status bar has the key that confirms it where the hint that asked it
+    // was, found in the bar it was asked from.
+    a.asked_at = .None
+    let q = question(a)
+    if q is .Some(x) {
+        let key = hint_key(x.hint)
+        a.swap_asked()
+        for p in bar_layout(a, b.w) {
+            if hint_key(p.hint) == key {
+                a.asked_at = .Some(p.x)
+                break
+            }
+        }
+        a.swap_asked()
+    }
+    // Where the text cursor goes: in the status bar's prompt, on a note written in its place, on
+    // a cap in recommend or on an entry written in a list. After the panel's lines, as finding
+    // its search's match says so there.
+    let at: Option<At> = if status(mut b, a, y) is .Some(x) { .Some(At { x, y }) } else { written }
+    if over.told { at = over.at }
+    if listed.is_some() { at = listed }
+    if a.input.mode == .Menu && written.is_some() { at = written }
+    // `q`, `U`, `D`, `X` and `Z` ask first: the same box, confirmed by the same key again, each
+    // as it is bound now.
+    if q is .Some(x) { let _ = b.overlay(body, x.title, [ask_line(asked_key(a, x.hint))], 0, 0, 0, Lines {}) }
+    at
+}
+
+/// The panel help or the issues were opened over, and under issues opened over help, that.
+fn under(mut b: Buf, body: modelcmp.app.Rect, mut a: modelcmp.app.App, depth: u64) {
+    let issues = a.panel == .Issues
+    let jump = std.mem.replace(mut a.hit_jump, false)
+    if a.swap_under(issues) {
+        if depth == 0 && (a.panel == .Help || a.panel == .Issues) { under(mut b, body, mut a, 1) }
+        let _ = panel(mut b, body, mut a, true)
+        let _ = a.swap_under(issues)
+    }
+    a.hit_jump = jump
+}
+
+/// A choice list's box, or `f`'s grid. Returns the text cursor of its search or its entry.
+fn choice_box(mut b: Buf, mut a: modelcmp.app.App) -> Option<At> {
+    let within = chooser_area(b.w, b.h)
+    let lines = chooser(a, b.w)
+    let title = a.input.title.clone()
+    let r = overlay_rect(within, title, lines)
+    let rows = a.input.items.len()
+    let sel = a.input.list.sel
+    // f's grid has its tiers' heading over the rows, and its cursor on a box, drawn with it;
+    // a row being written has no box, so the cursor is the row's, as in every list.
+    // ponytail: the heading scrolls off with the rows in a box too short for them all; pin
+    // it if a dozen tasks of your own on a short terminal turn out to be a thing.
+    let grid = a.input.kind == .Fav
+    let top: u64 = if grid { 1 } else { 0 }
+    // What f's grid says of the cursor's box stays under the rows of a box too short for all.
+    let tail = lines.len() - rows - top
+    let pin = if grid { Lines { from: lines.len() - tail, to: lines.len() } } else { Lines {} }
+    let rows_in = r.h.saturating_sub(2)
+    let kept = pinned(lines.len(), rows_in, pin)
+    let shown = rows_in - kept
+    // At the last entry every line to the end, so what is below them shows too, unless that
+    // would scroll the cursor's line off. And at an entry being written, whose error that
+    // line has.
+    // ponytail: an entry more than a box's height from the end keeps it out of view; the
+    // error on the line under the entry if it bites.
+    let from = if sel + 1 >= rows || a.input.list.editing { (lines.len() - kept).saturating_sub(shown) } else { a.input.list.top }
+    let o = b.overlay(within, title, lines, list_top(from, sel + top, shown), top, if kept > 0 { 0 } else { tail }, pin)
+    let scroll = o.at.top
+    a.input.list.top = scroll
+    let out: Option<At> = .None
+    a.written_at = .None
+    // Its search on its box's top line after its title, the text cursor in it while typed.
+    if a.input.list.typing || !a.input.list.query.is_empty() {
+        if border_search(mut b, r, title, a.input.list.query, a.input.list.typing, a.input.list.cur) is .Some(s) {
+            a.written_at = .Some(s.at)
+            out = s.cursor
+        }
+    }
+    let bottom = r.y + r.h - 1
+    // On the bottom border, as a dropdown says it, so it shows however the list scrolls.
+    if a.input.no_match() { let _ = b.put(r.x + 2, bottom, " no match ", r.w / 2, fg(MUTED)) }
+    if rows == 0 { return out }
+    // The cursor fills the row between the box's borders, as in the table, and every entry of
+    // the range `v` started, those in view.
+    let y = std.num.min((r.y + 1 + sel + top).saturating_sub(scroll), bottom)
+    if !grid || a.input.list.editing { b.cursor_ends(r.x, r.x + r.w - 1, y) }
+    for i in 0..rows {
+        let at = r.y + 1 + i + top
+        if i != sel && a.input.list.in_range(i) && at > r.y + scroll && at - scroll < bottom { b.cursor_ends(r.x, r.x + r.w - 1, at - scroll) }
+    }
+    // An entry being written has the text cursor where `edit_line` puts it.
+    if a.input.list.editing {
+        let e = edit_line(a.input.edit, raw(edit_prefix(a.input.edit)), Style {}, edit_room(within.w), 0)
+        out = .Some(At { x: std.num.min(r.x + 2 + e.x, (r.x + r.w).saturating_sub(2)), y })
+    }
+    b.vbar(r.x + r.w - 1, o.text.y, o.at, .Some(sel + top))
+    out
+}
+
+/// The text cursor a panel has: `told` when it has one to say, none of it `at` when it is hidden,
+/// the line being scrolled off.
+@derive(Copy)
+struct Told { told: bool = false, at: Option<At> = .None }
+
+/// The open panel's box over the table in `body`, and the text cursor recommend has on a cap
+/// being written, or details on the note. `beneath` when help is over it.
+fn panel(mut b: Buf, body: modelcmp.app.Rect, mut a: modelcmp.app.App, beneath: bool) -> Told {
+    a.spots.clear()
+    a.box = .None
+    if a.panel == .Table { return Told {} }
+    let room = b.w.saturating_sub(4)
+    let rows = body.h.saturating_sub(2)
+    let p = Page {}
+    if a.panel == .Help {
+        p = help(a)
+        // The cursor's row in view, and at the first and the last row the lines above and under it.
+        let k = std.num.min(a.help_sel, p.stops.len() - 1)
+        a.scroll = if a.help_sel == 0 { 0 } else if a.help_sel + 1 == p.stops.len() { p.lines.len().saturating_sub(rows) } else { list_top(a.scroll, p.stops[k], rows) }
+        p.hit_line = .Some(p.stops[k])
+    } else if a.panel == .Recommend { p = recommend(a, room) }
+    else if a.panel == .Issues { p = issues(mut a, room) }
+    else if a.panel == .Compare { p = if a.marked_shown < 2 { too_few(mut a) } else { compare(mut a, room, body) } }
+    else {
+        let .Some(i) = a.current() else { return Told {} }
+        p = detail(mut a, i, body)
+    }
+    let r = overlay_rect(body, p.title, p.lines)
+    a.box = .Some(r)
+    let kept = pinned(p.lines.len(), rows, p.pin)
+    if a.panel == .Recommend { keep_block(mut a, p, rows, kept) }
+    let o = b.overlay(body, p.title, p.lines, a.scroll, 0, 0, p.pin)
+    a.scroll = o.at.top
+    let text = o.text
+    let out = Told {}
+    // Its search on its box's top line after its title, the text cursor in it while typed.
+    // Under help the panel's own, which help's typing is not.
+    let typing = a.input.mode == .Search && !beneath
+    let search: Option<Searched> = .None
+    if typing || !a.overlay_query.is_empty() { search = border_search(mut b, r, p.title, a.overlay_query, typing, a.input.cur) }
+    if !beneath {
+        a.written_at = .None
+        if search is .Some(s) {
+            a.written_at = .Some(s.at)
+            if s.cursor.is_some() { out = Told { told: true, at: s.cursor } }
+        }
+    }
+    let right = r.x + r.w - 1
+    // Compare's columns, on the bottom border left of where the lines are.
+    if p.across is .Some(x) {
+        let foot = if o.at.n > o.at.shown { position(o.at.top, o.at.shown, o.at.n).len() } else { 0 }
+        b.hbar(r.y + r.h - 1, text.x, (text.x + text.w).saturating_sub(foot), x, .Some(a.compare_col), x.shown)
+    }
+    if p.text_at is .Some(t) {
+        // A line pinned under the list is drawn after the lines shown.
+        let y: Option<u64> = .None
+        if kept > 0 && t.y >= p.pin.from && t.y < p.pin.to { y = .Some(text.h - kept + t.y - p.pin.from) } else if t.y >= a.scroll && t.y - a.scroll < text.h { y = .Some(t.y - a.scroll) }
+        if y is .Some(k) { out = Told { told: true, at: .Some(At { x: std.num.min(text.x + t.x, (text.x + text.w).saturating_sub(1)), y: text.y + k }) } } else { out = Told { told: a.panel != .Detail } }
+        // The note's line in details, where a click leaves it be. One out of view leaves the
+        // note to the status bar, with its cursor.
+        if a.panel == .Detail { a.written_at = if y is .Some(k) { .Some(modelcmp.app.Rect { x: text.x, y: text.y + k, w: text.w, h: 1 }) } else { .None } }
+    }
+    // The cursor fills the line between the box's borders, as in a list.
+    if p.hit_line is .Some(l) {
+        if l >= a.scroll && l - a.scroll < text.h {
+            b.cursor_ends(r.x, right, text.y + l - a.scroll)
+            // The keys and compare have a cursor a click on the bar moves. A search's match in
+            // details or the issues is none: the bar there moves the view.
+            b.vbar_on(right, text.y, o.at, if a.panel == .Help || a.panel == .Compare { p.hit_line } else { .None }, p.stops)
+        }
+    }
+    // Where each spot landed on screen, scrolled and cut to the box, for a click to find it.
+    let end = a.scroll + text.h.saturating_sub(kept)
+    for z in p.zones {
+        let y0 = std.num.max(z.from, a.scroll)
+        let y1 = std.num.min(z.to, end)
+        let x1 = std.num.min(z.x1, text.w)
+        if y0 < y1 && z.x0 < x1 { a.spots.push(modelcmp.app.Spot { at: modelcmp.app.Rect { x: text.x + z.x0, y: text.y + y0 - a.scroll, w: x1 - z.x0, h: y1 - y0 }, stop: z.at }) }
+    }
+    out
+}
+
+/// Keeps the cursor's line of recommend in view, over the lines pinned under the list. A box too
+/// short to pin them scrolls them with the rest, and then keeps the line being
+/// written in view.
+fn keep_block(mut a: modelcmp.app.App, p: Page, rows: u64, kept: u64) {
+    let .Some(block) = p.block else { return }
+    if p.text_at is .Some(t) { if kept == 0 && t.y >= p.pin.from && t.y < p.pin.to { block = Lines { from: t.y, to: t.y + 1 } } }
+    let shown = rows - kept
+    let len = p.lines.len() - kept
+    // No cursor goes to the lines above the first row and under the last: they
+    // show with it, where they fit.
+    let start = if a.task_cur == 0 && block.to <= shown { 0 } else { block.from }
+    let end = if a.on_new_task() && len.saturating_sub(block.from) <= shown { len } else { block.to }
+    a.scroll = std.num.clamp(a.scroll, std.num.min(end.saturating_sub(shown), start), start)
+}
+
+// ---------- clicks ----------
+
+/// What the pointer did, in the terminal's cells. `down` is a press, `left` or the right button.
+@derive(Copy, Eq)
+pub enum Did { Down, Drag, Up, Other, WheelUp, WheelDown, WheelLeft, WheelRight }
+@derive(Copy)
+pub struct Pointer { did: Did, right: bool = false, x: u64 = 0, y: u64 = 0, ctrl: bool = false, shift: bool = false, held: bool = false }
+
+/// How many columns compare shows: what a click on its `◀` `▶` moves, so the view moves by a
+/// screen. One model in recommend.
+fn across(a: modelcmp.app.App) -> i64 { if a.panel == .Compare { std.num.max(a.compare_shown, 1).to_i64() } else { 1 } }
+
+/// What a mouse event lands on, with the same geometry `draw` uses: the frame's inner area
+/// holds the header and then the rows from `App.offset`.
+pub fn hit(a: modelcmp.app.App, w: u64, h: u64, m: Pointer) -> Option<modelcmp.app.Mouse> {
+    match m.did {
+        // Shift, alt or ctrl+wheel goes sideways, for terminals and mice that send no sideways
+        // wheel. Any of the three, as most terminals keep one for themselves (often shift).
+        .WheelDown => return .Some(if m.held { .Cols(1) } else { .Scroll(3) }),
+        .WheelUp => return .Some(if m.held { .Cols(-1) } else { .Scroll(-3) }),
+        .WheelRight => return .Some(.Cols(1)),
+        .WheelLeft => return .Some(.Cols(-1)),
+        .Down => {},
+        .Drag => { if m.right { return .None } },
+        _ => return .None,
+    }
+    // Selection works as in a file manager: a click replaces, shift extends, ctrl adds one.
+    let mark = m.did == .Down && m.right
+    let extend = m.did == .Drag || m.shift
+    let plain = m.did == .Down && !m.right && !m.ctrl && !extend
+    if h < 4 || w < 4 { return .None }
+    // A click on the note or the filter being written keeps it, where one anywhere else leaves
+    // it as esc does.
+    if note_in_place(a) || filter_in_place(a) { if a.written_at is .Some(r) { if r.has(m.x, m.y) { return .None } } }
+    if question(a) is .Some(q) { return hit_question(a, q, w, h, m, plain) }
+    // Under the tabs' two lines, the frame's top border and the filters' lines under it.
+    let inner = modelcmp.app.Rect { x: 1, y: 3 + a.filter_lines, w: w - 2, h: h.saturating_sub(5 + a.filter_lines) }
+    let l = layout(a, inner.w)
+    let more = hit_bar(a, l, m, plain)
+    // A tab on the first two lines, or the edge left of it, over recommend too.
+    let on_tabs = m.y <= 1 && !mark && !m.ctrl && !extend
+    let tab: Option<modelcmp.app.Mouse> = .None
+    if on_tabs && m.x >= 1 {
+        let ends = tab_ends(a)
+        for i in 0..ends.len() { if m.x < ends[i] { tab = .Some(.Tab(i)); break } }
+    }
+    // A filter's × and the space either side of it drop it alone, as `c` drops them all, once
+    // what is open or typed is left as a click anywhere else leaves it (`App.mouse`).
+    let unfilter: Option<modelcmp.app.Mouse> = .None
+    if plain { for u in a.unfilter_at { if unfilter.is_none() && u.at.has(m.x, m.y) && m.x + 3 >= u.at.x + u.at.w { unfilter = .Some(.Unfilter { f: u.f, x: m.x }) } } }
+    if list_box(a, inner, l, w, h) is .Some(open) { return hit_list(a, open, w, h, m, plain, extend, more, unfilter, tab) }
+    // Not while something is typed or a key is waited for, which would take the key as text.
+    let covered = a.box is .Some(r) && r.has(m.x, m.y)
+    if plain && a.input.mode == .None && !covered && more.is_none() {
+        // The frame's ⚠ opens the issues, as `!` does, with a panel open too, unless it is under it.
+        if a.issues_at is .Some(r) { if m.y == h - 2 && r.has(m.x, r.y) { return .Some(.Press(.Char('!'))) } }
+        // The version opens modelcmp's GitHub page, as `O` does, or upgrades to the newer one
+        // it names, as `U` does. Not under a panel drawn over it.
+        if version_at(a, w, h) is .Some(r) { if r.has(m.x, m.y) { return .Some(.Press(.Char(if a.update().is_empty() { 'O' } else { 'U' }))) } }
+    }
+    if unfilter.is_some() { return unfilter }
+    // A click outside the open panel closes it, as one outside a list does, unless it is on a
+    // hint or a tab.
+    let close: Option<modelcmp.app.Mouse> = if !extend && a.box.is_some() && !covered { .Some(.Close) } else { .None }
+    // A hint in the status bar presses its key. Where a prompt is typed, the bar is the prompt's,
+    // which a click elsewhere on it leaves be.
+    if m.y == h - 1 {
+        if !mark && !extend { if hint_at(a, w, m.x) is .Some(k) { return .Some(k) } }
+        return if prompt(a).is_none() { close } else { .None }
+    }
+    if on_tabs { return if tab.is_some() { tab } else { close } }
+    if close.is_some() { return close }
+    if more.is_some() { return more }
+    if a.panel == .Compare || a.panel == .Recommend || a.panel == .Help {
+        // In compare, recommend and the keys a click is on what is drawn under it (`App.spots`): a
+        // plain one opens it on a double click (`Clicks.double`), a right one selects it, as in the
+        // table, and a ctrl or shift one, with no highlight there to add to, moves to it. Elsewhere
+        // it still clears the status, as a click does in the table.
+        for s in a.spots {
+            if !s.at.has(m.x, m.y) { continue }
+            // A filter's × on recommend's `from` line drops it, once on a double click as the table's.
+            if s.stop is .Unfilter(f) { return if plain { .Some(.Unfilter { f, x: m.x }) } else { .None } }
+            return .Some(if mark { .MarkModel(s.stop) } else if extend || m.ctrl { .Model(s.stop) } else { .Open(s.stop) })
+        }
+        return .Some(.Outside)
+    }
+    hit_table(a, inner, l, m, mark, extend)
+}
+
+/// A question takes a click on the key that confirms it, in the status bar or on "q confirms"
+/// in its box, and any other click cancels it, as any other key does.
+fn hit_question(a: modelcmp.app.App, q: Question, w: u64, h: u64, m: Pointer, plain: bool) -> Option<modelcmp.app.Mouse> {
+    let key = asked_key(a, q.hint)
+    let r = overlay_rect(modelcmp.app.Rect { x: 0, y: 2, w, h: h - 3 }, q.title, [ask_line(key)])
+    let on_box = r.h > 2 && m.y == r.y + 1 && m.x >= r.x + 2 && m.x < r.x + 2 + width("$key$CONFIRMS")
+    let x = asked_spot(a, w, q.hint)
+    let on_bar = m.y == h - 1 && m.x >= x && m.x < x + width(q.hint)
+    if !plain || !(on_box || on_bar) { return .Some(.Outside) }
+    if hint_key(q.hint) is .Some(c) { .Some(.Press(c)) } else { .None }
+}
+
+/// What a click on a scroll bar does. A drag goes along a bar's track, and not over one behind
+/// the open panel.
+fn hit_bar(a: modelcmp.app.App, l: Layout, m: Pointer, plain: bool) -> Option<modelcmp.app.Mouse> {
+    let drag = m.did == .Drag && !(a.box is .Some(r) && !r.has(m.x, m.y))
+    for x in a.more {
+        if x.x != m.x || x.y != m.y { continue }
+        if x.act is .Scroll(d) { if plain { return .Some(.Page(d * std.num.max(a.page, 1).to_i64())) } else { continue } }
+        if x.act is .Cols(d) {
+            if !plain { continue }
+            if a.panel != .Table { return .Some(.Across(d * across(a))) }
+            // The table pages: `▶` to the first column cut off, which then starts the view, `◀` to
+            // the one before the view, which then ends it, `hscroll` 0 letting `layout` bring in
+            // all it can.
+            if d > 0 { return .Some(if l.next is .Some(c) { .ToCol { scroll: c - 1, col: c } } else { .Cols(d) }) }
+            let c = l.first
+            while c > 0 && a.hidden(c) { c -= 1 }
+            return .Some(if c > 0 { .ToCol { scroll: 0, col: c } } else { .Cols(d) })
+        }
+        if plain || drag { return .Some(x.act) }
+    }
+    .None
+}
+
+/// The box of the open list, its first entry in view, how many it has, and the lines kept under them.
+@derive(Copy)
+struct Open { at: modelcmp.app.Rect, top: u64, len: u64, under: u64 }
+
+fn list_box(a: modelcmp.app.App, inner: modelcmp.app.Rect, l: Layout, w: u64, h: u64) -> Option<Open> {
+    let len = a.input.items.len()
+    // Scrolled as last drawn.
+    if a.input.mode == .Menu { return if menu_box(inner, menu_x(inner, l, a.input.col), a) is .Some(m) { .Some(Open { at: m.at, top: a.input.list.top, len, under: 0 }) } else { .None } }
+    if a.input.mode != .Choose { return .None }
+    let lines = chooser(a, w)
+    let r = overlay_rect(chooser_area(w, h), a.input.title, lines)
+    // The lines f's grid keeps under its rows (`choice_box`) are nothing to click.
+    let grid = a.input.kind == .Fav
+    let pin = if grid { Lines { from: len + 1, to: lines.len() } } else { Lines {} }
+    .Some(Open { at: r, top: a.input.list.top, len, under: pinned(lines.len(), r.h.saturating_sub(2), pin) })
+}
+
+/// An open list first: a click on an entry acts on it, on its frame nothing, and any click
+/// outside closes it, one on a × dropping its filter too.
+fn hit_list(a: modelcmp.app.App, o: Open, w: u64, h: u64, m: Pointer, plain: bool, extend: bool, more: Option<modelcmp.app.Mouse>, unfilter: Option<modelcmp.app.Mouse>, tab: Option<modelcmp.app.Mouse>) -> Option<modelcmp.app.Mouse> {
+    let r = o.at
+    let within = r.has(m.x, m.y)
+    if extend { return if within { more } else { .None } }
+    // A key in the status bar presses it, as the table's hints do.
+    if plain && m.y == h - 1 { if hint_at(a, w, m.x) is .Some(k) { return .Some(k) } }
+    if !within {
+        if unfilter.is_some() { return unfilter }
+        // A tab over the theme list, one itself, leaves it for that tab.
+        return if tab.is_some() && a.input.mode == .Choose && a.input.kind == .Theme { tab } else { .Some(.Outside) }
+    }
+    let inside = m.x > r.x && m.x + 1 < r.x + r.w && m.y > r.y && m.y + 1 < r.y + r.h
+    if !inside { return more }
+    if m.y + o.under >= r.y + r.h - 1 { return .None }
+    let k = o.top + m.y - r.y - 1
+    if a.choosing_favs() {
+        // f's grid: a box is ticked, the name moves the cursor to its row, and the tiers' heading
+        // and what follows the boxes are nothing to click.
+        if k == 0 || k > o.len { return .None }
+        let row = k - 1
+        if a.input.items[row].effect is .NewTask(_) { return .Some(.Item(row)) }
+        let x = m.x.saturating_sub(r.x + 2)
+        let from = fav_name_w(a.input.items, edit_room(w)) + 2
+        if x < from { return .Some(.Row(row)) }
+        let col = (x - from) / BOX_W
+        return if col < modelcmp.app.BOXES { .Some(.Tick { row, col }) } else { .None }
+    }
+    if k >= o.len { return .None }
+    // The ✗ after the ✓, on an entry of Dev, Price or Via that has one, leaves it out.
+    let ex = a.input.mode == .Menu && k > 0 && leaves_out(a.input.col) && m.x >= r.x + 4 && m.x < r.x + 6
+    .Some(if ex { .Exclude(k) } else { .Item(k) })
+}
+
+fn hit_table(a: modelcmp.app.App, inner: modelcmp.app.Rect, l: Layout, m: Pointer, mark: bool, extend: bool) -> Option<modelcmp.app.Mouse> {
+    let top = head(a)
+    let bottom = inner.y + inner.h
+    // A drag past the table's edges still extends the range to its nearest row; a shift click
+    // there is on no row.
+    if extend {
+        if inner.h <= top || !(m.did == .Drag || (m.y >= inner.y + top && m.y < bottom)) { return .None }
+        return .Some(.Extend(a.offset + std.num.clamp(m.y, inner.y + top, bottom - 1) - inner.y - top))
+    }
+    if !inner.has(m.x, m.y) { return .None }
+    // The rule under the header, and the line `head` counts.
+    if m.y > inner.y && m.y < inner.y + top { return .None }
+    let num_w = l.name_x - 7
+    let x = m.x - inner.x
+    if m.y > inner.y {
+        let row = a.offset + m.y - inner.y - top
+        if mark { return .Some(.Mark(row)) }
+        // The checkbox right of the row number toggles the mark, the ☆ after it picks the
+        // tasks, and the ✗ box after that excludes the model.
+        if x > num_w && x < num_w + 7 { return .Some(if x < num_w + 3 { .Box(row) } else if x < num_w + 5 { .Star(row) } else { .Exclude(row) }) }
+        if m.ctrl { return .Some(.Pick(row)) }
+        // A cell opens what it shows, on a double click (`Clicks.double`): Via the harness under
+        // the pointer, and Notes the note to write.
+        let .Some(p) = col_at(l, x) else { return .Some(.Row(row)) }
+        if p.col != modelcmp.cols.VIA { return .Some(.Cell { row, col: p.col }) }
+        return .Some(if harness_at(a, row, x - p.x) is .Some(j) { .Harness { row, j } } else { .At { row, col: p.col } })
+    }
+    // The # header goes to the first row, as `gg` does; the mark columns have no header.
+    if x < l.name_x { return if x <= num_w { .Some(.Top) } else { .None } }
+    let .Some(p) = col_at(l, x) else { return .None }
+    // The ▾ ends a left-aligned text header ("Dev▼ ▾") and is the last cell of a numeric one.
+    let arrow = if p.col == 1 || p.col == modelcmp.cols.VIA { p.x + 4 + (if a.sort_col == p.col { 1 } else { 0 }) } else { p.x + p.w - 1 }
+    .Some(if a.menu(p.col) && x >= arrow { .Menu(p.col) } else { .Header(p.col) })
+}
+
+/// The column `x` is on, from the model name on.
+fn col_at(l: Layout, x: u64) -> Option<Place> {
+    let dev_x = l.name_x + l.name_w + GAP
+    if x >= l.name_x && x < dev_x { return l.place(0) }
+    for c in 1..modelcmp.cols.NCOLS { if l.place(c) is .Some(p) { if x >= p.x && x < p.x + p.w { return .Some(p) } } }
+    .None
+}
+
+/// Which of row `n`'s harnesses is `x` cells into its Via, as `draw` lays it out: the short
+/// names, a space between.
+fn harness_at(a: modelcmp.app.App, n: u64, x: u64) -> Option<u64> {
+    if n >= a.rows.len() || !a.accessible(a.rows[n]) { return .None }
+    let via = a.v.data.models[a.rows[n]].via
+    let start: u64 = 0
+    for j in 0..via.len() {
+        let w = modelcmp.view.short(via[j]).len()
+        if x >= start && x < start + w { return .Some(j) }
+        start += w + 1
+    }
+    .None
+}
+
+/// What the last presses were, for a drag and a double click to go by.
+pub struct Clicks {
+    /// The last press on a cell, which a second one makes a double click, and when.
+    last: Option<modelcmp.app.Mouse> = .None
+    at: u64 = 0
+    /// The screen row of the last press on a table row, until the pointer leaves it.
+    press: Option<u64> = .None
+    /// A press on a scroll bar, which is on no row, and the one it is on: its column if the
+    /// rows' (`down`), its line if the columns'.
+    bar: bool = false
+    down: bool = false
+    x: u64 = 0
+    y: u64 = 0
+}
+
+/// A key pressed since the last click: the next one is no second of a double click.
+pub fn Clicks.forget(mut c: Clicks) { c.last = .None }
+
+/// Whether the last press was on a scroll bar.
+pub fn Clicks.on_bar(c: Clicks) -> bool { c.bar }
+
+/// Notes where a press landed: on a bar, a drag then goes along it.
+pub fn Clicks.grab(mut c: Clicks, m: Pointer, on_: Option<modelcmp.app.Mouse>) {
+    c.bar = false
+    if on_ is .Some(x) {
+        c.down = x is .Page(_)
+        c.bar = c.down || x is .Across(_)
+    }
+    c.x = m.x
+    c.y = m.y
+}
+
+/// A drag that began on a scroll bar, as if the pointer were still on it: on its column or line,
+/// and no further than its track's ends in `more`. So a drag that strays off the bar, or past an
+/// end of it, still moves it, as in an editor.
+pub fn Clicks.along(c: Clicks, more: Vec<modelcmp.app.More>, m: Pointer) -> Pointer {
+    let lo = std.u64.MAX
+    let hi: u64 = 0
+    for x in more {
+        let at: Option<u64> = .None
+        if c.down { if x.act is .Page(_) { if x.x == c.x { at = .Some(x.y) } } } else if x.act is .Across(_) { if x.y == c.y { at = .Some(x.x) } }
+        if at is .Some(k) {
+            lo = std.num.min(lo, k)
+            hi = std.num.max(hi, k)
+        }
+    }
+    let out = m
+    if lo > hi { return out }
+    out.x = if c.down { c.x } else { std.num.clamp(m.x, lo, hi) }
+    out.y = if c.down { std.num.clamp(m.y, lo, hi) } else { c.y }
+    out
+}
+
+/// `on_`, what the mouse event `m` landed on, unless it is a drag that selects nothing: one not
+/// begun on a table row, as off a header, or still on the row it began on, where a click that
+/// slips a cell sideways is a click. From where the pointer leaves that row the drag extends to
+/// any row, that one too.
+pub fn Clicks.dragged(mut c: Clicks, m: Pointer, on_: Option<modelcmp.app.Mouse>) -> Option<modelcmp.app.Mouse> {
+    if m.did == .Down {
+        c.press = .None
+        if on_ is .Some(x) { if x is .Row(_) || x is .At { .. } || x is .Cell { .. } || x is .Harness { .. } || x is .Pick(_) || x is .Extend(_) { c.press = .Some(m.y) } }
+        return on_
+    }
+    if m.did != .Drag { return on_ }
+    // A drag begun on a scroll bar goes along it and selects nothing, and no other does.
+    let bar = false
+    if on_ is .Some(x) { bar = x is .Page(_) || x is .Across(_) }
+    if c.bar || bar { return if c.bar && bar { on_ } else { .None } }
+    let .Some(row) = c.press else { return .None }
+    if row == m.y { return .None }
+    c.press = .Some(std.u64.MAX)
+    on_
+}
+
+/// How far apart the two presses of a double click may be, in nanoseconds.
+const DOUBLE_CLICK: u64 = 400_000_000
+
+/// What one press opens in recommend, a dropdown or a cap or task being written, is under the
+/// second press of a double click, which would close it: that press is none, as a hint's.
+fn opens(m: modelcmp.app.Mouse) -> bool {
+    if m is .Open(s) { return s is .Menu { .. } || s is .Cap { .. } || s is .About(_) || s is .Harness { .. } || s == .Preferred }
+    false
+}
+
+/// A cell opens on a double click, two presses on it within `DOUBLE_CLICK`: a single press,
+/// the first of the two included, is a click on its row.
+pub fn Clicks.double(mut c: Clicks, m: modelcmp.app.Mouse, now: u64) -> Option<modelcmp.app.Mouse> {
+    let soon = c.last.is_some() && now.saturating_sub(c.at) < DOUBLE_CLICK
+    if soon { if c.last is .Some(was) { if opens(was) {
+        c.last = .None
+        return .None
+    } } }
+    let single = m
+    let hint = false
+    match m {
+        .Cell { row, col } => single = .At { row, col },
+        .Harness { row, j } => single = .At { row, col: modelcmp.cols.VIA },
+        .Open(s) => single = .Model(s),
+        // A key's hint presses once on a double click: the first press puts a question's confirm
+        // or `K`'s `esc` under the second, which a click out of habit must not press. A filter's
+        // × too, on the same cell, where another × may be by then.
+        .Press(_) => hint = true,
+        .Unfilter { f, x } => hint = true,
+        _ => {
+            c.last = .None
+            return .Some(m)
+        },
+    }
+    let again = false
+    if soon { if c.last is .Some(was) {
+        again = if !hint { was == m } else if m is .Unfilter { f, x } { if was is .Unfilter { f: g, x: y } { x == y } else { false } } else { was is .Press(_) }
+    } }
+    c.last = if again { .None } else { .Some(m) }
+    c.at = now
+    if hint { return if again { .None } else { .Some(m) } }
+    .Some(if again { m } else { single })
+}

@@ -1,0 +1,938 @@
+/// models.dev's offers as models: which offers are one model, and what each model is.
+namespace modelcmp.merge
+
+/// Prefixes that name a vendor or reseller only in model names, not as a provider or an id's
+/// namespace: "au.anthropic...", "coding-glm-5.1", "Dola Seed", "Doubao Seed".
+const NAME_ORGS: [str; 4] = ["au", "coding", "dola", "doubao"]
+
+/// The context an agent's long conversation is priced at: a tier that starts by then applies.
+/// Most start past 200k tokens, which few sessions reach, and stay out.
+// ponytail: one size for every session, and a one-off prompt (`%` off) is priced at it too;
+// the tiers kept on the offer and picked when it is priced, if that bites.
+const AGENT_CONTEXT: f64 = 100000.0
+
+/// `n` more votes for `name`.
+fn vote(mut v: std.Map<str, u64>, name: str, n: u64) { v.insert(name.clone(), (v.get_cloned(name) ?? 0) + n) }
+
+/// The entry with more votes than any other: none on a tie for the most.
+fn winner(v: std.Map<str, u64>) -> Option<str> {
+    let best: Option<str> = .None
+    let most: u64 = 0
+    v.for_each({ name, n =>
+        if n > most {
+            most = n
+            best = .Some(name.clone())
+        } else if n == most {
+            best = .None
+        }
+    })
+    best
+}
+
+// ---------- models.dev ----------
+
+/// What models.dev says a model costs at a provider, in $ per 1M tokens.
+@derive(Copy, Eq)
+struct Price { input: f64, output: f64, cache_read: Option<f64> }
+
+/// A model as one provider offers it.
+struct Entry {
+    provider: str
+    provider_name: str
+    /// Its key in the provider's list, and the id it is sold as.
+    listed: str
+    id: str
+    name: str
+    tool_call: bool
+    reasoning: bool
+    open_weights: bool
+    vision: bool
+    release: str
+    knowledge: str
+    context: u64
+    max_output: u64
+    price: Option<Price>
+    /// The model's page on models.dev, "zhipuai/glm-5.3", whichever provider offers it.
+    page: str
+}
+
+fn wrong(key: str) -> modelcmp.epoch.Problem { modelcmp.epoch.Problem { why: "models.dev: '$key' is not what it was" } }
+
+// A field that is not there is empty, and one of another type fails the refresh.
+fn text(v: std.json.Value, key: str) -> str fails { modelcmp.epoch.Problem } {
+    let .Some(x) = v.get_view(key) else { return "" }
+    let .Some(s) = x.as_str() else { fail wrong(key) }
+    s
+}
+
+fn flag(v: std.json.Value, key: str) -> bool fails { modelcmp.epoch.Problem } {
+    let .Some(x) = v.get_view(key) else { return false }
+    let .Some(b) = x.as_bool() else { fail wrong(key) }
+    b
+}
+
+fn count(v: std.json.Value, key: str) -> u64 fails { modelcmp.epoch.Problem } {
+    let .Some(x) = v.get_view(key) else { return 0 }
+    let .Some(n) = x.as_u64() else { fail wrong(key) }
+    n
+}
+
+/// A price, none when it is not there or null.
+fn price(v: std.json.Value, key: str) -> Option<f64> fails { modelcmp.epoch.Problem } {
+    let .Some(x) = v.get_view(key) else { return .None }
+    if x.is_null() { return .None }
+    let .Some(n) = x.as_f64() else { fail wrong(key) }
+    .Some(n)
+}
+
+fn texts(v: std.json.Value, key: str) -> Vec<str> fails { modelcmp.epoch.Problem } {
+    let out: Vec<str> = []
+    let .Some(x) = v.get_view(key) else { return out }
+    if !x.is_array() { fail wrong(key) }
+    for i in 0..x.len() {
+        let .Some(e) = x.at_view(i) else { fail wrong(key) }
+        let .Some(s) = e.as_str() else { fail wrong(key) }
+        out.push(s)
+    }
+    out
+}
+
+/// An object's keys and where their values are, in the order of the keys: two refreshes of the
+/// same data must merge the same way.
+struct Field { key: str, at: u64 }
+
+fn ordered(keys: buf<str>) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for i in 0..keys.len() { out.push(Field { key: keys[i].clone(), at: i }) }
+    out.sort_by({ a, b => a.key.cmp(b.key) })
+    out
+}
+
+/// The prices from a context size on: "over 32k tokens, twice as much". One it does not list
+/// stays as it was.
+struct Tier {
+    input: Option<f64>
+    output: Option<f64>
+    reasoning: Option<f64>
+    cache_read: Option<f64>
+    kind: str
+    size: f64
+}
+
+/// A model's tiers, or none when they come in another shape: they only adjust a price, and must
+/// not fail the whole reply.
+fn tiers(cost: std.json.Value) -> Vec<Tier> { read_tiers(cost) ?? [] }
+
+fn read_tiers(cost: std.json.Value) -> Vec<Tier> fails { modelcmp.epoch.Problem } {
+    let out: Vec<Tier> = []
+    let .Some(list) = cost.get_view("tiers") else { return out }
+    if !list.is_array() { fail wrong("tiers") }
+    for i in 0..list.len() {
+        let .Some(t) = list.at_view(i) else { continue }
+        if !t.is_object() { fail wrong("tiers") }
+        let kind = ""
+        let size = 0.0
+        if t.get_view("tier") is .Some(at) {
+            if !at.is_object() { fail wrong("tier") }
+            kind = text(at, "type")?
+            size = price(at, "size")? ?? 0.0
+        }
+        out.push(Tier {
+            input: price(t, "input")?,
+            output: price(t, "output")?,
+            reasoning: price(t, "reasoning")?,
+            cache_read: price(t, "cache_read")?,
+            kind,
+            size,
+        })
+    }
+    out
+}
+
+/// The prices at `AGENT_CONTEXT`: of the last tier it reaches, else the first prices. A tier
+/// never costs less, so one priced below them is none. Its cache price is its own: without one
+/// the cache costs as input, not the first prices' cache, unless the input's price stays too.
+/// The output is at the reasoning price where that is higher, as an agent runs the model
+/// thinking: Alibaba bills all of such a reply at it. A lower one, Perplexity's for the thinking
+/// apart from the answer, or a 0 placeholder, is none.
+fn agent_price(cost: std.json.Value) -> Price fails { modelcmp.epoch.Problem } {
+    let input = price(cost, "input")? ?? 0.0
+    let said = price(cost, "output")? ?? 0.0
+    let thinking = price(cost, "reasoning")?
+    let cache_read = price(cost, "cache_read")?
+    let output = said.max(thinking ?? 0.0)
+    let best = Price { input, output, cache_read }
+    let from_: Option<f64> = .None
+    for t in tiers(cost) {
+        let i = t.input ?? input
+        let o = (t.output ?? said).max(t.reasoning ?? thinking ?? 0.0)
+        if t.kind != "context" || t.size > AGENT_CONTEXT || i < input || o < output { continue }
+        if from_ is .Some(s) && t.size < s { continue }
+        from_ = .Some(t.size)
+        let cache: Option<f64> = if t.cache_read.is_some() { t.cache_read } else if t.input.is_none() { cache_read } else { .None }
+        best = Price { input: i, output: o, cache_read: cache }
+    }
+    best
+}
+
+fn has(xs: Vec<str>, x: str) -> bool { modelcmp.names.among(xs, x) }
+
+/// Every offer of a text model, in the order of the providers and their models.
+fn read(v: std.json.Value) -> Vec<Entry> fails { modelcmp.epoch.Problem } {
+    let out: Vec<Entry> = []
+    match v {
+        .Object { keys, values } => {
+            for p in ordered(keys) { read_provider(p.key, values[p.at], mut out)? }
+        }
+        _ => fail modelcmp.epoch.Problem { why: "models.dev: not a list of providers" },
+    }
+    out
+}
+
+fn read_provider(pid: str, v: std.json.Value, mut out: Vec<Entry>) fails { modelcmp.epoch.Problem } {
+    if !v.is_object() { fail wrong(pid) }
+    let provider_name = text(v, "name")?
+    let .Some(models) = v.get_view("models") else { return }
+    match models {
+        .Object { keys, values } => {
+            for m in ordered(keys) {
+                if read_model(pid, provider_name, m.key, values[m.at])? is .Some(e) { out.push(e) }
+            }
+        }
+        _ => fail wrong("models"),
+    }
+}
+
+fn read_model(pid: str, provider_name: str, mid: str, v: std.json.Value) -> Option<Entry> fails { modelcmp.epoch.Problem } {
+    if !v.is_object() { fail wrong(mid) }
+    let input: Vec<str> = []
+    let output: Vec<str> = []
+    if v.get_view("modalities") is .Some(m) {
+        if !m.is_object() { fail wrong("modalities") }
+        input = texts(m, "input")?
+        output = texts(m, "output")?
+    }
+    let context: u64 = 0
+    let max_output: u64 = 0
+    if v.get_view("limit") is .Some(l) {
+        if !l.is_object() { fail wrong("limit") }
+        context = count(l, "context")?
+        max_output = count(l, "output")?
+    }
+    let cost: Option<Price> = .None
+    if v.get_view("cost") is .Some(c) {
+        if !c.is_null() {
+            if !c.is_object() { fail wrong("cost") }
+            cost = .Some(agent_price(c)?)
+        }
+    }
+    let id = text(v, "id")?
+    let family = text(v, "family")?
+    let status = text(v, "status")?
+    let name = modelcmp.names.offer_name(mid, text(v, "name")?)
+    let e = Entry {
+        provider: pid.clone(),
+        provider_name: provider_name.clone(),
+        listed: mid.clone(),
+        id: if id.is_empty() { mid.clone() } else { id },
+        name: name.clone(),
+        tool_call: flag(v, "tool_call")?,
+        reasoning: flag(v, "reasoning")?,
+        open_weights: flag(v, "open_weights")?,
+        vision: has(input, "image"),
+        release: text(v, "release_date")?,
+        knowledge: text(v, "knowledge")?,
+        context,
+        max_output,
+        price: cost,
+        page: text(v, "canonical_model_id")?,
+    }
+    // Text generation models only: skip image/video/embedding endpoints, and retired ones, whose
+    // ids no longer work.
+    if !output.is_empty() && !has(output, "text") { return .None }
+    if status == "deprecated" { return .None }
+    // Nor routers, which pass each prompt to some model: models.dev's family says so, else
+    // the id ("trustedrouter/auto"). Not the name, which would hide a real "XRouter 7B": a
+    // router left in has no score, so only a favorite's place recommends it.
+    if family == "auto" || family == "model-router" || mid == "auto" || mid.ends_with("/auto") { return .None }
+    // ponytail: models.dev lists an embedding's output as text, so only its name tells.
+    let low = std.text.lower(name)
+    if low.contains("embed") || low.contains("rerank") || modelcmp.text.norm(name).is_empty() { return .None }
+    .Some(e)
+}
+
+// ---------- rows ----------
+
+struct Dated { provider: str, date: str }
+struct Limit { provider: str, context: u64, output: u64 }
+
+/// A row merged into another: its key and name, which a source may score the model under.
+pub struct Gone { key: str, name: str }
+
+/// A model while its offers are gathered, with what they vote for.
+struct Row {
+    m: modelcmp.model.Model
+    /// Developer votes, one per offer: resellers prefix ids with their own names
+    /// ("@cf/meta/...", "novita/..."), so the first offer alone is not to be trusted.
+    devs: std.Map<str, u64> = std.Map.new()
+    /// Each offer's release date: a reseller dates a model by its own listing (Kilo's "stealth"
+    /// previews, Azure's later launch), so the first or earliest is not it.
+    dates: Vec<Dated> = []
+    limits: Vec<Limit> = []
+    /// models.dev's page, one vote per offer that names one: a reseller's alias and a router's
+    /// many models are outvoted.
+    pages: std.Map<str, u64> = std.Map.new()
+    openrouter: Option<str> = .None
+    absorbed: Vec<Gone> = []
+    /// OpenRouter or Epoch had it before any row was merged.
+    known: bool = false
+    /// It was merged into another.
+    gone: bool = false
+}
+
+/// "openaigpt41" -> "gpt41" when "gpt41" exists: providers that prefix the vendor
+/// ("OpenAI: GPT-4.1", "Anthropic Claude Opus 4.7") fold into the plain entry. A stealth
+/// "Space Bunny Alpha" folds the same way into "Space Bunny" when a provider lists that.
+/// Only a prefix in `orgs` folds, so a fine-tune ("Shisa v2 Llama 3.3 70B", "GrayLine Qwen3
+/// 8B") keeps its own entry and prices. A name without a digit folds when another provider
+/// sells the same id by the plain name (`sold`): NanoGPT's "Elorian Glimpse" is `elorian/glimpse`,
+/// which OpenRouter calls "Glimpse". Ambient's "Ambient Large" is not Mistral's "Large".
+/// Nor does a name fold into one fewer offers give (`keys`, each name's count): "Mistral Medium
+/// 3.5" is the model's, and aimlapi's "Medium 3.5" goes into it (`merge_same_ids`), not it there.
+// ponytail: suffix must be ≥5 chars with a digit, or be sold by that name under the same
+// id (or follow a known vendor, for "o3"), a cheap guard against false merges.
+fn fold_vendor(key: str, id: str, sold: std.Set<str>, keys: std.Map<str, u64>, orgs: std.Set<str>) -> str {
+    let k = key.clone()
+    loop {
+        let to: Option<u64> = .None
+        let n = keys.get_cloned(k) ?? 0
+        for i in 2..k.len() {
+            let there = keys.get_cloned(k[i..]) ?? 0
+            if there == 0 || there < n { continue }
+            let named = k.len() - i >= 5 && modelcmp.names.has_digit(k[i..])
+            let said = named || sold.contains("${k[i..]}|$id")
+            if said && orgs.contains(k[..i]) || modelcmp.names.among(modelcmp.names.VENDORS, k[..i]) {
+                to = .Some(i)
+                break
+            }
+        }
+        let .Some(i) = to else { break }
+        k = k[i..].clone()
+    }
+    if k.ends_with("alpha") && keys.contains(k[..k.len() - 5]) { k[..k.len() - 5].clone() } else { k }
+}
+
+/// Moves row `k` into `to`: its offers, the features any of them has, and its votes.
+fn absorb(mut rows: Vec<Row>, k: u64, to: u64) {
+    if k == to || rows[k].gone || rows[to].gone { return }
+    let key = rows[k].m.key.clone()
+    let r = std.mem.replace(mut rows[k], Row { m: modelcmp.model.Model { key }, gone: true })
+    let was = Gone { key: r.m.key.clone(), name: r.m.name.clone() }
+    rows[to].m.tool_call = rows[to].m.tool_call || r.m.tool_call
+    rows[to].m.reasoning = rows[to].m.reasoning || r.m.reasoning
+    rows[to].m.open_weights = rows[to].m.open_weights || r.m.open_weights
+    rows[to].m.vision = rows[to].m.vision || r.m.vision
+    if rows[to].m.knowledge.is_empty() { rows[to].m.knowledge = r.m.knowledge.clone() }
+    if rows[to].openrouter.is_none() { rows[to].openrouter = r.openrouter.clone() }
+    for e in r.devs.entries() { vote(mut rows[to].devs, e.0, e.1) }
+    for e in r.pages.entries() { vote(mut rows[to].pages, e.0, e.1) }
+    rows[to].m.offers.append_cloned(r.m.offers)
+    rows[to].dates.append_cloned(r.dates)
+    rows[to].limits.append_cloned(r.limits)
+    // It takes what it absorbed along.
+    rows[to].absorbed.append_cloned(r.absorbed)
+    rows[to].absorbed.push(was)
+}
+
+/// The rows not merged away, by key.
+fn alive(rows: Vec<Row>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..rows.len() { if !rows[i].gone { out.push(i) } }
+    out.sort_by({ a, b => rows[a].m.key.cmp(rows[b].m.key) })
+    out
+}
+
+/// The id most of a model's offers go by, each without its vendor, and as its words when `spelled`:
+/// `grok-4.1-fast` and `grok-4-1-fast` are one. A clear winner only: a row of several ids, one
+/// offer each, has none.
+fn most_sold(m: modelcmp.model.Model, spelled: bool) -> Option<str> {
+    let counts: std.Map<str, u64> = std.Map.new()
+    for o in m.offers {
+        let id = modelcmp.names.slug(o.id)
+        vote(mut counts, if spelled { std.text.join(modelcmp.names.words(id), "-") } else { id }, 1)
+    }
+    winner(counts)
+}
+
+/// The id most of a row's offers go by, without its vendor. One without a digit is no model's.
+fn main_id(m: modelcmp.model.Model) -> Option<str> {
+    let .Some(id) = most_sold(m, false) else { return .None }
+    if modelcmp.names.has_digit(id) { .Some(id) } else { .None }
+}
+
+/// The names sorted, then the numbers as written, those side by side as one: "Grok 4.1 Fast"
+/// is not "Grok 4 Fast 1". A name without a digit is too generic, as an id without one.
+// ponytail: where a number sat among the names is lost; compare the positions too if two
+// models ever differ only by that.
+fn any_order(m: modelcmp.model.Model) -> Option<str> {
+    let w = modelcmp.names.words(m.name)
+    // A vendor before the name is no part of it: DigitalOcean's "Anthropic Claude 5.5
+    // Haiku" is "Claude Haiku 5.5". Not when only numbers follow, "Mistral 7B" being a name.
+    let start: u64 = 0
+    if !w.is_empty() && modelcmp.names.among(modelcmp.names.VENDORS, w[0]) {
+        for i in 1..w.len() { if !modelcmp.names.starts_digit(w[i]) { start = 1 } }
+    }
+    let k: Vec<str> = []
+    let nums: Vec<str> = []
+    let run = false
+    for i in start..w.len() {
+        if !modelcmp.names.starts_digit(w[i]) {
+            k.push(w[i].clone())
+            run = false
+        } else if run {
+            let last = nums.len() - 1
+            nums[last] = "${nums[last]}.${w[i]}"
+        } else {
+            nums.push(w[i].clone())
+            run = true
+        }
+    }
+    k.sort()
+    k.append_cloned(nums)
+    let out = std.text.join(k, "-")
+    if modelcmp.names.has_digit(out) { .Some(out) } else { .None }
+}
+
+/// Merges the rows `same` gives the same value into the first of them, the known ones first.
+fn merge_by(mut rows: Vec<Row>, same: modelcmp.model.Model -> Option<str>) {
+    let order: Vec<u64> = []
+    for known in [true, false] { for i in alive(rows) { if rows[i].known == known { order.push(i) } } }
+    let owner: std.Map<str, u64> = std.Map.new()
+    for i in order {
+        let .Some(main) = same(rows[i].m) else { continue }
+        if owner.get_cloned(main) is .Some(to) { absorb(mut rows, i, to) } else { owner.insert(main, i) }
+    }
+}
+
+/// Rows whose offers mostly use the same model id are one model under several names:
+/// Cloudflare's "Granite 4.0 H Micro" and OpenRouter's "granite-4.0-micro" are both
+/// `granite-4.0-h-micro`. Only each row's most common id counts, as providers mislabel models
+/// (Vercel calls `gpt-5.2-pro` "GPT 5.2") and one such offer must not merge two models.
+/// The row OpenRouter or Epoch knows absorbs the others, else the first by key.
+/// So are rows named by the same words in another order, as providers write "Claude 4.7 Opus"
+/// for "Claude Opus 4.7".
+// ponytail: ids without a digit ("deepseek-chat", "sonar") are too generic to trust and never merge.
+fn merge_same_ids(mut rows: Vec<Row>) {
+    merge_by(mut rows, main_id)
+    merge_by(mut rows, any_order)
+    merge_into_seller(mut rows)
+}
+
+struct Move { row: u64, to: u64 }
+
+/// A row goes into the one that sells its main id more: Jiekou's "claude-haiku-4-5-20251001",
+/// named by its id, is the snapshot that Anthropic and others list under "Claude Haiku 4.5".
+/// More, not any: Vercel's one `gpt-5.2-pro` sold as "GPT 5.2" must not take GPT-5.2 Pro in,
+/// and a tie between two sellers is no merge. And only when it has the seller's name, adding
+/// numbers alone, a date: "Claude Opus 5 Fast" is a price of its own, though two resellers sell
+/// `claude-opus-5-fast` as "Claude Opus 5", and "GPT-5.3" is not "GPT-5.2".
+// ponytail: a row whose seller moves too stays, chains are left for when one shows up.
+fn merge_into_seller(mut rows: Vec<Row>) {
+    // Each id's sellers: the rows whose offers go by it, once per offer.
+    let sellers: std.Map<str, Vec<u64>> = std.Map.new()
+    let live = alive(rows)
+    for i in live { for o in rows[i].m.offers { sellers.push_entry(modelcmp.names.slug(o.id), i) } }
+    let moves: Vec<Move> = []
+    for k in live {
+        let .Some(id) = main_id(rows[k].m) else { continue }
+        let mine: u64 = 0
+        let theirs: std.Map<str, u64> = std.Map.new()
+        for s in sellers.get_cloned(id) ?? [] { if s == k { mine += 1 } else { vote(mut theirs, rows[s].m.key, 1) } }
+        let .Some(key) = winner(theirs) else { continue }
+        if (theirs.get_cloned(key) ?? 0) <= mine { continue }
+        for to in live {
+            if rows[to].m.key != key { continue }
+            let a = modelcmp.names.words(rows[k].m.name)
+            let b = modelcmp.names.words(rows[to].m.name)
+            let dated = true
+            for w in b { if !has(a, w) { dated = false } }
+            for w in a { if !has(b, w) && !modelcmp.names.all_digits(w) { dated = false } }
+            if dated { moves.push(Move { row: k, to }) }
+        }
+    }
+    let leaves: std.Set<u64> = std.Set.new()
+    for m in moves { leaves.insert(m.row) }
+    for m in moves { if !leaves.contains(m.to) { absorb(mut rows, m.row, m.to) } }
+}
+
+/// Whether a word is a size: "501b", "a23b".
+fn is_size(w: str) -> bool {
+    let from_: u64 = if w.starts_with("a") { 1 } else { 0 }
+    w.len() > from_ + 1 && w.ends_with("b") && modelcmp.names.all_digits(w[from_..w.len() - 1])
+}
+
+/// Whether `long` is `short` with numbers alone added, and a size at least.
+fn adds_size(short: Vec<str>, long: Vec<str>) -> bool {
+    for w in short { if !has(long, w) { return false } }
+    let sized = false
+    for w in long {
+        if has(short, w) { continue }
+        if is_size(w) { sized = true } else if !modelcmp.names.all_digits(w) { return false }
+    }
+    sized
+}
+
+/// Rows on one models.dev page go together when one name adds to another numbers alone and
+/// a size at least: OpenCode's "Beam" is "Beam 1.0 501B A23B". So "GLM", which moves on to
+/// each release, stays out of "GLM-5.3", and "Kimi K3-256K" or "Claude Opus 5 Fast", priced
+/// on their own, out of theirs. The row OpenRouter or a source knows takes the others in, else
+/// the longest name: "Nemotron 3 Ultra" and "Nemotron 3 Ultra 550B" go into "Nemotron 3 Ultra
+/// 550B A55B". A source names the model either way (`joined`).
+fn merge_sized(mut rows: Vec<Row>) {
+    let names: Vec<Vec<str>> = []
+    let pages: Vec<Option<str>> = []
+    for r in rows {
+        names.push(modelcmp.names.words(r.m.name))
+        pages.push(winner(r.pages))
+    }
+    // By length of the name, then key: `alive` is by key, and the sort keeps that order.
+    let order = alive(rows)
+    order.sort_by({ a, b => names[a].len().cmp(names[b].len()) })
+    // The rows of each page, the longest names first: a row is compared with its page's alone.
+    let on_page: std.Map<str, Vec<u64>> = std.Map.new()
+    for n in 0..order.len() {
+        let k = order[order.len() - 1 - n]
+        if pages[k] is .Some(p) { on_page.push_entry(p.clone(), k) }
+    }
+    // Each row's group, by the longest name that adds a size to it: that one adds a size to
+    // all the shorter ones too.
+    let groups: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new()
+    for k in order {
+        let .Some(p) = pages[k] else { continue }
+        let head: Option<u64> = .None
+        let one = true
+        for t in on_page.get_cloned(p) ?? [] {
+            if t == k || !adds_size(names[k], names[t]) { continue }
+            // Two sizes of one name are two models: "Llama 3.1" is neither 8B nor 70B.
+            if head is .Some(h) { if !adds_size(names[t], names[h]) { one = false } } else { head = .Some(t) }
+        }
+        let .Some(h) = head else { continue }
+        if !one { continue }
+        let g = groups.get_cloned(rows[h].m.key) ?? [h]
+        g.push(k)
+        groups.insert(rows[h].m.key.clone(), g)
+    }
+    for e in groups.entries_cloned() {
+        let to = e.1[0]
+        for k in e.1 {
+            let better = if rows[k].known != rows[to].known { rows[k].known } else if names[k].len() != names[to].len() { names[k].len() > names[to].len() } else { rows[k].m.key < rows[to].m.key }
+            if better { to = k }
+        }
+        for k in e.1 { absorb(mut rows, k, to) }
+    }
+}
+
+// ---------- the scores of a row ----------
+
+/// The numbers of `a` that `b` lacks, but for those `b` writes as one or `a` as two.
+fn left(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in a {
+        if !modelcmp.names.all_digits(n) || has(b, n) { continue }
+        let same = false
+        for i in 1..b.len() { if modelcmp.names.all_digits(b[i - 1]) && modelcmp.names.all_digits(b[i]) && "${b[i - 1]}${b[i]}" == n { same = true } }
+        for i in 1..a.len() {
+            if modelcmp.names.all_digits(a[i - 1]) && modelcmp.names.all_digits(a[i]) && (a[i - 1] == n || a[i] == n) && has(b, "${a[i - 1]}${a[i]}") { same = true }
+        }
+        if !same { out.push(n.clone()) }
+    }
+    out
+}
+
+/// Whether a row sold as `id` is another release than the `versions` a source scored: a
+/// "-latest", which moves on, or against each of them a number where the version has another
+/// as long ("ministral-8b-2512" is not `ministral-8b-2410`, though "mistral-medium-3-5" may be
+/// `mistral-medium-2604`). More words on one side alone say nothing: "claude-opus-4-5" is
+/// `claude-opus-4-5-20251101`; nor do two numbers one side writes as one, a date being "01-25"
+/// or "0125". Nor is one sold as non-reasoning a model scored with reasoning
+/// too, whose scores are its best setting's, or one sold as reasoning a model scored without.
+fn other_release(sold: str, versions: std.BTreeSet<str>) -> bool {
+    let id = modelcmp.names.words(sold)
+    if !id.is_empty() && id[id.len() - 1] == "latest" { return true }
+    if versions.is_empty() { return false }
+    let reasons = modelcmp.names.reasons(id)
+    let any_reasons = false
+    let all_plain = true
+    let all_other = true
+    for version in versions.to_vec_cloned() {
+        let v = modelcmp.names.words(modelcmp.names.slug(version))
+        let r = modelcmp.names.reasons(v)
+        if r == .Some(true) { any_reasons = true }
+        if r != .Some(false) { all_plain = false }
+        let other = false
+        let its = left(v, id)
+        for a in left(id, v) { for b in its { if a.len() == b.len() { other = true } } }
+        if !other { all_other = false }
+    }
+    (reasons == .Some(false) && any_reasons) || (reasons == .Some(true) && all_plain) || all_other
+}
+
+/// A row's group in the scores, and whether the row takes the group's name.
+@derive(Copy)
+struct Joined { group: u64, named: bool }
+
+fn fits(id: Option<str>, ep: modelcmp.epoch.Scores, g: u64) -> bool {
+    let .Some(s) = id else { return true }
+    !other_release(s, ep.groups[g].versions)
+}
+
+/// Each model's group in `ep`. By the row's name, its own key then the ones it `absorbed`, unless
+/// its offers are another release (`other_release`): "Mistral Medium" sold as
+/// `mistral-medium-latest` is not the `mistral-medium-2312` Epoch scored. Else by a model id, the
+/// row's key or the one its offers go by, when that id and the group say all the row's name does:
+/// `deepseek-r1-0528` is "DeepSeek-R1 (May 2025)", but "Qwen 3.6 Plus Uncensored" is not the
+/// `qwen-3-6-plus` it is sold as. A group a row has by name is another row's by id only when that
+/// row's name or id adds to the group's: "Llama-3.3-70B-Instruct" is "Llama 3.3 70B", and keeps
+/// its own name, but "Grok 4.3" is not the "Grok 4.3 Beta" listed beside it.
+fn joined(models: Vec<modelcmp.model.Model>, absorbed: std.Map<str, Vec<Gone>>, ep: modelcmp.epoch.Scores) -> Vec<Option<Joined>> {
+    let ids: Vec<Option<str>> = []
+    let by_name: Vec<Option<u64>> = []
+    let owned: std.Set<u64> = std.Set.new()
+    let keys: std.Set<str> = std.Set.new()
+    for m in models {
+        let id = most_sold(m, true)
+        let found: Option<u64> = .None
+        for k in names_of(m, absorbed) {
+            if found.is_some() { break }
+            if ep.group(k.key) is .Some(g) { if fits(id, ep, g) { found = .Some(g) } }
+        }
+        if found is .Some(g) { owned.insert(g) }
+        keys.insert(m.key.clone())
+        ids.push(id)
+        by_name.push(found)
+    }
+    let out: Vec<Option<Joined>> = []
+    for i in 0..models.len() {
+        if by_name[i] is .Some(g) {
+            out.push(.Some(Joined { group: g, named: true }))
+            continue
+        }
+        out.push(by_id(names_of(models[i], absorbed), ids[i], owned, keys, ep))
+    }
+    out
+}
+
+/// The model's key and name, then the ones of the rows it absorbed: a source may name it as one
+/// of those.
+fn names_of(m: modelcmp.model.Model, absorbed: std.Map<str, Vec<Gone>>) -> Vec<Gone> {
+    let out: Vec<Gone> = [Gone { key: m.key.clone(), name: m.name.clone() }]
+    if absorbed.get_view(m.key) is .Some(more) { out.append_cloned(more) }
+    out
+}
+
+fn by_id(names: Vec<Gone>, id: Option<str>, owned: std.Set<u64>, keys: std.Set<str>, ep: modelcmp.epoch.Scores) -> Option<Joined> {
+    let found: Option<u64> = .None
+    for n in names { if found.is_none() { found = ep.ids.get_cloned(n.key) } }
+    if found.is_none() {
+        let .Some(s) = id else { return .None }
+        let .Some(g) = ep.ids.get_cloned(modelcmp.text.norm(s)) else { return .None }
+        let said = modelcmp.names.words(s)
+        said.append_cloned(group_words(ep, g))
+        for n in names { if within(modelcmp.names.words(n.name), said) { found = .Some(g) } }
+    }
+    let .Some(g) = found else { return .None }
+    let words = group_words(ep, g)
+    let free = !owned.contains(g)
+    let adds = false
+    for n in names { if within(words, modelcmp.names.words(n.name)) { adds = true } }
+    if id is .Some(s) { if within(words, modelcmp.names.words(s)) { adds = true } }
+    if !fits(id, ep, g) || !(free || adds) { return .None }
+    // Nor does it take the name of a row that lost the group to its own offers.
+    .Some(Joined { group: g, named: free && !keys.contains(ep.groups[g].key) })
+}
+
+fn group_words(ep: modelcmp.epoch.Scores, g: u64) -> Vec<str> { modelcmp.names.words(modelcmp.names.clean_name(ep.groups[g].name)) }
+
+/// Whether all of `few` are in `all`.
+fn within(few: Vec<str>, all: Vec<str>) -> bool {
+    for w in few { if !has(all, w) { return false } }
+    true
+}
+
+/// The page Epoch would have for each model it knows (`joined`), whichever source scores it;
+/// `pages.epoch_listed` keeps the ones it has.
+pub fn epoch_named(mut models: Vec<modelcmp.model.Model>, ep: modelcmp.epoch.Scores) {
+    let groups = joined(models, std.Map.new(), ep)
+    for i in 0..models.len() {
+        models[i].epoch = if groups[i] is .Some(j) { .Some(modelcmp.names.epoch_slug(ep.groups[j.group].name)) } else { .None }
+    }
+}
+
+// ---------- what a row says ----------
+
+/// Its developer's own date, the earliest when it lists the model twice. Else the one
+/// most offers give, a month counting for a day in it, and the earliest on a tie.
+fn release(dates: Vec<Dated>, developer: str) -> str {
+    let own = ""
+    for d in dates { if (own.is_empty() || d.date < own) && modelcmp.orgs.is_lab(d.provider, developer) { own = d.date.clone() } }
+    if !own.is_empty() { return own }
+    let best = ""
+    let most: u64 = 0
+    for d in dates {
+        let n: u64 = 0
+        for v in dates { if d.date.starts_with(v.date) { n += 1 } }
+        if n > most || (n == most && d.date < best) {
+            most = n
+            best = d.date.clone()
+        }
+    }
+    best
+}
+
+/// The number most of `all` are, the smaller on a tie; 0 is none.
+fn usual(all: Vec<u64>) -> u64 {
+    let best: u64 = 0
+    let most: u64 = 0
+    for x in all {
+        if x == 0 { continue }
+        let n: u64 = 0
+        for y in all { if y == x { n += 1 } }
+        if n > most || (n == most && x < best) {
+            most = n
+            best = x
+        }
+    }
+    best
+}
+
+/// Its developer's own limits too, else the ones most offers give: one reseller's claim of
+/// more is not what the provider you call takes.
+fn limit(limits: Vec<Limit>, developer: str, output: bool) -> u64 {
+    let own: Vec<u64> = []
+    let all: Vec<u64> = []
+    for l in limits {
+        let n = if output { l.output } else { l.context }
+        all.push(n)
+        if modelcmp.orgs.is_lab(l.provider, developer) { own.push(n) }
+    }
+    let n = usual(own)
+    if n > 0 { n } else { usual(all) }
+}
+
+/// Whether `long` is `short` with more at its end: a date, a size.
+// ponytail: "-mini" is such an end too; a list of the ends that name a model if it bites.
+fn ends_on(long: str, short: str) -> bool {
+    if long.len() <= short.len() || !long.starts_with(short) { return false }
+    let b = long.byte(short.len())
+    b == '-' || b == ':' || b == '@'
+}
+
+/// The OpenRouter page of an id the model's offers go by, when OpenRouter has it: Helicone's
+/// "llama-4-maverick" is OpenRouter's, under whatever name Helicone gives it. Not of any id, as
+/// one mislabelled offer is not the model: the commonest id, or one that is it with more or
+/// less at its end.
+fn sold_on_openrouter(m: modelcmp.model.Model, listed: std.Map<str, str>) -> Option<str> {
+    let counts: std.Map<str, u64> = std.Map.new()
+    for o in m.offers { vote(mut counts, modelcmp.names.slug(o.id), 1) }
+    let ids = counts.entries()
+    let most: u64 = 0
+    for e in ids { if e.1 > most { most = e.1 } }
+    // On a tie the shortest, when the others only add an end to it: "kimi-k3-tee" and
+    // "kimi-k3". Ids that differ otherwise, one offer each, name no model.
+    let shortest: Option<str> = .None
+    for e in ids {
+        if e.1 != most { continue }
+        let less = if shortest is .Some(s) { e.0.len() < s.len() } else { true }
+        if less { shortest = .Some(e.0.clone()) }
+    }
+    let .Some(main) = shortest else { return .None }
+    for e in ids { if e.1 == most && e.0 != main && !ends_on(e.0, main) { return .None } }
+    let best: Option<str> = .None
+    let votes: u64 = 0
+    for e in ids {
+        if e.0 != main && !ends_on(e.0, main) && !ends_on(main, e.0) { continue }
+        // An id without a version is not a row's whose name has one: "mistral-large" is
+        // whichever release OpenRouter files under it, not "Mistral Large 2411".
+        if !modelcmp.names.has_digit(e.0) && modelcmp.names.has_digit(m.name) { continue }
+        let .Some(id) = listed.get_cloned(e.0) else { continue }
+        let better = if best is .Some(b) { e.1 > votes || (e.1 == votes && id < b) } else { true }
+        if better {
+            votes = e.1
+            best = .Some(id)
+        }
+    }
+    best
+}
+
+/// One spelling per developer: names equal once case, punctuation and a trailing "AI", "org",
+/// "Labs", "Corp", "Research" or "Inc" are dropped ("Zai-org" and "Z.ai", "Deepseek-ai" and
+/// "DeepSeek") all take the most used one, on a tie the one with more capitals, then the shortest,
+/// then the first by name, so that two refreshes of the same data name it the same.
+pub fn unify_developers(mut models: Vec<modelcmp.model.Model>) {
+    let counts: std.Map<str, u64> = std.Map.new()
+    for m in models { if !m.developer.is_empty() { vote(mut counts, m.developer, 1) } }
+    let best: std.Map<str, str> = std.Map.new()
+    for e in counts.entries() {
+        let k = modelcmp.orgs.dev_key(e.0)
+        let better = if best.get_cloned(k) is .Some(b) { spelled_better(e.0, e.1, b, counts.get_cloned(b) ?? 0) } else { true }
+        if better { best.insert(k, e.0.clone()) }
+    }
+    for i in 0..models.len() {
+        if best.get_cloned(modelcmp.orgs.dev_key(models[i].developer)) is .Some(b) { if !models[i].developer.is_empty() { models[i].developer = b } }
+    }
+}
+
+fn spelled_better(a: str, na: u64, b: str, nb: u64) -> bool {
+    if na != nb { return na > nb }
+    if capitals(a) != capitals(b) { return capitals(a) > capitals(b) }
+    if a.len() != b.len() { a.len() < b.len() } else { a < b }
+}
+
+fn capitals(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if std.text.is_ascii_upper(s.byte(i)) { n += 1 } }
+    n
+}
+
+/// The models of models.dev's reply, each with the scores `ep` has of it, the most capable first.
+pub fn merge(bytes: [u8], ep: modelcmp.epoch.Scores) -> Vec<modelcmp.model.Model> fails { modelcmp.epoch.Problem } {
+    let v = std.json.Value.parse_bytes(bytes) catch { _ => fail modelcmp.epoch.Problem { why: "models.dev: its answer is not JSON" } }
+    let entries = read(v)?
+    // Each name with how many offers go by it, and with the ids it is sold as.
+    let keys: std.Map<str, u64> = std.Map.new()
+    let sold: std.Set<str> = std.Set.new()
+    // models.dev's pages by their lowercase id: an offer that names none but goes by one is that model.
+    let all_pages: std.Map<str, str> = std.Map.new()
+    // Providers and the namespaces of ids ("Pro/zai-org/GLM-5": pro, zaiorg).
+    let orgs: std.Set<str> = std.Set.new()
+    for o in NAME_ORGS { orgs.insert(o.clone()) }
+    for e in entries {
+        let k = modelcmp.text.norm(e.name)
+        vote(mut keys, k, 1)
+        sold.insert("$k|${std.text.lower(e.id)}")
+        if !e.page.is_empty() { all_pages.insert(std.text.lower(e.page), e.page.clone()) }
+        orgs.insert(modelcmp.text.norm(e.provider))
+        let parts = e.listed.split("/")
+        for i in 1..parts.len() { orgs.insert(modelcmp.text.norm(parts[i - 1])) }
+    }
+
+    let rows: Vec<Row> = []
+    let at: std.Map<str, u64> = std.Map.new()
+    // OpenRouter ids by their last part: "llama-4-maverick" -> "meta-llama/llama-4-maverick".
+    let or_slug: std.Map<str, str> = std.Map.new()
+    for e in entries {
+        let raw = modelcmp.text.norm(e.name)
+        let key = fold_vendor(raw, std.text.lower(e.id), sold, keys, orgs)
+        let i = at.get_cloned(key) ?? rows.len()
+        if i == rows.len() {
+            rows.push(Row { m: modelcmp.model.Model { key: key.clone(), name: e.name.clone() } })
+            at.insert(key.clone(), i)
+        }
+        if e.provider == "openrouter" {
+            if rows[i].openrouter.is_none() { rows[i].openrouter = .Some(e.listed.clone()) }
+            // Its own models ("openrouter/<stealth>") are no model's page.
+            let s = modelcmp.names.slug(e.listed)
+            if !e.listed.starts_with("openrouter/") && !or_slug.contains(s) { or_slug.insert(s, e.listed.clone()) }
+        }
+        if raw == key { rows[i].m.name = e.name.clone() }
+        let hint = modelcmp.orgs.developer_hint(e.provider, e.listed)
+        if !hint.is_empty() { vote(mut rows[i].devs, hint, 1) }
+        rows[i].limits.push(Limit { provider: e.provider.clone(), context: e.context, output: e.max_output })
+        if e.tool_call { rows[i].m.tool_call = true }
+        if e.reasoning { rows[i].m.reasoning = true }
+        if e.open_weights { rows[i].m.open_weights = true }
+        if e.vision { rows[i].m.vision = true }
+        if !e.release.is_empty() { rows[i].dates.push(Dated { provider: e.provider.clone(), date: e.release.clone() }) }
+        // W&B sells "Beam 1.0" as `reflection/Beam-1.0-501B-A23B`, naming no page: the id is one.
+        let page = if e.page.is_empty() { all_pages.get_cloned(std.text.lower(e.listed)) ?? "" } else { e.page.clone() }
+        if !page.is_empty() { vote(mut rows[i].pages, page, 1) }
+        if rows[i].m.knowledge.is_empty() { rows[i].m.knowledge = e.knowledge.clone() }
+        let o = modelcmp.model.Offer { provider: e.provider.clone(), provider_name: e.provider_name.clone(), id: e.id.clone(), unpriced: true }
+        if e.price is .Some(p) {
+            o.unpriced = false
+            o.input = p.input
+            o.output = p.output
+            // A few list a paid model's cache as 0, a placeholder; a cache never costs more than input.
+            if p.cache_read is .Some(c) { if c > 0.0 { o.cache_read = .Some(c.min(p.input)) } }
+        }
+        rows[i].m.offers.push(o)
+    }
+    // A reply in another shape parses as no providers, and must not replace a cache that has them.
+    if rows.is_empty() { fail modelcmp.epoch.Problem { why: "models.dev: no models found" } }
+    for i in 0..rows.len() { rows[i].known = rows[i].openrouter.is_some() || ep.group(rows[i].m.key).is_some() }
+    merge_same_ids(mut rows)
+    merge_sized(mut rows)
+
+    let models: Vec<modelcmp.model.Model> = []
+    let absorbed: std.Map<str, Vec<Gone>> = std.Map.new()
+    let live = alive(rows)
+    for i in live {
+        for g in rows[i].absorbed { rows[i].m.aka.push(g.key.clone()) }
+        if !rows[i].absorbed.is_empty() { absorbed.insert(rows[i].m.key.clone(), rows[i].absorbed.clone()) }
+        models.push(std.mem.replace(mut rows[i].m, modelcmp.model.Model {}))
+    }
+    let groups = joined(models, absorbed, ep)
+    // One row takes a group's name, the others that reach it keep their own: the row most
+    // providers sell, then the first by key, whatever order this refresh has them in.
+    let named: std.Map<u64, u64> = std.Map.new()
+    for i in 0..models.len() {
+        let .Some(j) = groups[i] else { continue }
+        if !j.named { continue }
+        let better = if named.get_cloned(j.group) is .Some(n) { models[i].offers.len() > models[n].offers.len() } else { true }
+        if better { named.insert(j.group, i) }
+    }
+    for i in 0..models.len() {
+        let r = live[i]
+        // The family in the name is surest; else what most offers' ids say.
+        let dev = modelcmp.orgs.developer_from_name(models[i].name)
+        if dev.is_empty() {
+            let most: u64 = 0
+            for e in rows[r].devs.entries() {
+                if e.1 > most || (e.1 == most && e.0 > dev) {
+                    most = e.1
+                    dev = e.0.clone()
+                }
+            }
+        }
+        models[i].release = release(rows[r].dates, dev)
+        models[i].context = limit(rows[r].limits, dev, false)
+        models[i].max_output = limit(rows[r].limits, dev, true)
+        models[i].developer = dev
+        models[i].md = winner(rows[r].pages)
+        let or_id = rows[r].openrouter.clone()
+        if or_id.is_none() { or_id = sold_on_openrouter(models[i], or_slug) }
+        // The standard page rather than the free tier's, when OpenRouter has both.
+        if or_id is .Some(id) {
+            if id.ends_with(":free") {
+                let base = id[..id.len() - 5].clone()
+                if or_slug.get_cloned(modelcmp.names.slug(base)) == .Some(base.clone()) { or_id = .Some(base) }
+            }
+        }
+        models[i].openrouter = or_id
+        let .Some(j) = groups[i] else { continue }
+        // Scored on no task, a page is all Epoch adds; its name for the model may be a bare id.
+        if ep.groups[j.group].eci.is_none() && ep.groups[j.group].scores.is_empty() { continue }
+        // Epoch's names are the cleaner.
+        if j.named && named.get_cloned(j.group) == .Some(i) { models[i].name = ep.groups[j.group].name.clone() }
+        if ep.org.get_cloned(ep.groups[j.group].key) is .Some(o) { models[i].developer = modelcmp.orgs.short_org(o) }
+        models[i].eci = ep.groups[j.group].eci
+        models[i].scores = ep.groups[j.group].scores.clone()
+    }
+    unify_developers(mut models)
+    let known = modelcmp.orgs.countries()
+    for i in 0..models.len() {
+        let k = modelcmp.orgs.dev_key(models[i].developer)
+        models[i].country = ep.country.get_cloned(k) ?? known.get_cloned(k) ?? ""
+    }
+    models.sort_by({ a, b => first(a, b) })
+    models
+}
+
+/// The more capable first, then the newer, then by key.
+fn first(a: modelcmp.model.Model, b: modelcmp.model.Model) -> std.Ordering {
+    let x = a.eci ?? 0.0
+    let y = b.eci ?? 0.0
+    if x != y { return if x > y { .Less } else { .Greater } }
+    if a.release != b.release { return b.release.cmp(a.release) }
+    a.key.cmp(b.key)
+}

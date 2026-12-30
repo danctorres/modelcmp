@@ -1,0 +1,46 @@
+namespace modelcmp.probe
+
+test "run returns output and gives up on hangs" {
+    provide { std.sys.Host } {
+        assert run(["sh", "-c", "echo hi"], 5) == .Some("hi\n")
+        assert run(["sh", "-c", "echo hi; exit 1"], 5).is_none()
+        assert run(["no-such-program-of-modelcmp"], 5).is_none()
+        // More than a pipe holds.
+        assert (run(["sh", "-c", "head -c 300000 /dev/zero | tr '\\0' x"], 10) ?? "").len() == 300000
+        let t0 = std.sys.Clock.now()
+        assert run(["sleep", "20"], 1).is_none()
+        assert std.sys.Clock.now() - t0 < 5 * SECOND
+    }
+}
+
+test "a hang is killed with the pipeline it runs" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("modelcmp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let mark = "${t.path()}/mark"
+        assert run(["sh", "-c", "(sleep 2; touch '$mark') | cat"], 1).is_none()
+        std.sys.Clock.sleep(std.time.seconds(2))
+        assert !std.sys.Fs.exists(mark)?
+    }
+}
+
+test "answer returns the response and gives up on hangs" {
+    provide { std.sys.Host } {
+        let say = "read a; echo '{\"id\":2,\"method\":\"ask\"}'; echo noise; echo '{\"id\":2,\"result\":{\"ok\":7}}'; cat >/dev/null"
+        let got = answer(["sh", "-c", say], "/tmp", "x\n", 2, 5)
+        assert got.is_some()
+        assert answer(["sh", "-c", "echo '{\"id\":1}'"], "/tmp", "x\n", 2, 5).is_none()
+        assert answer(["sleep", "20"], "/tmp", "x\n", 2, 1).is_none()
+    }
+}
+
+test "exec line quotes every argument" {
+    assert exec_line(["a", "it's", "$$x y"]) == "exec 'a' 'it'\\''s' '$$x y'"
+}
+
+fn of(id: str) -> Option<str> { copilot_session(std.json.Value.parse("{\"result\":{\"sessionId\":\"$id\"}}") ?? .Null, "/h/.copilot") }
+
+test "copilot forgets its own session alone" {
+    assert of("ab-1") == .Some("/h/.copilot/session-state/ab-1")
+    assert of("..").is_none() && of("").is_none() && of("a/b").is_none()
+}

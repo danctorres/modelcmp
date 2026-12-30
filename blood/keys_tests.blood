@@ -1,0 +1,16 @@
+namespace modelcmp.keys
+
+test "every action has one default key" {
+    let seen: std.BTreeSet<u8> = std.BTreeSet.new()
+    for c in actions() { assert seen.insert(c) }
+    assert action('q') == "quit, asks first"
+    assert bindable("esc").is_none() && bindable("0").is_none() && bindable("✓").is_none()
+}
+
+test "hints name the keys you set" {
+    let bound: std.BTreeMap<u8, u8> = std.BTreeMap.new()
+    bound.insert('g', 'x')
+    bound.insert('f', 'p')
+    assert bound_keys("gg 3gg f: ^f enter ↓ 0", bound) == "xx 3xx p: ^f enter ↓ 0"
+    assert bound_keys("gg", std.BTreeMap.new()) == "gg"
+}

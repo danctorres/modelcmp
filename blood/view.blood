@@ -1,0 +1,1012 @@
+/// What the CLI and the TUI share: which models show, the lines of the tasks and their tiers'
+/// picks, the detail page, the comparison.
+namespace modelcmp.view
+
+/// The models and all that says how they show. A model is named by its index in `data.models`.
+pub struct View {
+    data: modelcmp.cache.Data
+    store: modelcmp.store.Store
+    /// Share of the input tokens read from the prompt cache, 0..1 (`model.AGENT_CACHED`).
+    cached: f64
+    /// Whether you have access to any model: with none, every one counts as in reach.
+    any: bool
+    here: modelcmp.harness.Machine
+    /// The memory found on this machine, in bytes (`local.memory`).
+    memory: Option<u64> = .None
+}
+
+/// A model on a task's line, and its score there: NaN for a favorite with none.
+@derive(Copy)
+pub struct Entry { i: u64, score: f64 }
+
+/// A task's line, cheapest first, and the models on it only for being favorites.
+pub struct Line {
+    front: Vec<Entry>
+    off: Vec<u64>
+}
+
+pub fn Line.has(l: Line, i: u64) -> bool {
+    for e in l.front { if e.i == i { return true } }
+    false
+}
+
+pub fn View.model(v: View, i: u64) -> modelcmp.model.Model { v.data.models[i].clone() }
+
+pub fn View.cost(v: View, i: u64) -> Option<f64> { v.data.models[i].cost(v.cached) }
+
+/// The model of `key`.
+pub fn View.at(v: View, key: str) -> Option<u64> {
+    for i in 0..v.data.models.len() { if v.data.models[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// A price to sort by: an unknown one before the free ones, as no price is under it.
+fn or_less(c: Option<f64>) -> f64 { c ?? -1.0 }
+
+// ---------- lines ----------
+
+struct Point { e: Entry, s: f64, c: f64 }
+
+/// The entries no other beats on both score and blended price: the cheapest at every quality
+/// level. Scores compare rounded as they are shown (`fit.line_rounded`), so a fraction that does
+/// not show never justifies a higher price. Free models count at $0. Ties on both keep every tied
+/// entry.
+fn frontier(v: View, items: Vec<Entry>, r: modelcmp.fit.Ranking) -> Vec<Entry> {
+    let pts: Vec<Point> = []
+    for e in items { if v.cost(e.i) is .Some(c) { pts.push(Point { e, s: modelcmp.fit.line_rounded(r, e.score), c }) } }
+    let out: Vec<Entry> = []
+    // ponytail: O(n²), fine for the few hundred rows the harnesses list.
+    for a in pts {
+        let beaten = false
+        for b in pts {
+            if b.s >= a.s && b.c <= a.c && (b.s > a.s || b.c < a.c) {
+                beaten = true
+                break
+            }
+        }
+        if !beaten { out.push(a.e) }
+    }
+    out
+}
+
+/// A task's price frontier, cheapest first: each entry costs more and scores higher, the last
+/// being the best model for the task. Each price level keeps only its best entry, since models
+/// that close in price are not worth choosing between. Models without a price or a score are left
+/// out. A favorite of the frontier stays on the line though its level has a better entry. The
+/// `favorites` join the line whether or not they earn a place on it, and are ranked only if they
+/// are among `models`; with no score for the task, a favorite's score is NaN, which `priced` shows
+/// as `-`, and no tier picks it on merit. `caps` split the levels too, the tiers'
+/// (`Store.tier_cap`), so each tier has the best at its price to pick.
+fn task_frontier(v: View, models: Vec<u64>, r: modelcmp.fit.Ranking, favorites: Vec<u64>, caps: Vec<f64>) -> Line {
+    // Not one only your machine runs, whose scores and context are not that copy's: free, it
+    // would take every tier it has the score for. A favorite is still on the line.
+    let ranked: Vec<Entry> = []
+    for i in models {
+        if v.data.models[i].local() { continue }
+        if modelcmp.fit.line_score(v.data.models[i], r) is .Some(score) { ranked.push(Entry { i, score }) }
+    }
+    ranked.sort_by({ a, b => b.score.cmp(a.score) })
+    let front = frontier(v, ranked, r)
+    // Dearest first so each level keeps its best, then back to cheapest first. A favorite ahead of
+    // the models it ties, as on the frontier the same price is the same score.
+    front.sort_by({ a, b =>
+        let by = or_less(v.cost(b.i)).cmp(or_less(v.cost(a.i)))
+        if by != .Equal { return by }
+        let fa = favorites.contains(a.i)
+        if fa == favorites.contains(b.i) { .Equal } else if fa { .Less } else { .Greater }
+    })
+    let out = Line { front: [], off: [] }
+    let last = ""
+    for e in front {
+        let c = v.cost(e.i) ?? 0.0
+        let over: u64 = 0
+        for cap in caps { if c > cap { over += 1 } }
+        let level = "${modelcmp.tiers.level(c)}/$over"
+        if level != last || favorites.contains(e.i) { out.front.push(e) }
+        last = level
+    }
+    for f in favorites {
+        if out.has(f) { continue }
+        out.front.push(Entry { i: f, score: modelcmp.fit.line_score(v.data.models[f], r) ?? std.f64.NAN })
+        out.off.push(f)
+    }
+    out.front.sort_by({ a, b => or_less(v.cost(b.i)).cmp(or_less(v.cost(a.i))) })
+    out.front.reverse()
+    out
+}
+
+/// What ranks the task named `name`, built in or your own (`fit.Ranking`).
+pub fn ranking(store: modelcmp.store.Store, name: str) -> modelcmp.fit.Ranking {
+    let task = modelcmp.fit.task(name)
+    let bench = if task is .Some(t) { task_bench(store, t) } else { store.task_bench(name) }
+    modelcmp.fit.Ranking { task, bench }
+}
+
+/// The benchmark picked in the column of the built-in task `t`, when it has one.
+pub fn task_bench(store: modelcmp.store.Store, t: u64) -> Option<str> {
+    let .Some(col) = modelcmp.cols.task_col(t) else { return .None }
+    modelcmp.cols.stored_bench(store.bench, modelcmp.cols.TEXT + col)
+}
+
+/// A score on a line ranked by `r` as it is shown: `+8.7` with `tenths`, else `48`, and `-` for
+/// none (NaN).
+pub fn line_shown(r: modelcmp.fit.Ranking, s: f64) -> str {
+    if s != s { return "-" }
+    if modelcmp.fit.tenths(r) { modelcmp.fmt.signed(modelcmp.fit.line_rounded(r, s)) } else { modelcmp.fmt.fixed(s, 0) }
+}
+
+/// The memory local models run in, in bytes: the one you set (`modelcmp memory`), in GB as a
+/// GPU's is said, which are 2^30 bytes each, else the one found.
+pub fn View.runs_in(v: View) -> Option<u64> {
+    if v.store.memory is .Some(gb) { .Some((gb * 1073741824.0).to_u64()) } else { v.memory }
+}
+
+/// The largest download your machine runs, in bytes: what of its memory (`runs_in`) a download may
+/// take, as the rest holds its context. None when that is not known.
+pub fn View.room(v: View) -> Option<u64> {
+    let .Some(m) = v.runs_in() else { return .None }
+    .Some((m.to_f64() * 0.8).to_u64())
+}
+
+/// The best model for the task `r` ranks among `models` that your machine runs: one on it already,
+/// or with `room` (the TUI's `all` tab) one whose download (`sizes`, in bytes by key) is at most
+/// that, which `x` and `modelcmp get` fetch. With no `room` a download `x` has yet to fetch never
+/// takes a tier. Scored as the full model, a quantized copy scoring a little lower.
+pub fn local_best(v: View, models: Vec<u64>, r: modelcmp.fit.Ranking, sizes: std.Map<str, u64>, room: Option<u64>) -> Option<Entry> {
+    let best: Option<Entry> = .None
+    for i in models {
+        if !runs(v, i, sizes, room) { continue }
+        let .Some(score) = modelcmp.fit.line_score(v.data.models[i], r) else { continue }
+        let better = if best is .Some(b) { score >= b.score } else { true }
+        if better { best = .Some(Entry { i, score }) }
+    }
+    best
+}
+
+/// Not one whose runner is left out in Via, nor a download with "↓ downloadable" left out.
+fn runs(v: View, i: u64, sizes: std.Map<str, u64>, room: Option<u64>) -> bool {
+    let m = v.data.models[i]
+    if m.here() {
+        for h in m.via { if modelcmp.model.runs_here(h) && !left_out(v.store, h) { return true } }
+        return false
+    }
+    // The size first, as the repo is slow to find.
+    let .Some(most) = room else { return false }
+    let .Some(size) = sizes.get_cloned(m.key) else { return false }
+    size <= most && !left_out(v.store, modelcmp.launch.DOWNLOAD) && m.hf_repo().is_some()
+}
+
+/// Whether `local_best` needs the size of `i`'s download: one not on your machine, with a
+/// Hugging Face repo and a score for a task it ranks, as that task's column shows it.
+pub fn wants_size(v: View, i: u64) -> bool {
+    let m = v.data.models[i]
+    if m.here() || m.hf_repo().is_none() { return false }
+    for t in modelcmp.fit.TASKS { if modelcmp.fit.line_score(m, ranking(v.store, t.name)).is_some() { return true } }
+    for t in v.store.custom_tasks() { if modelcmp.fit.line_score(m, ranking(v.store, t)).is_some() { return true } }
+    false
+}
+
+/// `tier`'s pick, `local` in place of `pick` when it scores higher, as the best model your
+/// machine runs (`local_best`) costs you nothing: not in place of your favorite.
+pub fn or_local(v: View, pick: Option<Entry>, local: Option<Entry>, store: modelcmp.store.Store, task: str, tier: str) -> Option<Entry> {
+    if pick is .Some(p) { if store.tier_favorite(task, tier) == .Some(v.data.models[p.i].key.clone()) { return pick } }
+    local_over(pick, local)
+}
+
+/// `local` in place of `pick` when it scores higher, as `or_local` takes a tier with no favorite.
+pub fn local_over(pick: Option<Entry>, local: Option<Entry>) -> Option<Entry> {
+    let .Some(l) = local else { return pick }
+    if pick is .Some(p) { if !(l.score > p.score) { return pick } }
+    local
+}
+
+/// The model of an entry, to compare two.
+pub fn of(e: Option<Entry>) -> Option<u64> { if e is .Some(x) { .Some(x.i) } else { .None } }
+
+pub struct Recommended { pick: Option<Entry>, local: bool }
+
+/// What a tier capped at `cap` picks with no favorite, from a task's line, the best model your
+/// machine runs (`local`) over it when it scores higher, and whether that one took it.
+pub fn recommended(v: View, l: Line, cap: f64, local: Option<Entry>) -> Recommended {
+    let pick = merit_pick(v, l, cap)
+    let best = local_over(pick, local)
+    Recommended { pick: best, local: of(best) != of(pick) }
+}
+
+/// The line of the task named `name`, built in or your own: `task_frontier` by what ranks it
+/// (`ranking`), with the favorites the settings have for it among `pool`. A task of your own with
+/// no benchmark has nothing to rank by: its line is the models you gave it and its tiers, cheapest
+/// first, each on it only as a favorite.
+pub fn line(v: View, models: Vec<u64>, pool: Vec<u64>, name: str) -> Line {
+    let fav = pool.filter({ i => fav_on_line(v, name, i) })
+    let r = ranking(v.store, name)
+    if !r.ranks() {
+        fav.sort_by({ a, b => or_less(v.cost(a)).cmp(or_less(v.cost(b))) })
+        let out = Line { front: [], off: fav.clone() }
+        for i in fav { out.front.push(Entry { i, score: std.f64.NAN }) }
+        return out
+    }
+    let caps: Vec<f64> = []
+    for t in modelcmp.tiers.TIERS { if t.capped { caps.push(v.store.tier_cap(t.name)) } }
+    task_frontier(v, models, r, fav, caps)
+}
+
+/// Two values of a column in order, the highest first with `desc`: blanks last either way.
+pub fn by_value(x: Option<f64>, y: Option<f64>, desc: bool) -> std.Ordering {
+    let .Some(a) = x else { return if y.is_some() { .Greater } else { .Equal } }
+    let .Some(b) = y else { return .Less }
+    if desc { b.cmp(a) } else { a.cmp(b) }
+}
+
+/// A row as `list` and the table sort it (`ranked`).
+pub struct Key { value: Option<f64>, tie: Option<f64>, name: str }
+
+/// Two rows as `list` and the table sort them: by their values, the highest first with `desc`,
+/// the ties and blanks by `tie` (ECI, or a task's score), the highest first, then by name.
+pub fn ranked(a: Key, b: Key, desc: bool) -> std.Ordering {
+    let by = by_value(a.value, b.value, desc)
+    if by != .Equal { return by }
+    let tie = by_value(a.tie, b.tie, true)
+    if tie != .Equal { tie } else { a.name.cmp(b.name) }
+}
+
+/// `free, low up to $2, mid up to $5 and high any`, at your caps.
+pub fn tiers_said(store: modelcmp.store.Store) -> str {
+    "free, low up to $$${modelcmp.fmt.plain(store.tier_cap("low"))}, mid up to $$${modelcmp.fmt.plain(store.tier_cap("mid"))} and high any"
+}
+
+/// Whether `m` is at or under `tier`'s cap (`Store.tier_cap`), as a favorite must be to be its
+/// pick: a favorite dearer than the tier is passed over there, and one of unknown price too.
+pub fn fits(store: modelcmp.store.Store, tier: str, m: modelcmp.model.Model, cached: f64) -> bool {
+    let cap = store.tier_cap(tier)
+    if !cap.is_finite() { return true }
+    if m.cost(cached) is .Some(c) { c <= cap } else { false }
+}
+
+fn on_any(o: modelcmp.model.Offer, harnesses: Vec<str>) -> bool {
+    for v in o.via { for h in harnesses { if std.text.eq_ignore_ascii_case(h, v) { return true } } }
+    false
+}
+
+/// Makes `m`'s offers yours only where `harnesses` list them, so its price (`Model.cost`) is the
+/// one paid there. False, leaving it as it was, when none of them has it.
+pub fn reach(mut m: modelcmp.model.Model, harnesses: Vec<str>) -> bool {
+    let some = false
+    for o in m.offers { if on_any(o, harnesses) { some = true } }
+    if !some { return false }
+    for i in 0..m.offers.len() { m.offers[i].available = on_any(m.offers[i], harnesses) }
+    true
+}
+
+/// `reach` on the harnesses the TUI's Via dropdown keeps: the ones picked, else all but the ones
+/// left out, so the price is the cheapest among them. Every offer is first yours again where a
+/// harness lists it, as `harness.apply_available` left it, so a pick taken back gives the price back.
+pub fn reach_kept(mut m: modelcmp.model.Model, store: modelcmp.store.Store) {
+    for i in 0..m.offers.len() { m.offers[i].available = !m.offers[i].via.is_empty() }
+    if !store.via_pick.is_empty() {
+        let _ = reach(mut m, store.via_pick)
+    } else if !store.via_not.is_empty() {
+        let kept = modelcmp.harness.vias().filter({ h => !left_out(store, h) })
+        let _ = reach(mut m, kept)
+    }
+}
+
+/// `m` on the harnesses alone whose own offer of it (`reach`) fits `tier`'s cap (`fits`), so a
+/// tier's pick starts where it costs what the tier allows: on opencode, which has it free, not
+/// on pi, which charges for it.
+pub fn within(store: modelcmp.store.Store, tier: str, m: modelcmp.model.Model, cached: f64) -> modelcmp.model.Model {
+    let harnesses: std.BTreeSet<str> = std.BTreeSet.new()
+    for o in m.offers { for h in o.via { harnesses.insert(h.clone()) } }
+    // One copy, priced at each harness in turn: `reach` sets every offer's access anew.
+    let one = m.clone()
+    let ok: Vec<str> = []
+    for h in harnesses.to_vec_cloned() { if reach(mut one, [h.clone()]) && fits(store, tier, one, cached) { ok.push(h.clone()) } }
+    for i in 0..one.offers.len() {
+        one.offers[i].available = m.offers[i].available
+        one.offers[i].via = m.offers[i].via.filter({ h => ok.contains(h) })
+    }
+    one
+}
+
+/// Why `m` can be no favorite for `slot`, a tier's it is dearer than (`fits`). None when it can.
+pub fn over_cap(store: modelcmp.store.Store, slot: str, m: modelcmp.model.Model, cached: f64) -> Option<str> {
+    if !slot.contains(":") { return .None }
+    let tier = modelcmp.text.after_first(slot, ":")
+    if fits(store, tier, m, cached) { return .None }
+    let costs = if m.cost(cached) is .Some(c) { "costs ${usd(c)}" } else { "has no known price" }
+    let cap = store.tier_cap(tier)
+    let takes = if cap == 0.0 { "only free models" } else { "models up to $$${modelcmp.fmt.plain(cap)}" }
+    .Some("${m.name} $costs and $tier takes $takes")
+}
+
+/// Why `m` may not be ticked for `slot`, by `f` or `fav`: a tier it is dearer than (`over_cap`),
+/// unless it is the favorite there already, a cap lowered after it, which can then be cleared or
+/// given a harness. None when it may.
+pub fn no_fav(store: modelcmp.store.Store, slot: str, m: modelcmp.model.Model, cached: f64) -> Option<str> {
+    if store.favorite.get_cloned(slot) == .Some(m.key.clone()) { return .None }
+    over_cap(store, slot, m, cached)
+}
+
+/// Whether `i` joins `task`'s line as a favorite, of a tier it fits. One a lowered cap left
+/// dearer than its tier is no tier's pick, so not on the line either.
+fn fav_on_line(v: View, task: str, i: u64) -> bool {
+    let m = v.data.models[i]
+    for t in modelcmp.tiers.TIERS {
+        if v.store.tier_favorite(task, t.name) == .Some(m.key.clone()) && fits(v.store, t.name, m, v.cached) { return true }
+    }
+    false
+}
+
+/// What a tier at `cap` (blended $/1M) picks on merit, with no favorite: the last entry of the
+/// line at its price or under, which is the best of them, not one on it only for being a favorite.
+/// None when nothing is: a tier is a budget, `free`'s too.
+pub fn merit_pick(v: View, l: Line, cap: f64) -> Option<Entry> {
+    // The dearest of them, the first of two at one price: a favorite, as `task_frontier` has them.
+    let best: Option<Entry> = .None
+    let most = -1.0
+    for e in l.front {
+        if l.off.contains(e.i) { continue }
+        let .Some(c) = v.cost(e.i) else { continue }
+        if c <= cap && c > most {
+            best = .Some(e)
+            most = c
+        }
+    }
+    best
+}
+
+/// The entry of a task's line that `tier` picks, as `--tier` does: your favorite for the tier in
+/// `store`, when at or under its cap, beats the pick on merit; one the line lacks gives way to it.
+pub fn tier_pick(v: View, l: Line, store: modelcmp.store.Store, task: str, tier: str) -> Option<Entry> {
+    if store.tier_favorite(task, tier) is .Some(k) {
+        for e in l.front { if v.data.models[e.i].key == k && fits(store, tier, v.data.models[e.i], v.cached) { return .Some(e) } }
+    }
+    merit_pick(v, l, store.tier_cap(tier))
+}
+
+/// What a tier picks (`tier_pick`), or the best model your machine runs when it beats that, and
+/// whether it does.
+pub struct Picked { pick: Option<Entry>, local: bool }
+
+/// Each tier's pick, as recommend in the TUI and `modelcmp recommend` show them.
+pub fn tier_picks(v: View, l: Line, local: Option<Entry>, task: str) -> Vec<Picked> {
+    let out: Vec<Picked> = []
+    for t in modelcmp.tiers.TIERS {
+        let own = tier_pick(v, l, v.store, task, t.name)
+        let pick = or_local(v, own, local, v.store, task, t.name)
+        out.push(Picked { pick, local: of(pick) != of(own) })
+    }
+    out
+}
+
+// ---------- prices and text ----------
+
+/// `$1.5`, or `free`.
+pub fn usd(x: f64) -> str { if x == 0.0 { "free" } else { "$$${modelcmp.fmt.money(x)}" } }
+
+/// A model's blended price as `usd`: after a `~` when it is the list one, `-` when unknown.
+pub fn price(m: modelcmp.model.Model, cached: f64) -> str {
+    let .Some(q) = m.quoted(cached) else { return "-" }
+    "${if q.1 { "~" } else { "" }}${usd(m.offers[q.0].blended(cached))}"
+}
+
+/// What a tier's line of `modelcmp recommend` shows, as recommend in the TUI picks them, after
+/// `tiers_said`.
+pub const RECOMMEND_LEGEND: str = "The best model for each task at each price: {tiers}. Each line shows name [key] · $$ per 1M tokens · score on the task. ★ marks your favorite, with \"not recommended\" when it is not among the task's best models. Under a favorite, recommended: names the model the tier would pick without it. A model that runs free on your machine takes a tier when it scores higher."
+
+/// When a task of your own is the one to pick, where a built-in one has its `when`.
+pub const CUSTOM_WHEN: str = "work that fits it, even when a built-in task fits too"
+
+/// When agents use the task of your own `t`: what you wrote, over a built-in task that fits too,
+/// which the TUI leaves unsaid.
+pub fn custom_when(store: modelcmp.store.Store, t: str) -> str {
+    if store.about.get_cloned(t) is .Some(a) { "$a, even when a built-in task fits too" } else { CUSTOM_WHEN.clone() }
+}
+
+/// `name · $price · score` for a frontier entry, `name [key] · $price · score` with `keyed`,
+/// `★ name ...` when it is your favorite for the task, the `score` as `line_shown` has it.
+pub fn priced(m: modelcmp.model.Model, score: str, keyed: bool, favorite: bool, cached: f64) -> str {
+    let key = if keyed { " [${m.key}]" } else { "" }
+    "${if favorite { "★ " } else { "" }}${m.name}$key · ${price(m, cached)} · $score"
+}
+
+pub fn truncate(s: str, n: u64) -> str {
+    if std.text.char_count(s) <= n { return s.clone() }
+    if n == 0 { return "" }
+    let out = ""
+    let k: u64 = 0
+    for c in s.chars() {
+        k += 1
+        if k == n { break }
+        std.text.push_scalar(mut out, c)
+    }
+    out.push("…")
+    out
+}
+
+fn or_dash(s: str) -> str { if s.is_empty() { "-" } else { s.clone() } }
+
+/// `s` in a cell `n` characters wide, on its left or on its right.
+pub fn left(s: str, n: u64) -> str { "$s${std.text.repeat(" ", n.saturating_sub(std.text.char_count(s)))}" }
+pub fn right(s: str, n: u64) -> str { "${std.text.repeat(" ", n.saturating_sub(std.text.char_count(s)))}$s" }
+
+/// A download's size as said to you: `4.7 GB`, or `640 MB` under one.
+pub fn gb(bytes: u64) -> str {
+    let b = bytes.to_f64()
+    if b < 1.0e9 { "${modelcmp.fmt.fixed(b / 1.0e6, 0)} MB" } else { "${modelcmp.fmt.fixed(b / 1.0e9, 1)} GB" }
+}
+
+// ---------- which models show ----------
+
+/// Via of a model you have no access to.
+pub const OUT_OF_REACH: str = "not available"
+
+/// Said with access to no model, when every model is shown instead.
+pub const NO_ACCESS: str = "no harness models found, showing all models"
+
+/// Said by a key that acts on the selected models when none is.
+pub const NO_SELECTED: str = "no selected models: space selects the one under the cursor"
+
+/// Whether `m` is one to use: any with `all`, else the ones you have access to, or every model
+/// when you have access to none (`any` is whether you have access to one).
+pub fn in_reach(m: modelcmp.model.Model, all: bool, any: bool) -> bool { all || m.available || !any }
+
+/// A harness as Via names it, short so a model's harnesses fit on its line. The dropdown says
+/// which is which.
+pub fn short(harness: str) -> str {
+    let long = ["opencode", "claude", "codex", "gemini", "copilot", "ollama", "llama-cli"]
+    let names = ["oc", "cc", "cx", "gem", "cp", "oll", "llm"]
+    for i in 0..7 { if long[i] == harness { return names[i].clone() } }
+    harness.clone()
+}
+
+/// The names a search finds `harness` by: its own, then the short one when it has another.
+pub fn via_names(harness: str) -> str { if short(harness) == harness { harness.clone() } else { "$harness ${short(harness)}" } }
+
+/// What a search reads of `m`'s Via: each harness by its names, joined by ", ".
+pub fn via_text(m: modelcmp.model.Model) -> str { std.text.join(m.via.map({ h => via_names(h) }), ", ") }
+
+/// Via as shown: the harnesses, or `OUT_OF_REACH` for a model you have no access to.
+pub fn shown_via(m: modelcmp.model.Model, any: bool) -> Vec<str> { if in_reach(m, false, any) { m.via.clone() } else { [OUT_OF_REACH.clone()] } }
+
+/// The harnesses `via` names, the download (`get`) standing for `OUT_OF_REACH`.
+pub fn via_harnesses(m: modelcmp.model.Model, any: bool, get: bool) -> Vec<str> { shown_via(m, any).filter({ v => !get || v != OUT_OF_REACH }) }
+
+/// `shown_via` on one line, "-" with no harness: `claude, opencode, pi`. `get` is the mark of a
+/// download `x` offers in the TUI (`↓ 2.5 GB`), which follows the harnesses and stands for
+/// `OUT_OF_REACH`, as in the table; empty with none.
+pub fn via(m: modelcmp.model.Model, any: bool, get: str) -> str { or_dash("${std.text.join(via_harnesses(m, any, !get.is_empty()), ", ")} $get".trim()) }
+
+/// Whether `i` is excluded: with `e`, or by the TUI's filters (`left_out_by`). Recommendations
+/// skip it.
+pub fn excluded(v: View, i: u64) -> bool { v.store.excluded.contains(v.data.models[i].key) || left_out_by(v, i, false).is_some() }
+
+/// What of the TUI's filters excludes `i`: an entry left out of its Dev, Price or Via dropdown,
+/// as `OpenAI left out in Dev`, the entries picked in one, as `≤$2 picked in Price`, or a bound
+/// typed with `>` or `<`, as `Coding≥60`. `download` is whether `x` can download it (`via_out`).
+pub fn left_out_by(v: View, i: u64, download: bool) -> Option<str> {
+    let m = v.data.models[i]
+    let s = v.store
+    for d in m.devs() { if s.dev_not.contains(d) { return .Some("$d left out in Dev") } }
+    // The price only with a level left out, as it is slow to find.
+    if s.price_not is .Some(l) { if price_out(v.cost(i), s) { return .Some("${modelcmp.tiers.level_label(l)} left out in Price") } }
+    if via_out(m, s, v.any, download) {
+        let by = if download { modelcmp.launch.DOWNLOAD.clone() } else { std.text.join(shown_via(m, v.any), ", ") }
+        return .Some("$by left out in Via")
+    }
+    if !picked(v, i, s.dev_pick, [], .None, .None) { return .Some("${std.text.join(s.dev_pick, ", ")} picked in Dev") }
+    if s.price_pick is .Some(l) {
+        if modelcmp.cols.applies(modelcmp.cols.PRICE, s.hide) && !picked(v, i, [], [], .Some(l), .None) { return .Some("${modelcmp.tiers.level_label(l)} picked in Price") }
+    }
+    if !picked(v, i, [], s.via_pick, .None, .None) { return .Some("${std.text.join(s.via_pick, ", ")} picked in Via") }
+    for b in s.bounds {
+        let .Some(at) = modelcmp.cols.by_id(b.col) else { continue }
+        if !in_bound(v, i, b, at) { return .Some(bound_said_in(s, b, at)) }
+    }
+    .None
+}
+
+/// Whether `i` is within a bound typed in the TUI on `cols.COLS[at]`: every model is in one that
+/// does not apply (`cols.applies`).
+fn in_bound(v: View, i: u64, b: modelcmp.store.Bound, at: u64) -> bool {
+    let col = modelcmp.cols.TEXT + at
+    if !modelcmp.cols.applies(col, v.store.hide) || modelcmp.cols.pick_gone(v.store.bench, col) { return true }
+    let .Some(x) = modelcmp.cols.col_value(v.data.models[i], at, v.store.bench, v.cached) else { return false }
+    modelcmp.cols.meets(at, modelcmp.cols.stored_bench(v.store.bench, col), x, b.min ?? std.f64.NEG_INFINITY, b.max ?? std.f64.INFINITY)
+}
+
+/// `bound_said` for a bound the settings keep, named by the benchmark picked in its column.
+fn bound_said_in(s: modelcmp.store.Store, b: modelcmp.store.Bound, at: u64) -> str {
+    let col = modelcmp.cols.TEXT + at
+    let bench = modelcmp.cols.stored_bench(s.bench, col)
+    bound_said(bench ?? modelcmp.cols.col_name(col), col, b.min ?? std.f64.NEG_INFINITY, b.max ?? std.f64.INFINITY, bench)
+}
+
+/// The bounds the settings keep that apply, as the TUI says them after its tab.
+pub fn bounds_said(s: modelcmp.store.Store) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in s.bounds {
+        let .Some(at) = modelcmp.cols.by_id(b.col) else { continue }
+        let col = modelcmp.cols.TEXT + at
+        if modelcmp.cols.applies(col, s.hide) && !modelcmp.cols.pick_gone(s.bench, col) { out.push(bound_said_in(s, b, at)) }
+    }
+    out
+}
+
+/// A bound as the TUI says it after its tab, `Coding≥60` or `Price≤2.0`, `name` the header of the
+/// column at cursor index `col`, `bench` picked in its dropdown.
+pub fn bound_said(name: str, col: u64, lo: f64, hi: f64, bench: Option<str>) -> str {
+    let sign = if lo.is_finite() { "≥" } else { "≤" }
+    let x = if lo.is_finite() { lo } else { hi }
+    // Via's bound is on the download's size, wherever it is said.
+    if col == modelcmp.cols.VIA { return "size$sign${gb((x * 1.0e9).to_u64())}" }
+    // The level label would repeat what the number says.
+    let said = if col == modelcmp.cols.PRICE { modelcmp.fmt.money(x) } else if modelcmp.cols.numeric(col) is .Some(c) { modelcmp.cols.shown(c, x, false, bench) } else { modelcmp.fmt.plain(x) }
+    "$name$sign$said"
+}
+
+/// What of a dropdown filters: the entries picked in Dev, Price or Via, or the ones left out.
+@derive(Copy, Eq)
+pub enum Pick { Dev, Price, Via, DevNot, PriceNot, ViaNot }
+
+pub struct Said { pick: Pick, text: str }
+
+/// The entries picked in the TUI's Dev, Price and Via dropdowns and left out of them, as the
+/// TUI says them after its tab: `Dev=OpenAI`, `Price≤$2`, `Via≠claude`, each after its kind.
+pub fn picks_said(s: modelcmp.store.Store) -> Vec<Said> {
+    let v: Vec<Said> = []
+    if !s.dev_pick.is_empty() { v.push(Said { pick: .Dev, text: "Dev=${std.text.join(s.dev_pick, ",")}" }) }
+    if s.price_pick is .Some(n) {
+        let l = modelcmp.tiers.level_label(n)
+        if modelcmp.cols.applies(modelcmp.cols.PRICE, s.hide) { v.push(Said { pick: .Price, text: if l.starts_with("≤") { "Price$l" } else { "Price=$l" } }) }
+    }
+    if !s.via_pick.is_empty() { v.push(Said { pick: .Via, text: "Via=${std.text.join(s.via_pick, ",")}" }) }
+    if !s.dev_not.is_empty() { v.push(Said { pick: .DevNot, text: "Dev≠${std.text.join(s.dev_not, ",")}" }) }
+    if s.price_not is .Some(n) {
+        // Leaving out a level's "up to" is asking for more than it: `Price>$2`, but `Price≠free`.
+        let l = modelcmp.tiers.level_label(n)
+        v.push(Said { pick: .PriceNot, text: if l.starts_with("≤") { "Price>${modelcmp.text.after_first(l, "≤")}" } else { "Price≠$l" } })
+    }
+    if !s.via_not.is_empty() { v.push(Said { pick: .ViaNot, text: "Via≠${std.text.join(s.via_not, ",")}" }) }
+    v
+}
+
+/// The entries of a pick or of what is left out, none for the price's level.
+pub fn pick_list(s: modelcmp.store.Store, p: Pick) -> Vec<str> {
+    match p {
+        .Dev => s.dev_pick.clone(),
+        .Via => s.via_pick.clone(),
+        .DevNot => s.dev_not.clone(),
+        .ViaNot => s.via_not.clone(),
+        _ => [],
+    }
+}
+
+/// Whether a `price` is at or under the level left out (`Store.price_not`).
+pub fn price_out(price: Option<f64>, s: modelcmp.store.Store) -> bool {
+    let .Some(l) = s.price_not else { return false }
+    if price is .Some(x) { x <= modelcmp.tiers.LEVELS[l] } else { false }
+}
+
+/// Whether every harness that has `m` is left out (`Store.via_not`). One `x` can download
+/// (`download`, which only the TUI knows) is out only with "↓ downloadable" left out, whoever else has it.
+pub fn via_out(m: modelcmp.model.Model, s: modelcmp.store.Store, any: bool, download: bool) -> bool {
+    if download { return left_out(s, modelcmp.launch.DOWNLOAD) }
+    if s.via_not.is_empty() { return false }
+    let on = shown_via(m, any)
+    for h in on { if !left_out(s, h) { return false } }
+    !on.is_empty()
+}
+
+/// Whether `entry` of the Via dropdown is left out.
+pub fn left_out(s: modelcmp.store.Store, entry: str) -> bool { s.via_not.contains(entry) }
+
+/// Whether `i` is among the entries picked in the TUI's Dev, Price (a level of `tiers.LEVELS`) and
+/// Via dropdowns, each any when none is. `download` is whether `x` can download it, which only the
+/// TUI knows: with None a pick of it is passed over.
+pub fn picked(v: View, i: u64, dev: Vec<str>, via: Vec<str>, price: Option<u64>, download: Option<bool>) -> bool {
+    let m = v.data.models[i]
+    if !dev.is_empty() {
+        let some = false
+        for d in m.devs() { if dev.contains(d) { some = true } }
+        if !some { return false }
+    }
+    if price is .Some(l) {
+        let .Some(c) = v.cost(i) else { return false }
+        if c > modelcmp.tiers.LEVELS[l] { return false }
+    }
+    let asked = false
+    for h in via {
+        if h == modelcmp.launch.DOWNLOAD {
+            let .Some(can) = download else { continue }
+            if can { return true }
+        } else if shown_via(m, v.any).contains(h) { return true }
+        asked = true
+    }
+    !asked
+}
+
+/// Models the user should see: the ones in reach, with `selected` only the selected ones.
+/// Unlike `S` in the TUI, it leaves out a selected model out of reach, as an agent cannot call it.
+pub fn visible(v: View, all: bool, selected: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..v.data.models.len() {
+        let m = v.data.models[i]
+        if in_reach(m, all, v.any) && (!selected || v.store.marked.contains(m.key)) { out.push(i) }
+    }
+    out
+}
+
+/// The models you have and can use: only they are recommended.
+pub fn usable(v: View) -> Vec<u64> { visible(v, false, false).filter({ i => !excluded(v, i) }) }
+
+// ---------- the detail page ----------
+
+/// A line of the detail page, and the task whose fit it says, for the TUI to colour it.
+pub struct Detail { task: str = "", text: str }
+
+fn say(mut out: Vec<Detail>, text: str) { out.push(Detail { text: text.clone() }) }
+
+fn yes(b: bool) -> str { if b { "yes" } else { "no" } }
+
+/// Everything about one model, one line per entry. `get` is the mark of its download (`via`) and
+/// `size` the bytes of its GGUF copy, which the TUI knows.
+pub fn detail(v: View, i: u64, get: str, size: Option<u64>) -> Vec<Detail> {
+    let m = v.data.models[i]
+    let out: Vec<Detail> = []
+    say(mut out, "${m.name}${if excluded(v, i) { " (excluded)" } else { "" }}")
+    say(mut out, "  developer:  ${or_dash(m.developer)}")
+    say(mut out, "  country:    ${or_dash(m.country)}")
+    say(mut out, "  via:        ${via(m, v.any, get)}")
+    // What you'd pay and to whom, `~` as in the table; the list price when it is not yours.
+    // Per 1M tokens, as the providers below say.
+    let cost = "-"
+    if m.quoted(v.cached) is .Some(q) {
+        let o = m.offers[q.0]
+        let whom = if o.available { o.provider_name.clone() } else { "list price" }
+        let mark = if q.1 { "~" } else { "" }
+        cost = if o.input + o.output == 0.0 { "free  ($whom)" } else {
+            let read = if o.cache_read is .Some(c) { "$mark${modelcmp.fmt.money(c)}" } else { "-" }
+            "$mark${modelcmp.fmt.money(o.input)} in · $read cached · $mark${modelcmp.fmt.money(o.output)} out  ($whom)"
+        }
+    }
+    say(mut out, "  price:      $cost")
+    say(mut out, "  context:    ${modelcmp.fmt.ctx(m.context)} (max output ${modelcmp.fmt.ctx(m.max_output)})")
+    // What it takes on your machine, next to what it holds.
+    if size is .Some(b) { say(mut out, "  size:       ${gb(b)} (GGUF copy on Hugging Face)") }
+    // Under context: what the model costs in time, next to what it holds.
+    if m.tps is .Some(t) { say(mut out, "  speed:      ${modelcmp.fmt.fixed(t, 0)} tokens/s in OpenRouter's GPQA runs, thinking included (median)") }
+    if m.arena is .Some(a) { say(mut out, "  arena:      ${modelcmp.fmt.signed(a)}% net improvement in agent sessions (arena.ai)") }
+    for b in modelcmp.model.ARENA_BOARDS {
+        if m.arena_more.get_cloned(b.name) is .Some(r) { say(mut out, "  arena:      ${modelcmp.fmt.score(.Some(r))} ${std.text.lower(b.name)} rating (arena.ai)") }
+    }
+    say(mut out, "  features:   tools ${yes(m.tool_call)} · reasoning ${yes(m.reasoning)} · vision ${yes(m.vision)} · open weights ${yes(m.open_weights)}")
+    say(mut out, "  released:   ${or_dash(m.release)}   knowledge: ${or_dash(m.knowledge)}")
+    say(mut out, "  note:       ${v.store.notes.get_cloned(m.key) ?? "-"}")
+    say(mut out, "  favorite:   ${or_dash(std.text.join(v.store.favorite_for(m.key), ", "))}")
+    let first = true
+    for t in modelcmp.fit.TASKS {
+        let .Some(s) = modelcmp.fit.fit(m, t) else { continue }
+        if first {
+            say(mut out, "")
+            say(mut out, "  task fit (and what the score is from):")
+            first = false
+        }
+        let shown = line_shown(modelcmp.fit.Ranking { task: modelcmp.fit.task(t.name) }, s)
+        let by = if t.ranked is .Some(r) { ", ranked by $r" } else { "" }
+        out.push(Detail { task: t.name.clone(), text: "    ${left(t.name, 13)}${right(shown, 5)}  from ${modelcmp.fit.basis(t)}$by" })
+    }
+    if m.scores.len() > 0 {
+        say(mut out, "")
+        say(mut out, "  benchmarks (Epoch AI, FrontierCode from Cognition, best reasoning setting):")
+        for e in m.scores.entries_cloned() {
+            say(mut out, if e.0 == modelcmp.model.ALE_BENCH { "    ${left(e.0, 36)}${right(modelcmp.fmt.fixed(e.1, 0), 5)}  rating" } else { "    ${left(e.0, 36)}${right(modelcmp.fmt.fixed(e.1 * 100.0, 1), 5)}%" })
+        }
+    }
+    say(mut out, "")
+    // A page per line, as the details panel cuts a line at its width. Down here, as `o` opens them.
+    let links = m.links()
+    say(mut out, "  pages:      ${if links.is_empty() { "-" } else { links[0].url.clone() }}")
+    for k in 1..std.num.max(links.len(), 1) { say(mut out, "              ${links[k].url}") }
+    say(mut out, "")
+    say(mut out, "  providers ($$ per 1M tokens):")
+    // Each label over its column of the rows below.
+    say(mut out, "${std.text.repeat(" ", 26)}${right("in", 8)} ${right("cached", 8)} ${right("out", 8)}  model id")
+    for o in offers_shown(m, v.cached) {
+        // The prices before the id, which is what a panel 80 columns wide cuts.
+        let in_ = if o.unpriced { "-" } else { modelcmp.fmt.money(o.input) }
+        let read = if o.cache_read is .Some(c) { modelcmp.fmt.money(c) } else { "-" }
+        let out_ = if o.unpriced { "-" } else { modelcmp.fmt.money(o.output) }
+        // No padding left after an id without a harness, for a terminal to wrap.
+        say(mut out, std.text.trim_end("    ${if o.available { "●" } else { " " }} ${left(truncate(o.provider_name, 19), 20)}${right(in_, 8)} ${right(read, 8)} ${right(out_, 8)}  ${left(truncate(o.id, 33), 34)}${std.text.join(o.via, ", ")}"))
+    }
+    out
+}
+
+struct Listed { name: str, cost: f64, i: u64 }
+
+/// Available first, then cheapest, then by name; unknown price ("-") last.
+fn offers_shown(m: modelcmp.model.Model, cached: f64) -> Vec<modelcmp.model.Offer> {
+    let rows: Vec<Listed> = []
+    for i in 0..m.offers.len() {
+        let o = m.offers[i]
+        rows.push(Listed { name: std.text.lower(o.provider_name), cost: if o.unpriced { std.f64.MAX } else { o.blended(cached) }, i })
+    }
+    rows.sort_by({ a, b =>
+        let x = m.offers[a.i]
+        let y = m.offers[b.i]
+        if x.available != y.available { return if x.available { .Less } else { .Greater } }
+        let c = a.cost.cmp(b.cost)
+        if c != .Equal { return c }
+        let n = a.name.cmp(b.name)
+        if n != .Equal { n } else { x.id.cmp(y.id) }
+    })
+    rows.map({ r => m.offers[r.i].clone() })
+}
+
+// ---------- the comparison ----------
+
+/// The best and the worst value of a row.
+@derive(Copy)
+pub struct Ends { best: f64, worst: f64 }
+
+/// A row of a comparison.
+pub struct Row {
+    label: str
+    cells: Vec<str>
+    /// The value of each cell, empty for rows not compared.
+    vals: Vec<Option<f64>> = []
+    /// Colouring every cell that has the best or the worst value; none when they all agree.
+    ends: Option<Ends> = .None
+    /// The cells holding a list price, drawn muted; empty off the price rows.
+    listed: Vec<bool> = []
+    /// Whether a higher value is the better, as the sort takes it: highest first, else lowest.
+    higher: bool = false
+    /// The group of columns the row is in, as the table's, split from the next by a rule: `""`
+    /// for the model, price and context rows at the top.
+    section: str = ""
+}
+
+fn row(label: str, section: str, vals: Vec<Option<f64>>, higher: bool, fmt: f64 -> str) -> Row {
+    let out = Row { label: label.clone(), cells: [], higher, section: section.clone() }
+    let lo: Option<f64> = .None
+    let hi: Option<f64> = .None
+    for x in vals {
+        let .Some(a) = x else { continue }
+        lo = .Some(a.min(lo ?? a))
+        hi = .Some(a.max(hi ?? a))
+    }
+    // As shown, like the verdict: 60.6 and 61.4 both read 61, and neither is the better.
+    let best = ""
+    let worst = ""
+    if lo is .Some(l) && hi is .Some(h) {
+        if fmt(l) != fmt(h) {
+            let e = if higher { Ends { best: h, worst: l } } else { Ends { best: l, worst: h } }
+            best = fmt(e.best)
+            worst = fmt(e.worst)
+            out.ends = .Some(e)
+        }
+    }
+    for x in vals {
+        let .Some(a) = x else {
+            out.cells.push("-")
+            out.vals.push(.None)
+            continue
+        }
+        let cell = fmt(a)
+        // A value that reads as the best or the worst is coloured as it.
+        let snapped = a
+        if out.ends is .Some(e) { if cell == best { snapped = e.best } else if cell == worst { snapped = e.worst } }
+        out.cells.push(cell)
+        out.vals.push(.Some(snapped))
+    }
+    out
+}
+
+/// A row's name, as the table's column is headed, and a task with none, as vision, by its name.
+fn head(id: str) -> str {
+    if modelcmp.cols.by_id(id) is .Some(c) { return modelcmp.cols.COLS[c].name.clone() }
+    "${std.text.ascii_upper_str(id[..1].clone())}${id[1..].clone()}"
+}
+
+fn price_row(v: View, models: Vec<u64>, id: str, of: modelcmp.model.Offer -> f64) -> Row {
+    // A list price, yours having none, after a `~` as in the table, and as there neither the
+    // best nor the worst: it has no value to colour.
+    let vals: Vec<Option<f64>> = []
+    let all: Vec<f64> = []
+    let listed: Vec<bool> = []
+    for i in models {
+        let m = v.data.models[i]
+        if m.quoted(v.cached) is .Some(q) {
+            let x = of(m.offers[q.0])
+            vals.push(if q.1 { .None } else { .Some(x) })
+            all.push(x)
+            listed.push(q.1)
+        } else {
+            vals.push(.None)
+            all.push(0.0)
+            listed.push(false)
+        }
+    }
+    let r = row(head(id), "", vals, false, { x => modelcmp.fmt.money(x) })
+    for k in 0..models.len() { if listed[k] { r.cells[k] = "~${modelcmp.fmt.money(all[k])}" } }
+    r.listed = listed
+    r
+}
+
+/// Rows for side-by-side comparison, named and ordered as the table's columns, with the
+/// model's first; Via as the table shows it, and a task as its line ranks it (`fit.line_score`). A
+/// model with no value in a row has a `-` there, so no column of the table seems to be missing.
+/// Only Arena, a task and the speed are left out, when no model has a value for them. `gets` has
+/// the mark of each model's download, empty for none.
+pub fn compare_rows(v: View, models: Vec<u64>, gets: Vec<str>) -> Vec<Row> {
+    let c = v.cached
+    let rows: Vec<Row> = [
+        Row { label: "Model", cells: models.map({ i => v.data.models[i].name.clone() }) },
+        // Blended, as the table's Price and the verdict take it.
+        price_row(v, models, "price", { o => o.blended(c) }),
+        price_row(v, models, "in", { o => o.input }),
+        // No cache discount: cached input costs full price.
+        price_row(v, models, "cache", { o => o.cache_read ?? o.input }),
+        price_row(v, models, "out", { o => o.output }),
+    ]
+    // Unknown is no context to rank.
+    let held: Vec<Option<f64>> = []
+    for i in models { held.push(if v.data.models[i].context > 0 { .Some(v.data.models[i].context.to_f64()) } else { .None }) }
+    rows.push(row(head("ctx"), "", held, true, { x => modelcmp.fmt.ctx(x.to_u64()) }))
+    for t in modelcmp.fit.TASKS {
+        // ECI as the table's column has it: the overall, or a benchmark picked there.
+        let eci = t.name == "overall"
+        if !eci && as_overall(v, models, t.name) { continue }
+        let r = ranking(v.store, t.name)
+        let vals = scores(v, models, r)
+        let some = eci
+        for x in vals { if x.is_some() { some = true } }
+        if !some { continue }
+        // A benchmark picked in the task's column, marked `*` as the table's header is.
+        rows.push(row("${head(if eci { "eci" } else { t.name })}${if r.bench.is_some() { "*" } else { "" }}", "scores", vals, true, { x => line_shown(r, x) }))
+    }
+    let speeds: Vec<Option<f64>> = []
+    let some = false
+    for i in models {
+        speeds.push(v.data.models[i].tps)
+        if v.data.models[i].tps.is_some() { some = true }
+    }
+    if some { rows.push(row(head("tps"), "speed", speeds, true, { x => modelcmp.fmt.fixed(x, 0) })) }
+    let via_row = Row { label: "Via", section: "via", cells: [] }
+    for k in 0..models.len() { via_row.cells.push(via(v.data.models[models[k]], v.any, if gets.is_empty() { "" } else { gets[k].clone() })) }
+    rows.push(via_row)
+    rows
+}
+
+fn scores(v: View, models: Vec<u64>, r: modelcmp.fit.Ranking) -> Vec<Option<f64>> { models.map({ i => modelcmp.fit.line_score(v.data.models[i], r) }) }
+
+/// The order of the models of a comparison by the column labelled `label`, highest first when
+/// `desc`, a model with no value last, and a column of text A-Z: the index of each in turn. Models
+/// that tie keep their order, as all do with no such column.
+pub fn compare_order(n: u64, cols: Vec<Row>, label: str, desc: bool) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    for c in cols {
+        if c.label != label { continue }
+        order.sort_by({ a, b => if !c.vals.is_empty() { by_value(c.vals[a], c.vals[b], desc) } else if desc { c.cells[b].cmp(c.cells[a]) } else { c.cells[a].cmp(c.cells[b]) } })
+        break
+    }
+    order
+}
+
+/// The row with its models in `order` (`compare_order`), so it need not be made again.
+pub fn Row.reorder(mut r: Row, order: Vec<u64>) {
+    r.cells = order.map({ i => r.cells[i].clone() })
+    // Empty off the rows that have none.
+    if !r.vals.is_empty() { r.vals = order.map({ i => r.vals[i] }) }
+    if !r.listed.is_empty() { r.listed = order.map({ i => r.listed[i] }) }
+}
+
+/// A line of the conclusion: a question, the model that wins it, and by how much.
+pub struct Verdict { question: str, winner: str, margin: str }
+
+/// The conclusion above a comparison: which model is cheaper, by how much against the runner-up,
+/// then a row per task (`task_verdict`). Values compare as shown, so two that print the same tie,
+/// and the winner names every tied model, except in a task's row, where the cheaper of a tie is
+/// the one worth paying for. With fewer than two models to compare, the winner is `-`.
+pub fn verdict(v: View, models: Vec<u64>) -> Vec<Verdict> {
+    // Each model's price once for every task, as it is slow to find.
+    let paid = models.map({ i => paid(v, i) })
+    let row = cheaper(v, models, paid)
+    // Left with fewer than two by a list price, when two have one, the row says so, not that
+    // data is missing.
+    if row.winner == "-" {
+        let known: u64 = 0
+        for i in models { if v.cost(i).is_some() { known += 1 } }
+        if known > 1 { row.margin = "only a list price (~)" }
+    }
+    let rows: Vec<Verdict> = [row]
+    for t in modelcmp.fit.TASKS {
+        if as_overall(v, models, t.name) { continue }
+        if task_verdict(v, models, paid, t.name) is .Some(r) { rows.push(r.clone()) }
+    }
+    rows
+}
+
+/// Whether `task` scores every one of `models` as overall does, as shown, so it adds nothing:
+/// vision, when they all take images.
+fn as_overall(v: View, models: Vec<u64>, task: str) -> bool {
+    if task == "overall" { return false }
+    for i in models {
+        let m = v.data.models[i]
+        let a = modelcmp.fit.task_score(m, task)
+        let b = modelcmp.fit.task_score(m, "overall")
+        if a.is_some() != b.is_some() { return false }
+        if a is .Some(x) && b is .Some(y) { if x.round_ties_even() != y.round_ties_even() { return false } }
+    }
+    true
+}
+
+/// The blended price you'd pay for `i`. A list price is not one: it wins nothing in the
+/// verdict, as in the rows below it.
+fn paid(v: View, i: u64) -> Option<f64> {
+    let m = v.data.models[i]
+    let .Some(q) = m.quoted(v.cached) else { return .None }
+    if q.1 { .None } else { .Some(m.offers[q.0].blended(v.cached)) }
+}
+
+struct Scored { i: u64, score: f64, paid: Option<f64> }
+
+/// For task `t`, the models worth paying for, best first: the best, then each cheaper one
+/// that scores less, cheaper than every one before it, so a dearer model that is no better
+/// is left out. The best alone is said against the runner-up. Your favorite for the task has
+/// a ★. None when fewer than two models have a score. Scored as the task's line is, by a
+/// benchmark picked in its column (`fit.line_score`).
+fn task_verdict(v: View, models: Vec<u64>, paid: Vec<Option<f64>>, t: str) -> Option<Verdict> {
+    let r = ranking(v.store, t)
+    let scored: Vec<Scored> = []
+    for k in 0..models.len() {
+        // As shown: 60.6 and 61.4 both read 61.
+        if modelcmp.fit.line_score(v.data.models[models[k]], r) is .Some(s) { scored.push(Scored { i: models[k], score: modelcmp.fit.line_rounded(r, s), paid: paid[k] }) }
+    }
+    if scored.len() < 2 { return .None }
+    // Best first, the cheaper of a tie first, an unknown or list price last.
+    scored.sort_by({ a, b =>
+        let by = b.score.cmp(a.score)
+        if by != .Equal { by } else { by_value(a.paid, b.paid, false) }
+    })
+    let front: Vec<Scored> = []
+    for s in scored {
+        let worth = true
+        for f in front {
+            let less = if s.paid is .Some(c) { if f.paid is .Some(fc) { c < fc } else { true } } else { false }
+            if !less { worth = false }
+        }
+        if worth { front.push(s.clone()) }
+    }
+    let said: Vec<str> = []
+    for k in 0..front.len() {
+        let f = front[k]
+        let at = "${line_shown(r, f.score)} (${price(v.data.models[f.i], v.cached)})"
+        said.push(if k == 0 { at } else { "${starred(v, t, f.i)} $at" })
+    }
+    if front.len() == 1 { said = ["${said[0]} vs ${line_shown(r, scored[1].score)}"] }
+    .Some(Verdict { question: t.clone(), winner: starred(v, t, front[0].i), margin: std.text.join(said, " · ") })
+}
+
+/// The model's name, after a ★ when it is your favorite for `t`.
+fn starred(v: View, t: str, i: u64) -> str { "${if v.store.is_favorite(.Some(t.clone()), v.data.models[i].key) { "★ " } else { "" }}${v.data.models[i].name}" }
+
+fn cheaper(v: View, models: Vec<u64>, paid: Vec<Option<f64>>) -> Verdict {
+    let vals: Vec<Entry> = []
+    for k in 0..models.len() { if paid[k] is .Some(c) { vals.push(Entry { i: models[k], score: c }) } }
+    vals.sort_by({ a, b => a.score.cmp(b.score) })
+    let question = "cheaper"
+    if vals.len() < 2 { return Verdict { question, winner: "-", margin: "not enough data" } }
+    let top = usd(vals[0].score)
+    let tied: Vec<str> = []
+    for e in vals {
+        if usd(e.score) != top { break }
+        tied.push(v.data.models[e.i].name.clone())
+    }
+    if tied.len() == vals.len() { return Verdict { question, winner: "tie: ${std.text.join(tied, ", ")}", margin: "$top each" } }
+    let next = usd(vals[tied.len()].score)
+    if tied.len() == 1 { return Verdict { question, winner: tied[0].clone(), margin: "$top vs $next" } }
+    Verdict { question, winner: "tie: ${std.text.join(tied, ", ")}", margin: "$top each, next $next" }
+}

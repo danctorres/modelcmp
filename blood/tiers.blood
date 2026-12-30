@@ -1,0 +1,44 @@
+/// Price levels and the tiers `--tier` names.
+namespace modelcmp.tiers
+
+/// Upper edges of the price levels in blended $/1M: free, then up to 0.5, 2, 5 and 15, then above.
+/// They fall between model families: Flash-Lite, Flash and Haiku, Sonnet and Pro, Opus, Fable.
+pub const LEVELS: [f64; 5] = [0.0, 0.5, 2.0, 5.0, 15.0]
+
+/// Price level of a blended price, 0 (free) to 5 (above the last edge).
+pub fn level(x: f64) -> u64 {
+    for i in 0..LEVELS.len() {
+        if !(x > LEVELS[i]) { return i }
+    }
+    LEVELS.len()
+}
+
+/// Name of price level `l`: `free`, `≤$0.5` ... `≤$15`, `>$15`.
+pub fn level_label(l: u64) -> str {
+    if l == 0 { return "free" }
+    if l < LEVELS.len() { return "≤$$${modelcmp.fmt.plain(LEVELS[l])}" }
+    ">$$${modelcmp.fmt.plain(LEVELS[LEVELS.len() - 1])}"
+}
+
+pub struct Tier {
+    name: str
+    /// The dearest it takes by default, in blended $/1M.
+    cap: f64
+    /// Whether you may set its cap (`modelcmp tier`): not `free`'s or `high`'s.
+    capped: bool
+}
+
+/// The tiers, edges of `LEVELS`: `free`, `low` up to Flash and Haiku, `mid` up to Sonnet and Pro,
+/// `high` any. A tier picks the best frontier entry at its price or under, so `high` the best, and
+/// two tiers the same model when none dearer that the next may take is better.
+pub const TIERS: [Tier; 4] = [
+    Tier { name: "free", cap: 0.0, capped: false },
+    Tier { name: "low", cap: 2.0, capped: true },
+    Tier { name: "mid", cap: 5.0, capped: true },
+    Tier { name: "high", cap: std.f64.INFINITY, capped: false },
+]
+
+pub fn capped(tier: str) -> bool {
+    for t in TIERS { if t.name == tier { return t.capped } }
+    false
+}

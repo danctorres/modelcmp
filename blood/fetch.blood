@@ -1,0 +1,114 @@
+/// Downloads, over Blood's own HTTPS client.
+namespace modelcmp.fetch
+
+/// Why a download failed, and the site's status when it answered with one.
+pub struct Failure { status: u16 = 0, why: str }
+
+/// How many times a download is asked for: a site that fails once often answers the next time.
+const TRIES: u64 = 3
+
+/// The most a download may be: 200 MiB.
+const MOST: u64 = 209715200
+
+/// Whether asking again can help: not for an answer that says the request itself is wrong.
+pub fn Failure.passing(f: Failure) -> bool { f.status < 400 || f.status >= 500 || f.status == 408 || f.status == 429 }
+
+fn once(url: str, agent: str, ms: u64) -> Vec<u8> needs { http.Client } fails { Failure } {
+    let t = http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
+    let req = http.ClientRequest.get(url).with_max_response_bytes(MOST).with_timeout(t).with_header("User-Agent", agent) catch { _ => fail Failure { why: "bad header" } }
+    let r = http.Client.execute(req) catch { e => fail Failure { status: e.status() ?? 0, why: short(e.describe(), url) } }
+    if r.status < 200 || r.status > 299 { fail Failure { status: r.status, why: "http status: ${r.status}" } }
+    r.body.clone()
+}
+
+/// `why` without the address, which whoever says it names on its own.
+fn short(why: str, url: str) -> str {
+    let head = "GET $url: "
+    if why.starts_with(head) { why[head.len()..].clone() } else { why.clone() }
+}
+
+/// `url`'s body. A failure that can pass is tried again, up to `TRIES` times and all within `secs`.
+pub fn request(url: str, agent: str, secs: u64) -> Vec<u8> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let end = std.sys.Clock.now() + secs * 1000000000
+    let tried: u64 = 0
+    loop {
+        tried += 1
+        let ms = end.saturating_sub(std.sys.Clock.now()) / 1000000
+        match try once(url, agent, if ms == 0 { 1 } else { ms }) {
+            .Ok(body) => return body,
+            .Err(e) => {
+                let pause = 500 * tried
+                if tried >= TRIES || !e.passing() || std.sys.Clock.now() + pause * 1000000 >= end { fail e }
+                std.tasks.sleep(std.time.millis(pause.to_i64())) catch { _ => fail e }
+            }
+        }
+    }
+}
+
+const AGENT: str = "blood-http"
+
+/// `url`'s body, given up on after `secs`, or why not, after the address.
+pub fn within(url: str, secs: u64) -> Result<Vec<u8>, str> needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    match try request(url, AGENT, secs) {
+        .Ok(body) => .Ok(body),
+        .Err(e) => .Err("$url: ${e.why}"),
+    }
+}
+
+/// Epoch's sitemaps of model pages, one after the other. All of them or none: a part of the
+/// list would drop the links to the pages it lacks without a word.
+pub fn epoch_pages(index: str) -> Result<Vec<u8>, str> needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let all: Vec<u8> = []
+    match within(index, 60) {
+        .Err(e) => return .Err(e),
+        .Ok(body) => {
+            for url in modelcmp.pages.model_sitemaps(std.text.from_utf8(body) ?? "") {
+                match within(url, 60) {
+                    .Err(e) => return .Err(e),
+                    .Ok(more) => all.append_cloned(more),
+                }
+            }
+        }
+    }
+    .Ok(all)
+}
+
+/// The version GitHub's answer names as the newest release, "0.2.0"; empty when it names none.
+pub fn release_tag(body: [u8]) -> str {
+    let v = std.json.Value.parse_bytes(body) ?? .Null
+    let .Some(t) = v.get_view("tag_name") else { return "" }
+    let tag = t.as_str() ?? ""
+    while tag.starts_with("v") { tag = tag[1..].clone() }
+    tag
+}
+
+/// The repo Hugging Face has under `id`, as it spells it, `Qwen/QwQ-32B` for `qwen/qwq-32b`:
+/// Some(None) when it has none, None when it did not say.
+fn hf_spelled(id: str) -> Option<Option<str>> needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    match try request("https://huggingface.co/api/models/$id", AGENT, 10) {
+        .Ok(body) => {
+            // A page in place of its answer, a proxy's, says nothing of the repo.
+            let v = std.json.Value.parse_bytes(body) ?? .Null
+            let .Some(x) = v.get_view("id") else { return .None }
+            let .Some(repo) = x.as_str() else { return .None }
+            .Some(.Some(repo))
+        }
+        // Its answers for a repo it does not have, or keeps private.
+        .Err(e) => if e.status == 401 || e.status == 404 { .Some(.None) } else { .None },
+    }
+}
+
+/// Asks Hugging Face for `ids`, eight at a time, and adds what it says to `found`. Not answering
+/// one, down or asked too much, it is not asked for the rest.
+pub fn hf_ask(ids: Vec<str>, mut found: std.Map<str, modelcmp.pages.Said>) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let at = modelcmp.files.now()
+    let i: u64 = 0
+    while i < ids.len() {
+        let some = ids.slice(i, std.num.min(i + 8, ids.len()))
+        i += 8
+        let said = std.tasks.par_map(some, { id => hf_spelled(id) })
+        let down = false
+        for j in 0..some.len() { if said[j] is .Some(repo) { found.insert(some[j].clone(), modelcmp.pages.Said { repo: repo.clone(), at }) } else { down = true } }
+        if down { return }
+    }
+}

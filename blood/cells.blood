@@ -1,0 +1,933 @@
+/// The screen the TUI draws on: styled cells, lines of styled text, scroll bars, boxes, and the
+/// theme's colours put in place of the terminal's once all is drawn.
+namespace modelcmp.tui
+
+// ---------- colours and styles ----------
+
+/// A colour, as `terminal.pack_color` packs it: 0 the terminal's default, its 16, or a true one. A
+/// developer's placeholder (`dev_color`) has a tag of its own, which `recolor` resolves.
+pub const RESET: u32 = 0
+pub const BLACK: u32 = 0x0100_0000
+pub const RED: u32 = 0x0100_0001
+pub const GREEN: u32 = 0x0100_0002
+pub const YELLOW: u32 = 0x0100_0003
+pub const BLUE: u32 = 0x0100_0004
+pub const MAGENTA: u32 = 0x0100_0005
+pub const CYAN: u32 = 0x0100_0006
+pub const DARK_GRAY: u32 = 0x0100_0008
+pub const LIGHT_GREEN: u32 = 0x0100_000a
+pub const LIGHT_BLUE: u32 = 0x0100_000c
+pub const LIGHT_MAGENTA: u32 = 0x0100_000d
+pub const LIGHT_CYAN: u32 = 0x0100_000e
+const ANSI_TAG: u32 = 1
+const RGB_TAG: u32 = 3
+const DEV_TAG: u32 = 4
+/// A style that leaves the colour as it is.
+const KEEP: u32 = 0xffff_ffff
+
+pub const BOLD: u16 = 1
+pub const DIM: u16 = 2
+pub const ITALIC: u16 = 4
+pub const UNDERLINE: u16 = 8
+const REVERSE: u16 = 32
+
+pub fn rgb(c: u32) -> u32 { (RGB_TAG << 24) | (c & 0xff_ffff) }
+
+@derive(Copy, Eq)
+pub struct Style { fg: u32 = KEEP, bg: u32 = KEEP, attr: u16 = 0 }
+
+pub fn fg(c: u32) -> Style { Style { fg: c } }
+pub fn on(c: u32) -> Style { Style { bg: c } }
+pub fn Style.with(s: Style, attr: u16) -> Style { Style { fg: s.fg, bg: s.bg, attr: s.attr | attr } }
+pub fn Style.bg_of(s: Style, c: u32) -> Style { Style { fg: s.fg, bg: c, attr: s.attr } }
+pub fn Style.fg_of(s: Style, c: u32) -> Style { Style { fg: c, bg: s.bg, attr: s.attr } }
+pub fn Style.no_bg(s: Style) -> bool { s.bg == KEEP }
+
+/// `over` on `s`: what it sets, and the rest as `s` has it.
+pub fn Style.patch(s: Style, over: Style) -> Style {
+    Style { fg: if over.fg == KEEP { s.fg } else { over.fg }, bg: if over.bg == KEEP { s.bg } else { over.bg }, attr: s.attr | over.attr }
+}
+
+// The terminal's own palette, so the colours are whatever the rice set. Text stays the default foreground.
+pub const ACCENT: u32 = MAGENTA
+pub const KEY: u32 = CYAN
+pub const MUTED: u32 = DARK_GRAY
+pub const GOOD: u32 = GREEN
+pub const BAD: u32 = RED
+/// A marked row's fill and its ✓, the ✓ of a ticked entry in a list and the count in the
+/// status bar. Light blue, and nothing else is drawn in it, so a palette's slot 12 is free to
+/// be whatever parts from the muted ☐ and parts its fill from the cursor's.
+pub const MARK: u32 = LIGHT_BLUE
+/// A favorite's ★ with no task at hand: gold, as stars are in mail clients and on GitHub.
+pub const STAR: u32 = YELLOW
+/// One colour per task in `TASKS` order: the ★ of its favorite and its name in recommend. Off
+/// the mark colour (light blue), the key hints' cyan, the worst value's red and yellow for a
+/// match; 16 colours leave no room to also skip the best's green, but no two are a pair.
+const TASK: [u32; 4] = [LIGHT_CYAN, GREEN, BLUE, LIGHT_MAGENTA]
+/// The colours of the tasks of your own: none is a built-in task's, nor the gold of a ★ with no
+/// task at hand, nor the red of the ✗ and the worst value, so its ★ and name say which.
+const OWN: [u32; 3] = [MAGENTA, LIGHT_GREEN, CYAN]
+/// What a search matched, as the filters after the tab that is on.
+pub const MATCH: u32 = YELLOW
+/// Developers' and harnesses' colours in the terminal's own theme: one per Via colour (`dev_color`).
+const DEVS: [u32; 7] = [BLUE, YELLOW, CYAN, MAGENTA, GREEN, LIGHT_MAGENTA, LIGHT_GREEN]
+/// Price levels (`tiers.LEVELS`) from free to the most expensive.
+pub const LEVEL: [u32; 6] = [GREEN, GREEN, CYAN, YELLOW, RED, MAGENTA]
+
+/// The cursor's fill, on a row, a column of compare or a name in recommend: between the borders
+/// of a frame or a box (`cursor_ends`), or between two bars of the accent off one (`cursor`).
+/// Drawn as the accent, which tells it from a marked row's, and painted as a faint grey
+/// (`fill`): a hue on a row says something of it, as a marked row's blue does, and the accent's
+/// is a developer's and a price level's too.
+const CURSOR: u32 = ACCENT
+pub const FILL: Style = Style { bg: CURSOR }
+/// The cursor's column in the table and compare, a fainter grey than its row (`COLUMN_WASH`),
+/// and bold where there is no faint fill to have.
+pub const COLUMN: u32 = LIGHT_MAGENTA
+/// The bars at the cursor's two ends.
+const EDGE: Style = Style { fg: ACCENT, bg: CURSOR, attr: BOLD }
+/// The cursor's cell in a scroll bar's thumb, and an arrow with more its way: the text's colour,
+/// which the grey track is not. No hue, the accent being the cursor's and the headers'.
+const AT: Style = Style { fg: RESET, attr: BOLD }
+/// A scroll bar's thumb, on the border that is its track.
+const THUMB: Style = Style { fg: RESET }
+/// The share of the mark colour in a marked row's fill with the terminal's own colours, in
+/// percent, the rest being its background: faint, as the row's colours are read on it. A theme
+/// has its own (`Palette.wash`).
+// ponytail: text on it reads at 2.2:1 or better, not the 3:1 it has on the background; past
+// that the palettes need retuning.
+const WASH: u32 = 12
+/// And of the text colour in the cursor's: the most that every theme reads on and tells from a
+/// marked row's fill, about what an editor's cursor line has.
+const CURSOR_WASH: u32 = 8
+/// And in the cursor's column: less than the row's, so the row stands out where they cross,
+/// and as much as tells it from the background in every theme.
+const COLUMN_WASH: u32 = 6
+/// And of a pill's colour in its fill behind a box, faded as the text around it.
+const PILL_FADE: u32 = 50
+/// The mark colour in that fill with the terminal's own colours, which do not tell their slot 12.
+// ponytail: one blue for a dark and a light terminal; ask for slot 12 (OSC 4) to follow the rice.
+const TERM_MARK: u32 = 0x5c9cff
+
+/// A developer's or harness's colour, as a placeholder `recolor` resolves to one of the theme's
+/// accents: a Via name's place in `harness.vias`, so no two share one, else the name's byte sum
+/// mod 210, which keeps it mod 7, 10 and 14 (`DEVS`, `Palette.accents`). omp, a fork of pi, has
+/// pi's, and llama-cli ollama's, your machine's: an eighth colour is more than the terminal's own
+/// seven or gameboy's.
+pub fn dev_color(name: str) -> u32 {
+    let dev = if name == "omp" { "pi" } else if name == modelcmp.model.LLAMA { modelcmp.model.OLLAMA.clone() } else { name.clone() }
+    let k: u32 = 0
+    for v in modelcmp.harness.vias() {
+        if v == "omp" || v == modelcmp.model.LLAMA { continue }
+        if v == dev { return (DEV_TAG << 24) | k }
+        k += 1
+    }
+    (DEV_TAG << 24) | (byte_sum(dev) % 210).to_u32()
+}
+
+fn byte_sum(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { n += s.byte(i).to_u64() }
+    n
+}
+
+/// A task's colour, or its tier's (`coding:low`), which is the task's; a task of your own has
+/// one of `OWN`, picked by its name.
+// ponytail: by name, so two of your own tasks can land on one colour; colour by place in
+// `Store.custom_tasks` if that shows.
+pub fn task_color(slot: str) -> u32 {
+    let task = modelcmp.text.before_first(slot, ":")
+    for i in 0..modelcmp.fit.TASKS.len() { if modelcmp.fit.TASKS[i].name == task { return TASK[i] } }
+    OWN[byte_sum(task) % OWN.len()]
+}
+
+// ---------- lines of text ----------
+
+@derive(Eq)
+pub struct Span { text: str, style: Style = Style {} }
+
+pub struct Line { spans: Vec<Span> = [], style: Style = Style {} }
+
+pub fn width(s: str) -> u64 { std.text.str_width(s) }
+
+pub fn raw(s: str) -> Span { Span { text: s.clone() } }
+pub fn styled(s: str, style: Style) -> Span { Span { text: s.clone(), style } }
+pub fn line(move spans: Vec<Span>) -> Line { Line { spans } }
+pub fn text(s: str) -> Line { Line { spans: [raw(s)] } }
+pub fn text_in(s: str, style: Style) -> Line { Line { spans: [raw(s)], style } }
+pub fn spaces(n: u64) -> Span { Span { text: std.text.repeat(" ", n) } }
+/// A section's name.
+pub fn heading(s: str) -> Line { text_in(s, Style { attr: BOLD }) }
+
+pub fn wide(spans: Vec<Span>) -> u64 {
+    let w: u64 = 0
+    for s in spans { w += width(s.text) }
+    w
+}
+pub fn Line.width(l: Line) -> u64 { wide(l.spans) }
+
+pub fn Line.to_text(l: Line) -> str {
+    let out = ""
+    for s in l.spans { out.push(s.text) }
+    out
+}
+
+pub fn widest(lines: Vec<Line>) -> u64 {
+    let w: u64 = 0
+    for l in lines { w = std.num.max(w, l.width()) }
+    w
+}
+
+/// `text` as words, a line each, for `wrapped`.
+pub fn words(s: str) -> Vec<Line> { s.split(" ").map({ w => text(w) }) }
+
+/// How a search hit is drawn, as in the table: yellow, bold and underlined.
+pub fn hit_style(s: Style) -> Style { Style { fg: MATCH, bg: s.bg, attr: s.attr | BOLD | UNDERLINE } }
+
+/// `l` with the chars `r` covers, counted from its start, drawn as search hits.
+pub fn lit_at(l: Line, r: Vec<modelcmp.search.Span>) -> Line {
+    if r.is_empty() { return l.clone() }
+    let out = Line { style: l.style }
+    // Each span's chars, counted from the line's start.
+    let at: u64 = 0
+    for s in l.spans {
+        let hit = hit_style(l.style.patch(s.style))
+        let first = true
+        for ch in s.text.chars() {
+            let c: u32 = ch
+            let style = if within(r, at) { hit } else { s.style }
+            at += 1
+            push_char(mut out.spans, c, style, first)
+            first = false
+        }
+    }
+    out
+}
+
+fn within(r: Vec<modelcmp.search.Span>, at: u64) -> bool {
+    for x in r { if at >= x.from && at < x.to { return true } }
+    false
+}
+
+/// Adds a char to the last of `spans` when it has the style and `fresh` does not part them.
+fn push_char(mut spans: Vec<Span>, c: u32, style: Style, fresh: bool) {
+    let n = spans.len()
+    if !fresh && n > 0 { if spans[n - 1].style == style { return std.text.push_scalar(mut spans[n - 1].text, c) } }
+    let s = Span { text: "", style }
+    std.text.push_scalar(mut s.text, c)
+    spans.push(s)
+}
+
+/// `l` with what the search `query` found in it drawn as hits, across its spans as it reads.
+pub fn lit(l: Line, query: str) -> Line { if query.is_empty() { l.clone() } else { lit_at(l, modelcmp.search.found(l.to_text(), query)) } }
+
+/// Hits moved `by` chars on.
+pub fn shifted(r: Vec<modelcmp.search.Span>, by: u64) -> Vec<modelcmp.search.Span> { r.map({ x => modelcmp.search.Span { from: x.from + by, to: x.to + by } }) }
+
+/// `spans` with a cell at each end: under the cursor those are its bars and the spans are on its
+/// fill, keeping their colours; else they are blank, so nothing moves when the cursor does.
+pub fn cursor(at: bool, spans: Vec<Span>) -> Vec<Span> {
+    let out: Vec<Span> = [if at { styled("▌", EDGE) } else { raw(" ") }]
+    for s in spans { out.push(Span { text: s.text.clone(), style: if at { s.style.patch(FILL) } else { s.style } }) }
+    out.push(if at { styled("▐", EDGE) } else { raw(" ") })
+    out
+}
+
+/// The start of `s` that fits in `cells` cells, a wide character taking two.
+pub fn fit(s: str, cells: u64) -> str {
+    let w: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        w += std.text.char_width(d.c)
+        if w > cells { break }
+        at += d.len
+    }
+    s[0..at].clone()
+}
+
+/// `s` cut with a `…` to `n` cells on screen, where a wide letter takes two.
+pub fn truncate_cells(s: str, n: u64) -> str {
+    let out = modelcmp.view.truncate(s, n)
+    while width(out) > n { out = modelcmp.view.truncate(out, std.text.char_count(out) - 1) }
+    out
+}
+
+/// What shows of a text, and the cells from its start to the cursor.
+pub struct Shown { text: str, at: u64 }
+
+/// What of `s` shows in `room` cells, `before` of them taken: from where it scrolls sideways
+/// to keep the cursor at byte `cur` in view, cut to the cells left. With the cells
+/// from there to the cursor, which the caller adds its own `before` to.
+pub fn in_view(before: u64, s: str, cur: u64, room: u64) -> Shown {
+    let start: u64 = 0
+    while start < cur && before + width(s[start..cur]) >= room { start += std.text.decode_char(s, start).len }
+    Shown { text: fit(s[start..s.len()], room.saturating_sub(before)), at: width(s[start..cur]) }
+}
+
+// ---------- wrapping ----------
+
+/// The line and cells an item of `wrapped_at` landed on.
+@derive(Copy)
+pub struct Landed { line: u64, from: u64, to: u64 }
+pub struct Wrapped { lines: Vec<Line> = [], at: Vec<Landed> = [] }
+
+/// `label` then `items` joined by `glue`, broken between items at `w`, continuation
+/// lines indented to the label. A break keeps the glue's punctuation ("," or " ·") at the end.
+pub fn wrapped(label: Vec<Span>, items: Vec<Line>, glue: Span, w: u64) -> Vec<Line> { wrapped_at(label, items, glue, w).lines }
+
+/// `wrapped`, with where each item landed.
+pub fn wrapped_at(label: Vec<Span>, items: Vec<Line>, glue: Span, max: u64) -> Wrapped {
+    let indent = wide(label)
+    let end = std.text.trim_end(glue.text)
+    let end_w = width(end)
+    let glue_w = width(glue.text)
+    let out = Wrapped {}
+    let cur = label.clone()
+    let w = indent
+    for item in items {
+        let iw = item.width()
+        // Room is kept for the punctuation a later break would add.
+        if w > indent && w + glue_w + iw + end_w > max {
+            if !end.is_empty() { cur.push(styled(end, glue.style)) }
+            out.lines.push(line(std.mem.replace(mut cur, [spaces(indent)])))
+            w = indent
+        } else if w > indent {
+            w += glue_w
+            cur.push(glue.clone())
+        }
+        out.at.push(Landed { line: out.lines.len(), from: w, to: w + iw })
+        w += iw
+        cur.append_cloned(item.spans)
+    }
+    out.lines.push(line(cur))
+    out
+}
+
+/// A char on its way to being wrapped.
+@derive(Copy)
+struct Ch { c: u32, style: Style }
+
+fn chars_w(v: Vec<Ch>) -> u64 {
+    let w: u64 = 0
+    for c in v { w += std.text.char_width(std.text.Char(c.c)) }
+    w
+}
+
+/// Puts `piece` on the last line after a space, else on a new line, else not at all.
+fn put_piece(mut lines: Vec<Vec<Ch>>, piece: Vec<Ch>, max: u64) -> bool {
+    let last = lines.len() - 1
+    let w = chars_w(lines[last])
+    let pw = chars_w(piece)
+    if w + (if w > 0 { 1 } else { 0 }) + pw <= max {
+        if w > 0 { lines[last].push(Ch { c: ' ', style: Style {} }) }
+        for c in piece { lines[last].push(c) }
+        return true
+    }
+    if pw > max { return false }
+    lines.push(piece.clone())
+    true
+}
+
+/// `spans` in lines of at most `max` cells: broken before a span that starts with a space, as
+/// a price after its name, then between words, and a word longer than a line where it reaches the
+/// end, so nothing is cut. A part that is a lone dot marks off the part after it: it goes on
+/// that part's line, and is dropped where that part starts one. Each piece keeps its span's
+/// style. The chars `hits` covers in the first part, where a search found the model name of a
+/// box, are drawn as hits, which leaves where it wraps as it was.
+pub fn wrap_spans(spans: Vec<Span>, max: u64, hits: Vec<modelcmp.search.Span>) -> Vec<Vec<Span>> {
+    let fits = wide(spans) <= max
+    if fits && hits.is_empty() { return [spans.clone()] }
+    let parts: Vec<Vec<Ch>> = []
+    for s in spans {
+        if parts.is_empty() || s.text.starts_with(" ") { parts.push([]) }
+        let last = parts.len() - 1
+        for ch in s.text.chars() {
+            let c: u32 = ch
+            parts[last].push(Ch { c, style: if last == 0 && within(hits, parts[0].len()) { hit_style(s.style) } else { s.style } })
+        }
+    }
+    if fits {
+        let all: Vec<Ch> = []
+        for p in parts { for c in p { all.push(c) } }
+        return [spans_of(all)]
+    }
+    let lines: Vec<Vec<Ch>> = [[]]
+    let dot: Vec<Ch> = []
+    for part in parts {
+        let from: u64 = 0
+        let to = part.len()
+        while from < to && part[from].c == ' ' { from += 1 }
+        while to > from && part[to - 1].c == ' ' { to -= 1 }
+        let piece: Vec<Ch> = []
+        for k in from..to { piece.push(part[k]) }
+        if piece.len() == 1 && piece[0].c == 0xb7 {
+            dot = piece
+            continue
+        }
+        if !dot.is_empty() {
+            let w = chars_w(lines[lines.len() - 1])
+            if w > 0 && w + 3 + chars_w(piece) <= max { let _ = put_piece(mut lines, dot, max) } else if w > 0 { lines.push([]) }
+            dot = []
+        }
+        if !put_piece(mut lines, piece, max) { put_words(mut lines, piece, max) }
+    }
+    lines.map({ l => spans_of(l) })
+}
+
+fn put_words(mut lines: Vec<Vec<Ch>>, piece: Vec<Ch>, max: u64) {
+    let at: u64 = 0
+    while at < piece.len() {
+        let word: Vec<Ch> = []
+        while at < piece.len() && piece[at].c != ' ' {
+            word.push(piece[at])
+            at += 1
+        }
+        at += 1
+        if word.is_empty() || put_piece(mut lines, word, max) { continue }
+        if !lines[lines.len() - 1].is_empty() { lines.push([]) }
+        for c in word {
+            let n = lines.len() - 1
+            if !lines[n].is_empty() && chars_w(lines[n]) + std.text.char_width(std.text.Char(c.c)) > max { lines.push([]) }
+            let k = lines.len() - 1
+            lines[k].push(c)
+        }
+    }
+}
+
+/// Back to spans, a run of one style each.
+fn spans_of(chars: Vec<Ch>) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for c in chars { push_char(mut out, c.c, c.style, false) }
+    out
+}
+
+// ---------- the screen ----------
+
+/// A cell: its glyph, or where its cluster of several scalars is in `Buf.pool` (`POOLED`), its
+/// colours, and in `act` what a click on it does when it is a scroll bar's (`click`).
+@derive(Copy, Eq)
+pub struct Cell { glyph: u32 = 32, fg: u32 = RESET, bg: u32 = RESET, act: u32 = 0, attr: u16 = 0, wide: u8 = 1 }
+pub const POOLED: u32 = 0x8000_0000
+
+pub struct Buf {
+    w: u64
+    h: u64
+    cells: Vec<Cell>
+    pool: Vec<str> = []
+}
+
+pub fn blank(w: u64, h: u64) -> Buf { Buf { w, h, cells: Vec.filled(w * h, Cell {}) } }
+
+pub fn Buf.at(b: Buf, x: u64, y: u64) -> Cell { if x < b.w && y < b.h { b.cells[y * b.w + x] } else { Cell {} } }
+
+/// What cell `x`, `y` shows, as a test or a click reads it.
+pub fn Buf.symbol(b: Buf, x: u64, y: u64) -> str {
+    let c = b.at(x, y)
+    if c.glyph & POOLED != 0 { b.pool[(c.glyph & ~POOLED).to_u64()].clone() } else { std.text.from_scalar(c.glyph) }
+}
+
+/// The row `y` as text.
+pub fn Buf.row(b: Buf, y: u64) -> str {
+    let out = ""
+    let x: u64 = 0
+    while x < b.w {
+        out.push(b.symbol(x, y))
+        x += std.num.max(b.at(x, y).wide.to_u64(), 1)
+    }
+    out
+}
+
+fn dress(mut c: Cell, s: Style) {
+    if s.fg != KEEP { c.fg = s.fg }
+    if s.bg != KEEP { c.bg = s.bg }
+    c.attr = c.attr | s.attr
+}
+
+/// Draws `s` from `x` in at most `max` cells, and returns the column after it.
+pub fn Buf.put(mut b: Buf, x: u64, y: u64, s: str, max: u64, style: Style) -> u64 {
+    if y >= b.h || x >= b.w { return x }
+    let end = x + std.num.min(b.w - x, max)
+    let to = x
+    let i: u64 = 0
+    let n = s.len()
+    let base = y * b.w
+    while i < n && to < end {
+        let c = s.byte(i)
+        // Printable ASCII with none after that could join it, most of what is drawn.
+        if c >= 32 && c < 127 && (i + 1 == n || s.byte(i + 1) < 128) {
+            b.cells[base + to].glyph = c.to_u32()
+            b.cells[base + to].wide = 1
+            dress(mut b.cells[base + to], style)
+            to += 1
+            i += 1
+            continue
+        }
+        let k = std.text.cluster_at(s, i)
+        let d = std.text.decode_char(s, i)
+        let w = k.width
+        if w == 0 || d.c < 32 || (d.c >= 127 && d.c < 160) {
+            i = k.end
+            continue
+        }
+        if to + w > end { break }
+        let glyph: u32 = d.c
+        if i + d.len < k.end {
+            glyph = POOLED | b.pool.len().to_u32()
+            b.pool.push(s[i..k.end].clone())
+        }
+        b.cells[base + to].glyph = glyph
+        b.cells[base + to].wide = w.to_u8()
+        dress(mut b.cells[base + to], style)
+        // The cells under a wide glyph, which it hides.
+        for j in 1..w { b.cells[base + to + j] = Cell {} }
+        to += w
+        i = k.end
+    }
+    to
+}
+
+/// `r` cut to the screen.
+fn Buf.cut(b: Buf, r: modelcmp.app.Rect) -> modelcmp.app.Rect {
+    let x = std.num.min(r.x, b.w)
+    let y = std.num.min(r.y, b.h)
+    modelcmp.app.Rect { x, y, w: std.num.min(r.w, b.w - x), h: std.num.min(r.h, b.h - y) }
+}
+
+pub fn Buf.restyle(mut b: Buf, area: modelcmp.app.Rect, style: Style) {
+    let r = b.cut(area)
+    for y in r.y..r.y + r.h { for i in y * b.w + r.x..y * b.w + r.x + r.w { dress(mut b.cells[i], style) } }
+}
+
+/// `r` emptied for a box drawn over it, and a glyph of two cells its left edge cuts blanked: a
+/// frame never sends the cell after such a glyph, so the terminal would show the glyph's right
+/// half where the box's left border is.
+pub fn Buf.clear(mut b: Buf, area: modelcmp.app.Rect) {
+    let r = b.cut(area)
+    for y in r.y..r.y + r.h {
+        for i in y * b.w + r.x..y * b.w + r.x + r.w { b.cells[i] = Cell {} }
+        if r.x > 0 && b.cells[y * b.w + r.x - 1].wide > 1 { b.blank_glyph(y * b.w + r.x - 1) }
+    }
+}
+
+fn Buf.blank_glyph(mut b: Buf, i: u64) {
+    b.cells[i].glyph = 32
+    b.cells[i].wide = 1
+}
+
+/// `s` right-aligned in `w` cells from `x`.
+pub fn Buf.put_right(mut b: Buf, x: u64, y: u64, s: str, w: u64, style: Style) {
+    let pad = w.saturating_sub(std.text.char_count(s))
+    let _ = b.put(x, y, std.text.repeat(" ", pad), pad, style)
+    let _ = b.put(x + pad, y, s, w - pad, style)
+}
+
+/// `l` in the row `y`, `w` cells from `x` on.
+pub fn Buf.put_line(mut b: Buf, l: Line, x: u64, y: u64, w: u64) {
+    let r = b.cut(modelcmp.app.Rect { x, y, w, h: 1 })
+    if r.w == 0 || r.h == 0 { return }
+    b.restyle(r, l.style)
+    let end = r.x + r.w
+    let at = r.x
+    for s in l.spans { at = b.put(at, r.y, s.text, end - at, l.style.patch(s.style)) }
+    if l.width() <= r.w { return }
+    // Cut short, it ends in a `…`, not on the right half of a glyph of two cells.
+    let last = r.y * b.w + end - 1
+    let half = r.w > 1 && b.cells[last - 1].wide > 1
+    b.blank_glyph(last)
+    let to = if half { last - 1 } else { last }
+    b.cells[to].glyph = 0x2026
+    b.cells[to].wide = 1
+    dress(mut b.cells[to], fg(MUTED))
+}
+
+/// The cursor on row `y`: its fill between the columns `left` and `right`, the borders of the
+/// frame or the box, which stay as they are, the one at `right` being the scroll bar's.
+pub fn Buf.cursor_ends(mut b: Buf, left: u64, right: u64, y: u64) {
+    b.restyle(modelcmp.app.Rect { x: left + 1, y, w: right.saturating_sub(left + 1), h: 1 }, FILL)
+}
+
+/// A solid label like a bar module; returns the column after it.
+pub fn Buf.pill(mut b: Buf, x: u64, y: u64, s: str, color: u32, max: u64) -> u64 { b.put(x, y, " $s ", max, chip(color)) }
+
+/// Dark on `c`, bold: a pill, and the harness a model runs on (`H`) in Via, so it stands out.
+pub fn chip(c: u32) -> Style { Style { fg: BLACK, bg: c, attr: BOLD } }
+
+// ---------- scroll bars ----------
+
+/// Where a view is in what it scrolls over: the first row or column shown, how many show, and
+/// of how many.
+@derive(Copy)
+pub struct Scrolled { top: u64 = 0, shown: u64 = 0, n: u64 = 0 }
+
+/// What a click on a cell of a scroll bar does, kept in the cell for `Buf.clicks` to find, so a
+/// box drawn over the bar takes its clicks with its cells. `ARROW` or `TRACK`, plus one for the
+/// columns' bar, and `by` how far to go.
+const ARROW: u32 = 1
+const TRACK: u32 = 3
+fn click(kind: u32, by: i64) -> u32 { (kind << 16) | (std.num.clamp(by, -0x8000, 0x7fff) + 0x8000).to_u32() }
+
+/// Every cell of a scroll bar that a click does something on, and what: an arrow moves a screen
+/// its way (`hit`), for a phone or a mouse with no sideways wheel, and a cell of the track goes
+/// as far as it says, on a click or a drag along it.
+pub fn Buf.clicks(b: Buf) -> Vec<modelcmp.app.More> {
+    let out: Vec<modelcmp.app.More> = []
+    for i in 0..b.cells.len() {
+        let act = b.cells[i].act
+        if act == 0 { continue }
+        let by = (act & 0xffff).to_i64() - 0x8000
+        let kind = act >> 16
+        let m: modelcmp.app.Mouse = if kind == ARROW { .Scroll(by) } else if kind == ARROW + 1 { .Cols(by) } else if kind == TRACK { .Page(by) } else { .Across(by) }
+        out.push(modelcmp.app.More { x: i % b.w, y: i / b.w, act: m })
+    }
+    out
+}
+
+@derive(Copy)
+struct At { x: u64, y: u64 }
+
+fn Buf.bar_cell(mut b: Buf, p: At, glyph: u32, style: Style, act: u32) {
+    if p.x >= b.w || p.y >= b.h { return }
+    let i = p.y * b.w + p.x
+    // The border is the bar's, grey under the thumb in a box too: a row's fill stops before it.
+    b.cells[i].fg = MUTED
+    b.cells[i].bg = RESET
+    b.cells[i].attr = b.cells[i].attr & ~BOLD
+    if glyph != 0 {
+        b.cells[i].glyph = glyph
+        b.cells[i].wide = 1
+        dress(mut b.cells[i], style)
+    }
+    b.cells[i].act = act
+}
+
+/// A scroll bar on the `given` cells of a border, its track, where not everything shows, as an
+/// editor's: an arrow at each end, in the text's colour where there is more that way, which a
+/// click on it pages to, and grey where there is not, and between them a thumb as long as the
+/// share that shows, three cells at least down a border, and as far along as the view is. Every
+/// box that scrolls has these. The row or column `cur` the cursor is on is a block on the thumb:
+/// it moves along the thumb with the cursor, and the thumb moves on once it is at its end. A
+/// click on the track, or a drag along it, takes the cursor there, or the view where there is no
+/// cursor. Where the cursor stops at some lines only, as on the keys', `stops` are those lines,
+/// and a click moves it by as many stops as take it to the line clicked. `seen` rows or columns
+/// are in view, which is not `at`'s share where their widths differ.
+fn Buf.scrollbar(mut b: Buf, given: Vec<At>, across: bool, at: Scrolled, cur: Option<u64>, stops: Vec<u64>, seen: u64) {
+    let top = at.top
+    let shown = at.shown
+    let n = at.n
+    if shown >= n || given.is_empty() { return }
+    // Along a border an arrow has a blank cell on each side, where there is room, as the lines
+    // of a screen part the ones down a border from what is above and below them.
+    let pad = across && given.len() >= 9
+    let cells = given.clone()
+    if pad {
+        for i in [0u64, 2u64, given.len() - 3, given.len() - 1] { if given[i].x < b.w && given[i].y < b.h { b.blank_glyph(given[i].y * b.w + given[i].x) } }
+        cells = given.slice(1, given.len() - 1)
+    }
+    let kind: u32 = if across { 1 } else { 0 }
+    let edge: u64 = if pad { 2 } else { 1 }
+    let track = if cells.len() > 2 * edge { cells.slice(edge, cells.len() - edge) } else { [] }
+    if !track.is_empty() {
+        let slots = track.len()
+        let least: u64 = if across { 1 } else { 3 }
+        let len = std.num.clamp((shown * slots + n - 1) / n, std.num.min(least, slots), slots)
+        // At an end of the track only when the view is at that end.
+        let room = slots - len
+        let steps = n - shown
+        let start = (std.num.min(top, steps) * room + steps / 2) / steps
+        if room > 1 { start = std.num.clamp(start, if top > 0 { 1 } else { 0 }, room - (if top < steps { 1 } else { 0 })) }
+        // In the thumb while the cursor is in view, as far along it as along the view, from its
+        // first cell, on the first row or column in view, to its last.
+        let mark: Option<u64> = .None
+        if cur is .Some(c) {
+            mark = if c >= top && c - top < seen { .Some(start + ((c - top) * (len - 1) + (seen - 1) / 2) / std.num.max(seen - 1, 1)) } else { .Some(std.num.min(c * slots / n, slots - 1)) }
+        }
+        for i in 0..slots {
+            let part = i >= start && i < start + len
+            // Where a click here goes: the cursor as far down the list as the cell is down the
+            // track, or with no cursor the view, the thumb's middle on the cell.
+            let by: i64 = 0
+            if cur is .Some(c) {
+                if mark != .Some(i) {
+                    let to = i * (n - 1) / std.num.max(slots - 1, 1)
+                    by = if stops.is_empty() { to.to_i64() - c.to_i64() } else { stop_at(stops, to) - stop_at(stops, c) }
+                }
+            } else if !part && room > 0 {
+                // In half cells, the thumb's middle on the cell's.
+                by = ((std.num.min((2 * i + 1).saturating_sub(len), 2 * room) * steps + room) / (2 * room)).to_i64() - top.to_i64()
+            }
+            // The thumb is a heavy line on the border's light one, and the cursor's cell a block
+            // on it. It moves by whole cells: with half a cell at an end, and the block over one,
+            // it looked longer and shorter as it went.
+            let act = click(TRACK + kind, by)
+            // Every cell of the track, the cursor's too, which goes nowhere: a drag is held to
+            // the track's ends by them (`along`).
+            if mark == .Some(i) { b.bar_cell(track[i], 0x2588, AT, act) }
+            else if part { b.bar_cell(track[i], if across { 0x2501 } else { 0x2503 }, THUMB, act) }
+            else { b.bar_cell(track[i], 0, THUMB, act) }
+        }
+    }
+    let first = cells[0]
+    let last = cells[cells.len() - 1]
+    let back = top > 0
+    let on = top + shown < n
+    // The one with more to go to last, where a single cell has both.
+    for live in [false, true] {
+        let style = if live { AT } else { fg(MUTED) }
+        if back == live { b.bar_cell(first, if across { 0x25c0 } else { 0x25b2 }, style, if live { click(ARROW + kind, -1) } else { 0 }) }
+        if on == live { b.bar_cell(last, if across { 0x25b6 } else { 0x25bc }, style, if live { click(ARROW + kind, 1) } else { 0 }) }
+    }
+}
+
+/// The last stop at or before a line, the first for a line above them all.
+fn stop_at(stops: Vec<u64>, l: u64) -> i64 {
+    let k: u64 = 0
+    for s in stops { if s <= l { k += 1 } }
+    k.saturating_sub(1).to_i64()
+}
+
+/// The rows' bar, on the right border column `x` from row `y` down the rows that show.
+pub fn Buf.vbar(mut b: Buf, x: u64, y: u64, at: Scrolled, cur: Option<u64>) { b.vbar_on(x, y, at, cur, []) }
+
+/// `vbar` where the cursor stops at the lines `stops` only.
+pub fn Buf.vbar_on(mut b: Buf, x: u64, y: u64, at: Scrolled, cur: Option<u64>, stops: Vec<u64>) {
+    let cells: Vec<At> = []
+    for k in y..y + at.shown { cells.push(At { x, y: k }) }
+    b.scrollbar(cells, false, at, cur, stops, at.shown)
+}
+
+/// The columns' bar, on the cells `from..to` of the bottom border `y`. `seen` of them are in view.
+pub fn Buf.hbar(mut b: Buf, y: u64, from: u64, to: u64, at: Scrolled, cur: Option<u64>, seen: u64) {
+    let cells: Vec<At> = []
+    for x in from..std.num.max(from, to) { cells.push(At { x, y }) }
+    b.scrollbar(cells, true, at, cur, [], seen)
+}
+
+// ---------- boxes ----------
+
+/// The first line in view of a list `shown` lines tall with the cursor on `sel`: where it was,
+/// `top`, moved only as far as it takes to show the cursor, as the table scrolls.
+pub fn list_top(top: u64, sel: u64, shown: u64) -> u64 { std.num.clamp(top, sel.saturating_sub(std.num.max(shown, 1) - 1), sel) }
+
+/// Where a box scrolled to `top` is among its `n` lines or entries, for its bottom border.
+pub fn position(top: u64, shown: u64, n: u64) -> str { " ${std.num.min(top + 1, n)}-${std.num.min(top + shown, n)} of $n " }
+
+/// A rounded box, its border in the text's colour so it stands out from the grey table frame and
+/// what is dimmed behind it, `foot` at the right of its bottom line. What is behind it in `area`
+/// fades, so the box is what shows.
+pub fn Buf.box(mut b: Buf, area: modelcmp.app.Rect, r: modelcmp.app.Rect, title: str, foot: str) {
+    b.restyle(area, Style { attr: DIM })
+    b.clear(r)
+    if r.w < 2 || r.h < 2 { return }
+    let right = r.x + r.w - 1
+    let bottom = r.y + r.h - 1
+    let across = std.text.repeat("─", r.w - 2)
+    let _ = b.put(r.x, r.y, "╭$across╮", r.w, Style {})
+    let _ = b.put(r.x, bottom, "╰$across╯", r.w, Style {})
+    for y in r.y + 1..bottom {
+        let _ = b.put(r.x, y, "│", 1, Style {})
+        let _ = b.put(right, y, "│", 1, Style {})
+    }
+    let _ = b.put(r.x + 1, r.y, title, r.w - 2, Style { attr: BOLD })
+    let fw = std.num.min(width(foot), r.w - 2)
+    let _ = b.put(right - fw, bottom, foot, fw, fg(MUTED))
+}
+
+/// Where an overlay with these lines sits: centred, as wide as its widest line or title, or as
+/// `area` where that would leave one cell on a side, the table's border showing there by its own.
+pub fn overlay_rect(area: modelcmp.app.Rect, title: str, lines: Vec<Line>) -> modelcmp.app.Rect {
+    let w = std.num.max(widest(lines) + 4, std.text.char_count(title) + 6)
+    if w + 4 > area.w { w = area.w }
+    let h = std.num.min(lines.len() + 2, area.h)
+    modelcmp.app.Rect { x: area.x + (area.w - w) / 2, y: area.y + (area.h - h) / 2, w, h }
+}
+
+/// Lines `from..to` of an overlay.
+@derive(Copy)
+pub struct Lines { from: u64 = 0, to: u64 = 0 }
+pub fn Lines.len(l: Lines) -> u64 { l.to.saturating_sub(l.from) }
+
+/// How many of an overlay's `pin` lines stay put under the others, which scroll: all of them in
+/// a box too short for every line, unless they would leave the others no row.
+pub fn pinned(lines: u64, shown: u64, pin: Lines) -> u64 { if lines > shown && pin.len() < shown { pin.len() } else { 0 } }
+
+/// Where an overlay's lines went, and where the view is in them, which its bar says.
+@derive(Copy)
+pub struct Over { text: modelcmp.app.Rect, at: Scrolled }
+
+/// A centred box showing `lines` from `scroll` on, which is clamped to the content. The lines
+/// `pin`, which say what the cursor is on, stay at the bottom of a box too short for every line
+/// (`pinned`). The first `head` lines, a grid's heading, and the last `tail`, a list's hint, are
+/// none of what its bottom border counts. The rest of `area` is dimmed.
+pub fn Buf.overlay(mut b: Buf, area: modelcmp.app.Rect, title: str, lines: Vec<Line>, scroll: u64, head: u64, tail: u64, pin: Lines) -> Over {
+    let r = overlay_rect(area, title, lines)
+    let rows = r.h.saturating_sub(2)
+    let under = pinned(lines.len(), rows, pin)
+    let shown = rows - under
+    let len = lines.len() - under
+    let top = std.num.min(scroll, len.saturating_sub(shown))
+    // Where you are; the keys are in the status bar.
+    let n = len - head - tail
+    let foot = if n + head > shown && shown > 0 { position(top.saturating_sub(head), shown - std.num.min(head.saturating_sub(top), shown), n) } else { "" }
+    b.box(area, r, " ${modelcmp.view.truncate(title, std.num.max(r.w.saturating_sub(4), 1))} ", foot)
+    // Inside the border, a cell of padding either side.
+    let inner = modelcmp.app.Rect { x: r.x + 2, y: r.y + 1, w: r.w.saturating_sub(4), h: rows }
+    let y = inner.y
+    let k: u64 = 0
+    for i in 0..lines.len() {
+        if under > 0 && i >= pin.from && i < pin.to { continue }
+        if k >= top && k < top + shown {
+            b.put_line(lines[i], inner.x, y, inner.w)
+            y += 1
+        }
+        k += 1
+    }
+    if under > 0 { for i in pin.from..pin.to { b.put_line(lines[i], inner.x, inner.y + shown + i - pin.from, inner.w) } }
+    let at = Scrolled { top, shown, n: len }
+    if r.w > 0 { b.vbar(r.x + r.w - 1, inner.y, at, .None) }
+    Over { text: inner, at }
+}
+
+// ---------- the theme's colours ----------
+
+/// What the drawn colours become: the theme's palette, or with none the terminal's own, whose
+/// background and 16 colours it may have told.
+pub struct Paint { theme: Option<u64> = .None, accents: Vec<u32> = [], term_bg: Option<u32> = .None, slots: Vec<u32> = [] }
+
+/// Whether a faint fill can be mixed.
+pub fn Paint.faint(p: Paint) -> bool { p.theme.is_some() || p.term_bg.is_some() }
+
+fn tag(c: u32) -> u32 { c >> 24 }
+
+/// A drawn colour in the theme's palette, or the terminal's own.
+fn Paint.resolve(p: Paint, c: u32) -> u32 {
+    let k = (c & 0xff_ffff).to_u64()
+    if p.theme is .Some(t) {
+        if tag(c) == DEV_TAG { return rgb(p.accents[k % p.accents.len()]) }
+        return if tag(c) == ANSI_TAG { rgb(modelcmp.themes.THEMES[t].ansi[k]) } else { c }
+    }
+    if tag(c) == DEV_TAG { DEVS[k % DEVS.len()] } else { c }
+}
+
+/// Perceived brightness, 0 to 255.
+fn lum(c: u32) -> f64 { 0.2126 * ((c >> 16) & 255).to_f64() + 0.7152 * ((c >> 8) & 255).to_f64() + 0.0722 * (c & 255).to_f64() }
+
+/// The brighter or the dimmer half of a drawn colour, whichever is furthest from the theme's
+/// background in perceived brightness, so a solid fill reads in a dark and a light theme alike.
+fn Paint.contrasting(p: Paint, c: u32, t: u64) -> u32 {
+    if tag(c) != ANSI_TAG { return p.resolve(c) }
+    let i = (c & 7).to_u64()
+    let dim = modelcmp.themes.THEMES[t].ansi[i]
+    let bright = modelcmp.themes.THEMES[t].ansi[i + 8]
+    let bg = lum(modelcmp.themes.THEMES[t].bg)
+    rgb(if (lum(dim) - bg).abs() > (lum(bright) - bg).abs() { dim } else { bright })
+}
+
+/// The background `bg` with `share` percent of `c` in it.
+fn wash(c: u32, bg: u32, share: u32) -> u32 {
+    if tag(c) != RGB_TAG { return c }
+    let out: u32 = 0
+    for shift in [16u32, 8u32, 0u32] { out = (out << 8) | ((((c >> shift) & 255) * share + ((bg >> shift) & 255) * (100 - share)) / 100) }
+    rgb(out)
+}
+
+/// The share of the text colour in the cursor's fills, which are grey: its row's and its
+/// column's. 0 for any other colour.
+fn grey(c: u32) -> u32 { if c == CURSOR { CURSOR_WASH } else if c == COLUMN { COLUMN_WASH } else { 0 } }
+
+/// Swap the terminal colours for the theme's after drawing, so the drawing code keeps naming
+/// terminal colours: the 16, default text, and a developer's placeholder (see `dev_color`).
+/// Backgrounds with no colour get the theme's; with the terminal's own colours they stay
+/// transparent.
+pub fn Buf.recolor(mut b: Buf, p: Paint) {
+    // Most cells are of a few colours: the last pair is kept, not worked out again.
+    let was = Cell {}
+    let now = Cell {}
+    let some = false
+    for i in 0..b.cells.len() {
+        let c = b.cells[i]
+        if !some || c.fg != was.fg || c.bg != was.bg || c.attr != was.attr || (now.act != 0) || c.glyph != was.glyph && special(c, p) {
+            was = c
+            now = p.cell(c)
+            some = true
+            b.cells[i] = now
+            // What it did to the glyph is this cell's alone.
+            now.act = if now.glyph != c.glyph || special(c, p) { 1 } else { 0 }
+            b.cells[i].act = c.act
+        } else {
+            b.cells[i].fg = now.fg
+            b.cells[i].bg = now.bg
+            b.cells[i].attr = now.attr
+        }
+    }
+}
+
+/// Whether what `c` becomes goes by its glyph.
+fn special(c: Cell, p: Paint) -> bool { !p.faint() && (c.bg == COLUMN || c.bg == CURSOR) }
+
+fn Paint.cell(p: Paint, given: Cell) -> Cell {
+    let c = given
+    // A pill behind a box (`DIM`) fades as the rest does, which faint does to no background: its
+    // fill half mixed into the background, else, with no colours to mix, its colour as text.
+    if c.fg == BLACK && c.bg != RESET && c.attr & DIM != 0 {
+        if p.theme is .Some(t) {
+            let bg = modelcmp.themes.THEMES[t].bg
+            c.fg = rgb(bg)
+            c.bg = wash(p.contrasting(c.bg, t), bg, PILL_FADE)
+            return c
+        }
+        let r = p.resolve(c.bg)
+        if p.term_bg is .Some(bg) && !p.slots.is_empty() && tag(r) == ANSI_TAG {
+            c.bg = wash(rgb(p.slots[(r & 15).to_u64()]), bg, PILL_FADE)
+            return c
+        }
+        // A selected row's solid fill is black on the mark too, and stays.
+        if p.term_bg.is_some() || c.bg != MARK {
+            c.fg = c.bg
+            c.bg = RESET
+        }
+    }
+    // Nor a faint column: its cells are bold there, but for the rule under its header.
+    if !p.faint() && c.bg == COLUMN {
+        c.bg = RESET
+        if c.glyph != 0x2500 && c.glyph != 0x253c { c.attr = c.attr | BOLD }
+    }
+    // The terminal's own colours with its background unknown have no faint fill: the cursor
+    // is a reverse-video bar there, its two ends part of it and colours off it so it reads
+    // as one. A pill in the accent keeps its fill.
+    if !p.faint() && c.bg == CURSOR && c.fg != BLACK {
+        if c.glyph == 0x258c || c.glyph == 0x2590 { c.glyph = 32 }
+        c.fg = RESET
+        c.bg = RESET
+        c.attr = c.attr | REVERSE
+        return c
+    }
+    if p.theme is .Some(t) {
+        // A pill is the only black text (see `pill`), and the dim half of a palette is too close
+        // to its own background to read on: give it the theme's background as its text and the
+        // half of its fill colour that stands furthest from it, which is dark in a light theme.
+        if c.fg == BLACK {
+            c.fg = rgb(modelcmp.themes.THEMES[t].bg)
+            c.bg = p.contrasting(c.bg, t)
+            return c
+        }
+        c.fg = if c.fg == RESET { rgb(modelcmp.themes.THEMES[t].text) } else { p.resolve(c.fg) }
+        // Any other text on a colour is a marked row's or the cursor's: the fill is faint, so the
+        // text reads on it.
+        let bg = modelcmp.themes.THEMES[t].bg
+        let share = grey(c.bg)
+        c.bg = if c.bg == RESET { rgb(bg) } else if share > 0 { wash(rgb(modelcmp.themes.THEMES[t].text), bg, share) } else { wash(p.resolve(c.bg), bg, modelcmp.themes.THEMES[t].wash) }
+        return c
+    }
+    c.fg = p.resolve(c.fg)
+    if c.bg == RESET { return c }
+    if p.term_bg is .Some(bg) && c.fg != BLACK {
+        // The terminal does not tell its text colour: white on a dark background, else black.
+        let share = grey(c.bg)
+        c.bg = if share > 0 { wash(rgb(if lum(bg) < 128.0 { 0xffffff } else { 0 }), bg, share) } else { wash(rgb(TERM_MARK), bg, WASH) }
+        return c
+    }
+    // A pill in a harness's colour (`chip`) is in the one its name has off it.
+    c.bg = p.resolve(c.bg)
+    c
+}

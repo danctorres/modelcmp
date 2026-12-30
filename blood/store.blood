@@ -1,0 +1,697 @@
+/// Marks, exclusions, notes, per-task favorites, the theme, the columns left out and your keys,
+/// keyed by model key. ~/.config/modelcmp/user.json
+namespace modelcmp.store
+
+/// A bound typed with `>` (`min`) or `<` (`max`) in the TUI, on the column `--min` and `--max`
+/// call `col`.
+@derive(Eq)
+pub struct Bound {
+    col: str
+    min: Option<f64> = .None
+    max: Option<f64> = .None
+}
+
+/// When a file was written and its inode: each save renames a new file in, so the inode tells two
+/// saves apart within one tick of the filesystem's coarse clock.
+@derive(Copy, Eq)
+pub struct Stamp { ns: i64, inode: u64 }
+
+pub struct Store {
+    path: str = ""
+    /// The file's stamp when this process last read or wrote it, to spot another writer.
+    mtime: Option<Stamp> = .None
+    /// Why the file could not be read, when it exists: saving over it would lose it.
+    unreadable: Option<str> = .None
+    /// What went wrong reading the file, for the caller to show: the TUI's screen hides stderr.
+    warning: Option<str> = .None
+    /// Marks (space in the TUI), kept until deselected.
+    marked: Vec<str> = []
+    /// Models you have but cannot use; recommendations skip them.
+    excluded: std.BTreeSet<str> = std.BTreeSet.new()
+    /// Developers and countries left out with `e` in the TUI's Dev dropdown: their models are
+    /// excluded too.
+    dev_not: Vec<str> = []
+    /// Harnesses left out with `e` in the Via dropdown: a model only they have is excluded too.
+    via_not: Vec<str> = []
+    /// The price level (`tiers.LEVELS`) left out with `e` in the Price dropdown: models at or
+    /// under it are excluded too.
+    price_not: Option<u64> = .None
+    /// Developers and countries picked in the TUI's Dev dropdown: the models of the others are
+    /// excluded, unless `--dev` is given.
+    dev_pick: Vec<str> = []
+    /// Entries picked in the Via dropdown, as `dev_pick`.
+    via_pick: Vec<str> = []
+    /// The price level (`tiers.LEVELS`) picked in the Price dropdown, as `dev_pick`.
+    price_pick: Option<u64> = .None
+    /// The bounds typed with `>` and `<` in the TUI, as `dev_pick`.
+    bounds: Vec<Bound> = []
+    /// Column id -> the benchmark picked in its dropdown in the TUI, which the column shows and
+    /// ranks a task's line by, in the TUI as in the CLI.
+    bench: std.BTreeMap<str, str> = std.BTreeMap.new()
+    notes: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// `slot` -> your favorite model for it, one `--tier`'s of a task, which `--tier` picks
+    /// over the computed one. A task in a key that is no built-in task is a task of your own
+    /// (`custom_tasks`).
+    favorite: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// Model key -> the harness you run it on (`H`, `modelcmp harness <harness> <model>`).
+    runs_on: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// The harness `--cmd` and `--id` go by when none is asked for and it has the model
+    /// (`P`, `modelcmp harness`); a model's own comes first.
+    harness: str = ""
+    /// The folder of the `.gguf` files you downloaded (`modelcmp models-dir`).
+    models_dir: str = ""
+    /// The memory a model runs in on this machine, in GB (`modelcmp memory`).
+    memory: Option<f64> = .None
+    /// What each task of your own is about, in your words, by its name: agents choose it by that.
+    /// One with no model yet is a task by it alone.
+    about: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// Task of your own -> the benchmark that ranks it (`fit.all_benches`). One is a task by it alone.
+    ranked: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// A theme's name, picked with `t`; empty is the terminal's colours.
+    theme: str = ""
+    /// The columns left out of the TUI's table with `|`, by `cols.col_id`.
+    hide: std.BTreeSet<str> = std.BTreeSet.new()
+    /// The issues of a refresh silenced with `z` in the TUI, by their text.
+    silenced: std.BTreeSet<str> = std.BTreeSet.new()
+    /// The keys you bound in the TUI's `?`: each key the TUI has by default -> the
+    /// one you gave its action. Only the changed ones.
+    keys: std.BTreeMap<u8, u8> = std.BTreeMap.new()
+    /// Your price caps of tiers, in blended $/1M (`modelcmp tier`), over `tiers.TIERS`'.
+    tiers: std.BTreeMap<str, f64> = std.BTreeMap.new()
+    /// The version the TUI last opened as: a different one plays the intro again.
+    seen: str = ""
+    /// What a newer modelcmp wrote and this one does not know, kept for it.
+    extra: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+}
+
+/// The `favorite` key of one `--tier` of a task: `coding:low`.
+pub fn slot(task: str, tier: str) -> str { "$task:$tier" }
+
+/// The slots of one task: one per tier.
+pub fn task_slots(task: str) -> Vec<str> {
+    let v: Vec<str> = []
+    for t in modelcmp.tiers.TIERS { v.push(slot(task, t.name)) }
+    v
+}
+
+/// A task's name as `fav` and `--task` take it: lowercase with `-` for spaces, so that it needs
+/// no quoting. One that is no built-in task is a task of your own (`custom_tasks`).
+pub fn task_name(s: str) -> Result<str, str> {
+    let name = std.text.lower(std.text.join(std.text.split_whitespace(s), "-"))
+    if name.is_empty() { return .Err("a task needs a name") }
+    if name.contains(":") { return .Err("a task's name cannot contain ':', which separates the task from the tier") }
+    .Ok(name)
+}
+
+// ---------- JSON ----------
+
+fn text_list(v: std.json.Value) -> Option<Vec<str>> {
+    if !v.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let .Some(x) = v.at_view(i) else { return .None }
+        let .Some(s) = x.as_str() else { return .None }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+fn text_set(v: std.json.Value) -> Option<std.BTreeSet<str>> {
+    let .Some(list) = text_list(v) else { return .None }
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    for s in list { out.insert(s.clone()) }
+    .Some(out)
+}
+
+fn text_map(v: std.json.Value) -> Option<std.BTreeMap<str, str>> {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let .Some(s) = values[i].as_str() else { return .None }
+                out.insert(keys[i].clone(), s)
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+/// A number that may be left out: `null` reads as none.
+fn maybe_f64(v: std.json.Value) -> Option<Option<f64>> {
+    if v.is_null() { return .Some(.None) }
+    let .Some(x) = v.as_f64() else { return .None }
+    .Some(.Some(x))
+}
+
+fn maybe_u64(v: std.json.Value) -> Option<Option<u64>> {
+    if v.is_null() { return .Some(.None) }
+    let .Some(x) = v.as_u64() else { return .None }
+    .Some(.Some(x))
+}
+
+fn read_bounds(v: std.json.Value) -> Option<Vec<Bound>> {
+    if !v.is_array() { return .None }
+    let out: Vec<Bound> = []
+    for i in 0..v.len() {
+        let .Some(x) = v.at_view(i) else { return .None }
+        let .Some(c) = x.get_view("col") else { return .None }
+        let .Some(col) = c.as_str() else { return .None }
+        let b = Bound { col }
+        if x.get_view("min") is .Some(m) {
+            let .Some(n) = maybe_f64(m) else { return .None }
+            b.min = n
+        }
+        if x.get_view("max") is .Some(m) {
+            let .Some(n) = maybe_f64(m) else { return .None }
+            b.max = n
+        }
+        out.push(b)
+    }
+    .Some(out)
+}
+
+/// Reads one field of the file into `s`; false when its value is not of the field's type, which
+/// leaves the field as it was. Pins of older files go to `pinned`.
+fn read_field(mut s: Store, mut pinned: std.BTreeSet<str>, key: str, v: std.json.Value) -> bool {
+    let lists = ["marked", "dev_not", "via_not", "dev_pick", "via_pick"]
+    for l in lists {
+        if l != key { continue }
+        let .Some(x) = text_list(v) else { return false }
+        if key == "marked" { s.marked = x } else if key == "dev_not" { s.dev_not = x } else if key == "via_not" { s.via_not = x } else if key == "dev_pick" { s.dev_pick = x } else { s.via_pick = x }
+        return true
+    }
+    let sets = ["pinned", "favorites", "excluded", "hide", "silenced"]
+    for l in sets {
+        if l != key { continue }
+        let .Some(x) = text_set(v) else { return false }
+        if key == "excluded" { s.excluded = x } else if key == "hide" { s.hide = x } else if key == "silenced" { s.silenced = x } else { pinned = x }
+        return true
+    }
+    let maps = ["bench", "notes", "favorite", "preferred", "runs_on", "about", "ranked"]
+    for l in maps {
+        if l != key { continue }
+        let .Some(x) = text_map(v) else { return false }
+        if key == "bench" { s.bench = x } else if key == "notes" { s.notes = x } else if key == "runs_on" { s.runs_on = x } else if key == "about" { s.about = x } else if key == "ranked" { s.ranked = x } else { s.favorite = x }
+        return true
+    }
+    let texts = ["harness", "models_dir", "theme", "seen"]
+    for l in texts {
+        if l != key { continue }
+        let .Some(x) = v.as_str() else { return false }
+        if key == "harness" { s.harness = x } else if key == "models_dir" { s.models_dir = x } else if key == "theme" { s.theme = x } else { s.seen = x }
+        return true
+    }
+    if key == "price_not" || key == "price_pick" {
+        let .Some(x) = maybe_u64(v) else { return false }
+        if key == "price_not" { s.price_not = x } else { s.price_pick = x }
+        return true
+    }
+    if key == "memory" {
+        let .Some(x) = maybe_f64(v) else { return false }
+        s.memory = x
+        return true
+    }
+    if key == "bounds" {
+        let .Some(x) = read_bounds(v) else { return false }
+        s.bounds = x
+        return true
+    }
+    if key == "keys" {
+        let .Some(x) = text_map(v) else { return false }
+        let out: std.BTreeMap<u8, u8> = std.BTreeMap.new()
+        for e in x.entries_cloned() {
+            if e.0.len() != 1 || e.1.len() != 1 { return false }
+            out.insert(e.0.byte(0), e.1.byte(0))
+        }
+        s.keys = out
+        return true
+    }
+    if key == "tiers" {
+        let out: std.BTreeMap<str, f64> = std.BTreeMap.new()
+        match v {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let .Some(x) = values[i].as_f64() else { return false }
+                    out.insert(keys[i].clone(), x)
+                }
+            }
+            _ => return false,
+        }
+        s.tiers = out
+        return true
+    }
+    s.extra.insert(key.clone(), v.clone())
+    true
+}
+
+fn put_list(mut w: std.json.Writer, key: str, xs: Vec<str>, always: bool) {
+    if xs.is_empty() && !always { return }
+    w.key(key)
+    w.begin_array()
+    for x in xs { w.str(x) }
+    w.end_array()
+}
+
+fn put_map(mut w: std.json.Writer, key: str, m: std.BTreeMap<str, str>, always: bool) {
+    if m.is_empty() && !always { return }
+    w.key(key)
+    w.begin_object()
+    for e in m.entries_cloned() {
+        w.key(e.0)
+        w.str(e.1)
+    }
+    w.end_object()
+}
+
+fn put_text(mut w: std.json.Writer, key: str, x: str) {
+    if x.is_empty() { return }
+    w.key(key)
+    w.str(x)
+}
+
+fn put_f64(mut w: std.json.Writer, key: str, x: Option<f64>) {
+    let .Some(v) = x else { return }
+    w.key(key)
+    w.f64(v)
+}
+
+fn put_u64(mut w: std.json.Writer, key: str, x: Option<u64>) {
+    let .Some(v) = x else { return }
+    w.key(key)
+    w.u64(v)
+}
+
+fn put_value(mut w: std.json.Writer, v: std.json.Value) {
+    match v {
+        .Null => w.null(),
+        .Bool { value } => w.bool(value),
+        .Number { value } => w.raw(value.text) ?? w.null(),
+        .Str { value } => w.str(value),
+        .List { items } => {
+            w.begin_array()
+            for i in 0..items.len() { put_value(mut w, items[i]) }
+            w.end_array()
+        }
+        .Object { keys, values } => {
+            w.begin_object()
+            for i in 0..keys.len() {
+                w.key(keys[i])
+                put_value(mut w, values[i])
+            }
+            w.end_object()
+        }
+    }
+}
+
+/// The file's text, in the field order every version of modelcmp writes.
+pub fn Store.to_json(s: Store) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_list(mut w, "marked", s.marked, true)
+    put_list(mut w, "excluded", s.excluded.to_vec_cloned(), true)
+    put_list(mut w, "dev_not", s.dev_not, false)
+    put_list(mut w, "via_not", s.via_not, false)
+    put_u64(mut w, "price_not", s.price_not)
+    put_list(mut w, "dev_pick", s.dev_pick, false)
+    put_list(mut w, "via_pick", s.via_pick, false)
+    put_u64(mut w, "price_pick", s.price_pick)
+    if !s.bounds.is_empty() {
+        w.key("bounds")
+        w.begin_array()
+        for b in s.bounds {
+            w.begin_object()
+            w.key("col")
+            w.str(b.col)
+            put_f64(mut w, "min", b.min)
+            put_f64(mut w, "max", b.max)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    put_map(mut w, "bench", s.bench, false)
+    put_map(mut w, "notes", s.notes, true)
+    put_map(mut w, "favorite", s.favorite, true)
+    put_map(mut w, "runs_on", s.runs_on, false)
+    put_text(mut w, "harness", s.harness)
+    put_text(mut w, "models_dir", s.models_dir)
+    put_f64(mut w, "memory", s.memory)
+    put_map(mut w, "about", s.about, false)
+    put_map(mut w, "ranked", s.ranked, false)
+    put_text(mut w, "theme", s.theme)
+    put_list(mut w, "hide", s.hide.to_vec_cloned(), false)
+    put_list(mut w, "silenced", s.silenced.to_vec_cloned(), false)
+    if !s.keys.is_empty() {
+        w.key("keys")
+        w.begin_object()
+        for e in s.keys.entries_cloned() {
+            w.key(letter(e.0))
+            w.str(letter(e.1))
+        }
+        w.end_object()
+    }
+    if !s.tiers.is_empty() {
+        w.key("tiers")
+        w.begin_object()
+        for e in s.tiers.entries_cloned() { put_f64(mut w, e.0, .Some(e.1)) }
+        w.end_object()
+    }
+    put_text(mut w, "seen", s.seen)
+    for e in s.extra.entries_cloned() {
+        w.key(e.0)
+        put_value(mut w, e.1)
+    }
+    w.end_object()
+    let raw = std.json.Writer.finish(move w)
+    std.json.format_pretty(raw) ?? raw
+}
+
+fn letter(b: u8) -> str { std.text.from_scalar(b.to_u32()) }
+
+// ---------- the file ----------
+
+/// Where the settings are.
+pub fn path() -> str needs { std.sys.Env } {
+    let dir = std.sys.config_dir() ?? "/tmp"
+    "$dir/modelcmp/user.json"
+}
+
+fn stamp(p: str) -> Option<Stamp> needs { std.sys.Fs } {
+    let .Some(st) = modelcmp.files.stat(p) else { return .None }
+    .Some(Stamp { ns: st.modified.ns, inode: st.inode })
+}
+
+/// Where a file that does not parse is kept: `user.json.bad`, else one named for the time, as an
+/// earlier one may hold the last good favorites and notes.
+fn bad_path(p: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let bad = modelcmp.files.with_ext(p, "json.bad")
+    if !(std.sys.Fs.exists(bad) ?? true) { return bad }
+    modelcmp.files.with_ext(p, "json.${std.sys.Clock.wall().ns / 1000000000}.bad")
+}
+
+/// Copies the bytes of the file aside, and says whether it could.
+fn aside(to: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } { (try std.sys.Fs.write(to, bytes)).is_ok() }
+
+/// Drops what a hand edit left that no part of modelcmp could use, and names the key bindings it
+/// dropped, `s→o`.
+fn settle(mut s: Store) -> Vec<str> {
+    // A slot of no tier, a task's own favorite of older versions, is no pick of a tier.
+    for k in s.favorite.keys_cloned() {
+        let tier = modelcmp.text.after_first(k, ":")
+        let known = false
+        for t in modelcmp.tiers.TIERS { if t.name == tier { known = true } }
+        if !known { s.favorite.remove(k) }
+    }
+    // A cap left by a hand edit on a tier that takes none, or that is no price.
+    for e in s.tiers.entries_cloned() {
+        if !modelcmp.tiers.capped(e.0) || !e.1.is_finite() || e.1 < 0.0 { s.tiers.remove(e.0) }
+    }
+    // A price level left by a hand edit that is none would hide nothing, yet show as left out.
+    let levels = modelcmp.tiers.LEVELS.len()
+    if s.price_not is .Some(l) && l >= levels { s.price_not = .None }
+    if s.price_pick is .Some(l) && l >= levels { s.price_pick = .None }
+    // Keys left by a hand edit that are no action's, no key or two actions on one would put
+    // an action out of reach: such an entry goes, the others stay, and the start says so.
+    let actions = modelcmp.keys.actions()
+    let before = s.keys.entries_cloned()
+    for e in before {
+        if e.0 == e.1 || !modelcmp.keys.bindable_byte(e.1) || !actions.contains(e.0) { s.keys.remove(e.0) }
+    }
+    // Of two actions on one key, the one there by default keeps it, else the first in `?`.
+    // Dropping an entry puts its action back on its default key, which may clash in turn,
+    // and each clash has an entry to drop, as one action alone has that key by default.
+    while clashes(s.keys, actions) is .Some(drop) { for a in drop { s.keys.remove(a) } }
+    let gone: Vec<str> = []
+    for e in before { if !s.keys.contains(e.0) { gone.push("${letter(e.0)}→${letter(e.1)}") } }
+    gone
+}
+
+/// The actions to put back on their default keys, as another keeps the key they share.
+fn clashes(keys: std.BTreeMap<u8, u8>, actions: Vec<u8>) -> Option<Vec<u8>> {
+    let drop: Vec<u8> = []
+    for i in 0..actions.len() {
+        let a = actions[i]
+        let .Some(on) = keys.get_cloned(a) else { continue }
+        for j in 0..actions.len() {
+            if i == j { continue }
+            let b = actions[j]
+            let theirs = keys.get_cloned(b)
+            // `b` is there by default, or was moved there and comes first.
+            if (theirs.is_none() && b == on) || (theirs == .Some(on) && j < i) {
+                drop.push(a)
+                break
+            }
+        }
+    }
+    if drop.is_empty() { .None } else { .Some(drop) }
+}
+
+/// The settings at `p`. A file that exists but does not parse is copied aside to `user.json.bad`
+/// and reported, instead of being silently replaced by the next save. One whose fields mostly read
+/// keeps those, with a copy of the file as it was left aside the same way.
+pub fn load_from(p: str) -> Store needs { std.sys.Fs, std.sys.Clock } {
+    let s = Store { path: p.clone() }
+    let bytes: Vec<u8> = []
+    match try std.sys.Fs.read(p) {
+        .Ok(b) => { bytes = b.clone() }
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                s.warning = .Some("cannot read $p (${e.kind}), so changes will not be saved")
+                s.unreadable = .Some("${e.kind}")
+            }
+            return s
+        }
+    }
+    let file = (try std.json.Value.parse_bytes(bytes)).ok()
+    let bad: Vec<str> = []
+    let pinned: std.BTreeSet<str> = std.BTreeSet.new()
+    let object = false
+    if file is .Some(v) {
+        match v {
+            .Object { keys, values } => {
+                object = true
+                for i in 0..keys.len() { if !read_field(mut s, mut pinned, keys[i], values[i]) { bad.push(keys[i].clone()) } }
+            }
+            _ => {}
+        }
+    }
+    let to = bad_path(p)
+    if !object {
+        aside(to, bytes)
+        modelcmp.files.write(p, "{}") ?? ()
+        s.warning = .Some("$p is not valid, so it was moved to $to")
+    }
+    // Pins of an older file become marks, once each.
+    for k in pinned.to_vec_cloned() { if !s.marked.contains(k) { s.marked.push(k.clone()) } }
+    let gone = settle(mut s)
+    if !bad.is_empty() {
+        // With the copy aside, the file is written as kept: the next start would only warn and
+        // copy again.
+        let copied = aside(to, bytes)
+        if copied { modelcmp.files.write(p, s.to_json()) ?? () }
+        let how: str = if copied { "and a copy of the file is in" } else { "but no copy could be made in" }
+        s.warning = .Some("$p is partly not valid (${std.text.join(bad, ", ")}): the rest is kept, $how $to")
+    }
+    // Said, and written back as kept, so the next start does not say it again.
+    if !gone.is_empty() {
+        if s.warning.is_none() {
+            s.warning = .Some("key bindings that name no action or share a key were dropped from $p: ${std.text.join(gone, " ")}")
+        }
+        modelcmp.files.write(p, s.to_json()) ?? ()
+    }
+    s.mtime = stamp(p)
+    s
+}
+
+pub fn load() -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Env } { load_from(path()) }
+
+/// Saves the settings, or says why they could not be.
+pub fn Store.save(mut s: Store) -> Result<(), str> needs { std.sys.Fs } {
+    if s.unreadable is .Some(e) { return .Err("${s.path} could not be read ($e), so it is not overwritten") }
+    if (try modelcmp.files.write(s.path, s.to_json())) is .Err(e) { return .Err("cannot save ${s.path}: ${e.kind}") }
+    s.mtime = stamp(s.path)
+    .Ok(())
+}
+
+/// Read the file again if another process wrote it since this one last did (an agent's
+/// `modelcmp select` while the TUI is open), so the TUI's next save does not undo that. One that is
+/// no JSON object, a hand edit's stray comma, is copied aside before the next save writes this
+/// session's settings over it, and with no copy is not saved over. True when reloaded.
+pub fn Store.reload_if_changed(mut s: Store) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now = stamp(s.path)
+    if now == s.mtime { return false }
+    let bytes: Vec<u8> = []
+    match try std.sys.Fs.read(s.path) {
+        .Ok(b) => { bytes = b.clone() }
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                s.mtime = now
+                return false
+            }
+            bytes = b"{}"
+        }
+    }
+    let parsed = (try std.json.Value.parse_bytes(bytes)).ok()
+    let object = if parsed is .Some(v) { v.is_object() } else { false }
+    if !object {
+        let to = bad_path(s.path)
+        if aside(to, bytes) {
+            s.warning = .Some("${s.path} is not valid: this session's settings are kept, and a copy of the file is in $to")
+        } else {
+            s.unreadable = .Some("no copy of it could be made")
+            s.warning = .Some("${s.path} is not valid: no copy of it could be made, so changes will not be saved")
+        }
+        s.mtime = now
+        return false
+    }
+    // The start's warning is still to be said, unless the reload has one of its own.
+    let warning = s.warning.clone()
+    s = load_from(s.path)
+    if s.warning.is_none() { s.warning = warning }
+    true
+}
+
+// ---------- what the settings say ----------
+
+/// The dearest `tier` takes, in blended $/1M: yours (`modelcmp tier`), else `tiers.TIERS`'.
+pub fn Store.tier_cap(s: Store, tier: str) -> f64 {
+    for t in modelcmp.tiers.TIERS {
+        if t.name == tier { return if t.capped { s.tiers.get_cloned(tier) ?? t.cap } else { t.cap } }
+    }
+    std.f64.INFINITY
+}
+
+/// Set `tier`'s cap, `None` back to its default: not a price, or `low` dearer than `mid`, is refused.
+pub fn Store.set_tier_cap(mut s: Store, tier: str, cap: Option<f64>) -> Result<(), str> {
+    let was = s.tiers.get_cloned(tier)
+    match cap {
+        .Some(c) => {
+            if !c.is_finite() || c < 0.0 { return .Err("${modelcmp.fmt.plain(c)} is not a valid price") }
+            s.tiers.insert(tier.clone(), c)
+        }
+        .None => { let _ = s.tiers.remove(tier) }
+    }
+    let low = s.tier_cap("low")
+    let mid = s.tier_cap("mid")
+    if low <= mid { return .Ok(()) }
+    if was is .Some(c) { s.tiers.insert(tier.clone(), c) } else { let _ = s.tiers.remove(tier) }
+    .Err("low's cap ($$${modelcmp.fmt.plain(low)}) cannot be above mid's ($$${modelcmp.fmt.plain(mid)})")
+}
+
+pub fn Store.toggle_marked(mut s: Store, key: str) {
+    if s.marked.contains(key) { s.marked = s.marked.filter({ k => k != key }) } else { s.marked.push(key.clone()) }
+}
+
+pub fn Store.toggle_excluded(mut s: Store, key: str) {
+    if !s.excluded.remove(key) { let _ = s.excluded.insert(key.clone()) }
+}
+
+/// What `--tier` tries before the computed pick: the tier's favorite.
+pub fn Store.tier_favorite(s: Store, task: str, tier: str) -> Option<str> { s.favorite.get_cloned(slot(task, tier)) }
+
+/// Your own tasks, by name: the favorites, of a tier of a task, the abouts and the
+/// benchmarks of no built-in task. One is gone when its models, what it is about and its
+/// benchmark are cleared.
+pub fn Store.custom_tasks(s: Store) -> Vec<str> {
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    for k in s.favorite.keys_cloned() { names.insert(modelcmp.text.before_first(k, ":")) }
+    for k in s.about.keys_cloned() { names.insert(k.clone()) }
+    for k in s.ranked.keys_cloned() { names.insert(k.clone()) }
+    let v: Vec<str> = []
+    for n in names.to_vec_cloned() { if modelcmp.fit.task(n).is_none() { v.push(n.clone()) } }
+    v
+}
+
+/// Your own tasks agents see: the ones with a model or a benchmark, as one with neither
+/// has nothing for them to run.
+pub fn Store.tasks_for_agents(s: Store) -> Vec<str> {
+    let v: Vec<str> = []
+    for t in s.custom_tasks() {
+        let has = s.task_bench(t).is_some()
+        for k in task_slots(t) { if s.favorite.contains(k) { has = true } }
+        if has { v.push(t.clone()) }
+    }
+    v
+}
+
+/// Whether a task, built in or your own, is named `name`.
+pub fn Store.has_task(s: Store, name: str) -> bool {
+    modelcmp.fit.task(name).is_some() || s.custom_tasks().contains(name)
+}
+
+/// Delete a task of your own: its models, what it is about and its benchmark.
+pub fn Store.delete_task(mut s: Store, task: str) {
+    for k in task_slots(task) { s.favorite.remove(k) }
+    let _ = s.about.remove(task)
+    let _ = s.ranked.remove(task)
+}
+
+/// Give a task of your own another name, which no task has yet; its models stay.
+pub fn Store.rename_task(mut s: Store, old: str, new: str) -> Result<(), str> {
+    if !s.custom_tasks().contains(old) { return .Err("$old is not a task of your own") }
+    if s.has_task(new) { return .Err("a task named $new already exists") }
+    for t in modelcmp.tiers.TIERS {
+        if s.favorite.remove(slot(old, t.name)) is .Some(m) { s.favorite.insert(slot(new, t.name), m.clone()) }
+    }
+    if s.about.remove(old) is .Some(x) { s.about.insert(new.clone(), x.clone()) }
+    if s.ranked.remove(old) is .Some(x) { s.ranked.insert(new.clone(), x.clone()) }
+    .Ok(())
+}
+
+/// Every favorite slot there is: the built-in tasks' in `TASKS` order, then those of your
+/// own tasks.
+pub fn Store.all_slots(s: Store) -> Vec<str> {
+    let v: Vec<str> = []
+    for t in modelcmp.fit.TASKS { for k in task_slots(t.name) { v.push(k.clone()) } }
+    for t in s.custom_tasks() { for k in task_slots(t) { v.push(k.clone()) } }
+    v
+}
+
+/// The slots the model is the favorite for, in `all_slots` order, as its ★s are drawn.
+pub fn Store.favorite_for(s: Store, key: str) -> Vec<str> {
+    // Most models are no favorite: no slot names to make for them.
+    if !s.is_favorite(.None, key) { return [] }
+    let v: Vec<str> = []
+    for k in s.all_slots() { if s.favorite.get_cloned(k) == .Some(key.clone()) { v.push(k.clone()) } }
+    v
+}
+
+/// Whether the model is a favorite of the tiers of the task named, or with no task of any.
+pub fn Store.is_favorite(s: Store, task: Option<str>, key: str) -> bool {
+    let hit = false
+    s.favorite.for_each({ k, m =>
+        if m == key {
+            match task {
+                .Some(t) => if modelcmp.text.before_first(k, ":") == t { hit = true },
+                .None => { hit = true },
+            }
+        }
+    })
+    hit
+}
+
+/// Make `key` the favorite for the slot, or nothing when it already was: `f` toggles.
+pub fn Store.toggle_favorite(mut s: Store, slot: str, key: str) {
+    if s.favorite.get_cloned(slot) == .Some(key.clone()) {
+        let _ = s.favorite.remove(slot)
+    } else {
+        s.favorite.insert(slot.clone(), key.clone())
+    }
+}
+
+/// The benchmark that ranks the task of your own, while the task columns list it: one Epoch
+/// dropped ranks nothing, and the task is back to the models you gave it.
+pub fn Store.task_bench(s: Store, task: str) -> Option<str> {
+    let .Some(b) = s.ranked.get_cloned(task) else { return .None }
+    if modelcmp.fit.all_benches().contains(b) { .Some(b) } else { .None }
+}
+
+/// `text` trimmed as the entry of `key` in a map of the settings (`notes`, `about`, `runs_on`,
+/// `ranked`), or no entry when it is empty. On one line, as the TUI types it: pick prints it at
+/// the end of a line an agent reads.
+pub fn set_text(mut map: std.BTreeMap<str, str>, key: str, text: str) {
+    let line = ""
+    for c in text.chars() { std.text.push_scalar(mut line, if c < 32 || (c >= 127 && c < 160) { 32 } else { c }) }
+    let kept = line.trim()
+    if kept.is_empty() { let _ = map.remove(key) } else { map.insert(key.clone(), kept) }
+}

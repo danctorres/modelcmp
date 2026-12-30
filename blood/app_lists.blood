@@ -1,0 +1,1047 @@
+/// The TUI's lists: dropdowns, `f`'s grid, the tasks of your own, and the search and the
+/// cursor every one of them has.
+namespace modelcmp.app
+
+// ---------- text being written ----------
+
+fn blank(c: u32) -> bool { c == 32 || (c >= 9 && c <= 13) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 }
+fn path_end(c: u32) -> bool { c == '/' || blank(c) }
+
+/// The char before byte `at` of `s`, with where it starts.
+fn before(s: str, at: u64) -> u64 { if at == 0 { 0 } else { std.text.char_start_before(s, at) } }
+fn after(s: str, at: u64) -> u64 { if at >= s.len() { at } else { at + std.text.decode_char(s, at).len } }
+fn char_at(s: str, at: u64) -> u32 { std.text.decode_char(s, at).c }
+
+/// Start of the word before `at`, words ending where `sep` says.
+fn word_start(s: str, at: u64, sep: fn(u32) -> bool) -> u64 {
+    let i = at
+    while i > 0 && sep(char_at(s, before(s, i))) { i = before(s, i) }
+    while i > 0 && !sep(char_at(s, before(s, i))) { i = before(s, i) }
+    i
+}
+
+/// End of the word after `at`.
+fn word_end(s: str, at: u64, sep: fn(u32) -> bool) -> u64 {
+    let i = at
+    while i < s.len() && sep(char_at(s, i)) { i = after(s, i) }
+    while i < s.len() && !sep(char_at(s, i)) { i = after(s, i) }
+    i
+}
+
+fn cut(mut s: str, from: u64, to: u64) { s = "${s[0..from]}${s[to..s.len()]}" }
+
+/// Readline-style editing of a prompt with the cursor at byte `cur`: ← → ^b ^f move by a
+/// character, alt-b alt-f ^← ^→ by a word, home end ^a ^e to the ends; backspace, delete and ^d
+/// drop a character, ^w, alt-backspace and alt-d a word, ^u and ^k the line before / after the
+/// cursor. `accept` says which characters are typed. True when the key was one of these.
+pub fn edit(mut text: str, mut cur: u64, k: Key, accept: fn(u32) -> bool) -> bool { edit_by(mut text, mut cur, k, accept, blank) }
+
+/// `edit` with words ending where `sep` says, not at a blank alone: a path's at `/`.
+fn edit_by(mut text: str, mut cur: u64, k: Key, accept: fn(u32) -> bool, sep: fn(u32) -> bool) -> bool {
+    let word = k.ctrl || k.alt
+    let to = cur
+    match k.code {
+        .Left => { to = if word { word_start(text, cur, sep) } else { before(text, cur) } },
+        .Right => { to = if word { word_end(text, cur, sep) } else { after(text, cur) } },
+        .Home => { to = 0 },
+        .End => { to = text.len() },
+        .Backspace => {
+            to = if k.alt { word_start(text, cur, sep) } else { before(text, cur) }
+            cut(mut text, to, cur)
+        },
+        .Delete => cut(mut text, cur, after(text, cur)),
+        .Char(c) => {
+            if k.ctrl {
+                if c == 'b' { to = before(text, cur) }
+                else if c == 'f' { to = after(text, cur) }
+                else if c == 'a' { to = 0 }
+                else if c == 'e' { to = text.len() }
+                else if c == 'u' {
+                    cut(mut text, 0, cur)
+                    to = 0
+                }
+                else if c == 'k' { cut(mut text, cur, text.len()) }
+                else if c == 'w' {
+                    to = word_start(text, cur, sep)
+                    cut(mut text, to, cur)
+                }
+                else if c == 'd' { cut(mut text, cur, after(text, cur)) }
+                else { return false }
+            } else if k.alt {
+                if c == 'b' { to = word_start(text, cur, sep) }
+                else if c == 'f' { to = word_end(text, cur, sep) }
+                else if c == 'd' { cut(mut text, cur, word_end(text, cur, sep)) }
+                else { return false }
+            } else {
+                if !accept(c) { return false }
+                let typed = std.text.from_scalar(c)
+                text = "${text[0..cur]}$typed${text[cur..text.len()]}"
+                to = cur + typed.len()
+            }
+        },
+        _ => return false,
+    }
+    cur = to
+    true
+}
+
+fn any_char(c: u32) -> bool { true }
+/// `:` sets a tier apart, so no task's name has one.
+fn in_name(c: u32) -> bool { c != ':' }
+fn in_price(c: u32) -> bool { (c >= '0' && c <= '9') || c == '.' }
+/// `-` for a date typed as Released shows it.
+fn in_bound_text(c: u32) -> bool { in_price(c) || c == '-' }
+
+// ---------- a task being written ----------
+
+/// `T` on the task of your own `task`: its name and what it is about, as they are, the
+/// cursor at the end of what it is about when `about`, which is what changes most, else of
+/// its name.
+pub fn task_edit(task: str, store: modelcmp.store.Store, about: bool) -> Edit {
+    let said = store.about.get_cloned(task) ?? ""
+    let was: Option<str> = .Some(task.clone())
+    if about { Edit { was, other: task.clone(), about, cur: said.len(), text: said } } else { Edit { was, other: said, about, cur: task.len(), text: task.clone() } }
+}
+
+/// A task's name, whichever field the cursor is in, and what it is about.
+pub fn Edit.name(e: Edit) -> str { if e.about { e.other.clone() } else { e.text.clone() } }
+pub fn Edit.said(e: Edit) -> str { if e.about { e.text.clone() } else { e.other.clone() } }
+
+/// Tab: the cursor to the other field of a task, at its end.
+fn Edit.switch(mut e: Edit) {
+    if e.dir { return }
+    let was = std.mem.replace(mut e.text, e.other.clone())
+    e.other = was
+    e.about = !e.about
+    e.cur = e.text.len()
+    e.err = .None
+}
+
+/// Why enter did not take a task, the cursor in the field it is about.
+fn Edit.fail_with(mut e: Edit, about: bool, err: str) {
+    if e.about != about { e.switch() }
+    e.err = .Some(err.clone())
+}
+
+fn Edit.key(mut e: Edit, k: Key) {
+    e.err = .None
+    let _ = edit(mut e.text, mut e.cur, k, if e.about { any_char } else { in_name })
+}
+
+// ---------- a list's cursor and search ----------
+
+/// Whether its keys move and pick: nothing is being typed, a search or an entry.
+fn List.idle(l: List) -> bool { !l.typing && !l.editing }
+
+/// Whether entry `i` is in the range `v` started.
+pub fn List.in_range(l: List, i: u64) -> bool {
+    let .Some(x) = l.visual else { return false }
+    i >= std.num.min(x, l.sel) && i <= std.num.max(x, l.sel)
+}
+
+/// Which entries of the list a search finds, past a dropdown's "all": where a search moves the
+/// cursor, every entry staying.
+pub fn Input.list_hits(i: Input, query: str) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for k in 0..i.items.len() { out.push(!(i.mode == .Menu && k == 0) && modelcmp.search.has(i.items[k].label, query)) }
+    out
+}
+
+/// Whether a search is typed that no entry matches.
+pub fn Input.no_match(i: Input) -> bool { !i.list.query.is_empty() && !i.list_hits(i.list.query).contains(true) }
+
+/// The entry enter picks: the cursor's, and none while a search matches nothing, as the
+/// cursor is then on no match.
+fn Input.at(i: Input) -> Option<u64> { if i.list.sel < i.items.len() && !i.no_match() { .Some(i.list.sel) } else { .None } }
+
+/// The effect of the entry enter picks.
+fn Input.on(i: Input) -> Option<Effect> { if i.at() is .Some(k) { .Some(i.items[k].effect.clone()) } else { .None } }
+
+/// Whether a list is open.
+pub fn Input.is_list(i: Input) -> bool { i.mode == .Menu || i.mode == .Choose }
+
+/// Whether an open list takes the keys of motions.
+fn Input.idle_list(i: Input) -> bool { i.is_list() && i.list.idle() }
+
+/// Write `e` on the entry under the cursor: a search is dropped, its keys being typed in the entry.
+fn Input.write(mut i: Input, move e: Edit) {
+    i.list = List { sel: i.list.sel, top: i.list.top, col: i.list.col, editing: true }
+    i.edit = e
+}
+
+/// The cursor to the `n`th next match of the search, as `n` does in a panel, the `n`th previous
+/// for a negative `n`.
+fn Input.hit(mut i: Input, n: i64) { if nth_hit(i.list.sel, n, i.list_hits(i.list.query)) is .Some(r) { i.list.sel = r } }
+
+/// The keys a list takes whatever it lists, as a panel does: `/` starts a search, which
+/// underlines what matches and puts the cursor on the first, ↓ ↑ on the next / previous.
+/// Enter keeps it, esc goes back to the search and the cursor before it, and the rest is
+/// typed. A search kept, esc clears it. False when the key is none of these.
+fn Input.list_key(mut i: Input, k: Key) -> bool {
+    if i.list.typing {
+        match k.code {
+            // With nothing typed yet a move as ever, as in a panel.
+            .Down | .Up => {
+                let n: i64 = if k.code == .Down { 1 } else { -1 }
+                if i.list.query.is_empty() { i.list.sel = step(i.list.sel, n, i.items.len()) } else { i.hit(n) }
+            },
+            .Enter => {
+                i.list.typing = false
+                i.list.cur = 0
+            },
+            .Esc => {
+                i.list.typing = false
+                i.list.cur = 0
+                i.list.sel = i.list.from
+                i.list.query = std.mem.replace(mut i.list.was, "")
+            },
+            _ => {
+                let was = i.list.query.clone()
+                // The first match; a move within the text keeps the cursor.
+                if edit(mut i.list.query, mut i.list.cur, k, any_char) && i.list.query != was {
+                    let hits = i.list_hits(i.list.query)
+                    for x in 0..hits.len() { if hits[x] { i.list.sel = x; break } }
+                }
+            },
+        }
+        return true
+    }
+    if k.code == .Esc && !i.list.query.is_empty() {
+        i.list.query = ""
+        return true
+    }
+    // A new search, as `/` again in the table. It would change the entries under a range,
+    // so it ends it.
+    if k.code == .Char('/') {
+        i.list.was = std.mem.replace(mut i.list.query, "")
+        i.list.typing = true
+        i.list.cur = 0
+        i.list.from = i.list.sel
+        i.list.visual = .None
+        return true
+    }
+    false
+}
+
+/// A choice list with the cursor on `sel` and nothing searched yet.
+fn choose(title: str, kind: Kind, move items: Vec<Item>, sel: u64) -> Input { Input { mode: .Choose, title: title.clone(), kind, items, list: List { sel } } }
+
+/// The index of the entry with `e`, or the first.
+fn index_of(items: Vec<Item>, e: Effect) -> u64 {
+    for i in 0..items.len() { if items[i].effect == e { return i } }
+    0
+}
+
+struct Counted { label: str, n: u64, effect: Effect }
+
+/// The entries of a benchmark list with their counts in a column of their own, as in the
+/// dropdown, each with its effect.
+fn counted(entries: Vec<Counted>) -> Vec<Item> {
+    let w: u64 = 0
+    let nw: u64 = 0
+    for e in entries {
+        w = std.num.max(w, std.text.char_count(e.label))
+        nw = std.num.max(nw, "${e.n}".len())
+    }
+    entries.map({ e => Item { label: "${modelcmp.view.left(e.label, w)}  ${modelcmp.view.right("${e.n}", nw)}", effect: e.effect.clone() } })
+}
+
+/// `]` `[` in `f`'s grid, the `|` and `B` lists and the dropdowns: the cursor to the `n`th ticked entry
+/// below it, up for a negative `n`, as `jump` moves it in the table.
+fn App.jump_ticked(mut a: App, n: i64) {
+    let ticked: Vec<bool> = []
+    let what = "entry"
+    if a.input.mode == .Choose {
+        for x in a.input.items { ticked.push(a.ticked(x.effect)) }
+        what = if a.input.kind == .Fav { "task" } else if a.input.kind == .Bench { "benchmark" } else { "column" }
+    } else {
+        for i in 0..a.input.items.len() { ticked.push(a.menu_ticked(i)) }
+    }
+    if nth_hit(a.input.list.sel, n, ticked) is .Some(r) {
+        a.input.list.sel = r
+    } else {
+        a.refuse("no ${if a.input.list.sel < ticked.len() && ticked[a.input.list.sel] { "other " } else { "" }}ticked $what is shown")
+    }
+}
+
+/// Whether entry `i` of the open dropdown has the tick it draws: "all" has one while nothing is
+/// picked or left out.
+pub fn App.menu_ticked(a: App, i: u64) -> bool {
+    let col = a.input.col
+    if i == 0 && !a.left_out(col).is_empty() { return false }
+    if col == modelcmp.cols.PRICE { return if a.v.store.price_pick is .Some(l) { i == l + 1 } else { i == 0 } }
+    let picked: Vec<str> = if col == 1 { a.v.store.dev_pick.clone() } else if col == modelcmp.cols.VIA { a.v.store.via_pick.clone() } else if a.col_bench(col) is .Some(b) { [modelcmp.cols.bench_label(b)] } else { [] }
+    if i == 0 { picked.is_empty() } else { picked.contains(a.input.items[i].label) }
+}
+
+/// Whether the entry of a list with `e` has its box ticked: a task with a favorite in
+/// `f`'s grid, a column that shows, a benchmark its column shows.
+pub fn App.ticked(a: App, e: Effect) -> bool {
+    match e {
+        .Fav { key, task } => {
+            for c in 0..BOXES { if a.v.store.favorite.get_cloned(box_slot(task, c)) == .Some(key.clone()) { return true } }
+            false
+        },
+        .Col(c) => !a.hidden(c),
+        .Bench { col, bench } => a.col_bench(col) == bench,
+        .TaskBench { task, bench } => a.v.store.task_bench(task) == bench,
+        _ => false,
+    }
+}
+
+/// `n` `N` in a list: the cursor to the `n`th next match of its search, as in a panel.
+fn App.list_hit(mut a: App, n: i64) {
+    if a.input.list.query.is_empty() { return a.refuse("no search yet, / searches first") }
+    if a.input.no_match() { return a.refuse("nothing matches ${a.input.list.query}") }
+    a.input.hit(n)
+}
+
+/// A click is on its entry: a list's search being typed is kept, as enter keeps it, and one
+/// that matches nothing, under which enter picks nothing, goes, so the click picks.
+fn App.drop_dead_search(mut a: App) {
+    a.input.list.typing = false
+    a.input.list.cur = 0
+    if a.input.no_match() { a.input.list.query = "" }
+}
+
+// ---------- the dropdowns ----------
+
+/// Whether `col`'s header offers its dropdown now: a task's columns do not while a task is
+/// picked, when `open_menu` refuses them.
+pub fn App.menu(a: App, col: u64) -> bool { modelcmp.cols.has_menu(col) && !(a.task.is_some() && modelcmp.cols.is_task(col)) }
+
+/// Open the dropdown of the column under the cursor, on the entry in effect.
+fn App.open_menu(mut a: App) {
+    // A task's line is drawn from its score, so its columns show that.
+    if a.task.is_some() && modelcmp.cols.is_task(a.col) { return a.refuse("a task is in use, so this column shows its score, ${a.key_of('c')} clears the task") }
+    let m = a.menu_items(a.col)
+    a.input = Input { mode: .Menu, col: a.col, items: m.items.clone(), list: List { sel: if m.on is .Some(i) { i + 1 } else { 0 } } }
+}
+
+/// The entries of a dropdown, each with how many models it would show, and the one in effect,
+/// counted from the first entry after "all".
+struct MenuItems { items: Vec<Item>, on: Option<u64> }
+
+/// What the Via dropdown picks `i` by: its harnesses, then `DOWNLOAD` for one `x` can download.
+/// `OUT_OF_REACH` is no entry, as `m` and `a` already split by access. Where a download does not
+/// keep one whose harnesses are all left out (`downloads_keep`), no `DOWNLOAD`.
+fn App.via_labels(a: App, i: u64) -> Vec<str> {
+    let m = a.v.data.models[i]
+    let v = modelcmp.view.shown_via(m, a.v.any).filter({ h => h != modelcmp.view.OUT_OF_REACH })
+    if (a.downloads_keep(a.only) || !modelcmp.view.via_out(m, a.v.store, a.v.any, false)) && a.download(i).is_some() { v.push(modelcmp.launch.DOWNLOAD.clone()) }
+    v
+}
+
+fn App.menu_items(a: App, col: u64) -> MenuItems {
+    let ms = a.filtered(col)
+    if modelcmp.fit.benched(modelcmp.cols.col_id(col)) is .Some(b) { return a.bench_menu(col, ms, b) }
+    let items: Vec<Item> = [Item { label: "all", n: ms.len() }]
+    if col == modelcmp.cols.PRICE {
+        for l in 0..modelcmp.tiers.LEVELS.len() {
+            let n: u64 = 0
+            for i in ms { if a.val(i, col) is .Some(c) { if c <= modelcmp.tiers.LEVELS[l] { n += 1 } } }
+            items.push(Item { label: modelcmp.tiers.level_label(l), n })
+        }
+        return MenuItems { items, on: a.v.store.price_pick }
+    }
+    let counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let countries: std.Set<str> = std.Set.new()
+    for i in ms {
+        if col == 1 { countries.insert(a.v.data.models[i].country.clone()) }
+        for l in if col == 1 { a.v.data.models[i].devs() } else { a.via_labels(i) } { counts.insert(l.clone(), (counts.get_cloned(l) ?? 0) + 1) }
+    }
+    let names: Vec<Item> = []
+    counts.for_each({ k, n => names.push(Item { label: k.clone(), n }) })
+    if col == 1 {
+        // Countries, then developers, each A-Z whatever their case, so xAI comes before Z.ai.
+        names.sort_by({ x, y =>
+            let cx = countries.contains(x.label)
+            if cx != countries.contains(y.label) { return if cx { .Less } else { .Greater } }
+            std.text.lower(x.label).cmp(std.text.lower(y.label))
+        })
+    } else {
+        // Harnesses with the most models first, where the stable sort keeps ties A-Z, then `DOWNLOAD`.
+        names.sort_by({ x, y =>
+            let dx = x.label == modelcmp.launch.DOWNLOAD
+            if dx != (y.label == modelcmp.launch.DOWNLOAD) { return if dx { .Greater } else { .Less } }
+            y.n.cmp(x.n)
+        })
+    }
+    let on: Option<u64> = .None
+    let first = (if col == 1 { a.v.store.dev_pick } else { a.v.store.via_pick }).get_cloned(0) ?? ""
+    for i in 0..names.len() { if names[i].label == first { on = .Some(i) } }
+    items.append_cloned(names)
+    MenuItems { items, on }
+}
+
+/// A task column's: how many models have the task's score, and how many each benchmark scored.
+fn App.bench_menu(a: App, col: u64, ms: Vec<u64>, b: modelcmp.fit.Benches) -> MenuItems {
+    let c = col - modelcmp.cols.TEXT
+    let own: u64 = 0
+    for i in ms { if modelcmp.cols.get(c, a.v.data.models[i], a.v.cached).is_some() { own += 1 } }
+    let items: Vec<Item> = [Item { label: modelcmp.cols.bench_label(b.own), n: own }]
+    let on: Option<u64> = .None
+    let picked = a.col_bench(col)
+    for x in b.more {
+        let n: u64 = 0
+        for i in ms { if a.v.data.models[i].picked(x).is_some() { n += 1 } }
+        if picked == .Some(x.clone()) { on = .Some(items.len() - 1) }
+        items.push(Item { label: modelcmp.cols.bench_label(x), n })
+    }
+    // The entry the column shows already keeps the bounds on it: it counts what the table shows.
+    let n: u64 = 0
+    for i in a.filtered(NONE) { if a.val(i, col).is_some() { n += 1 } }
+    items[if on is .Some(i) { i + 1 } else { 0 }].n = n
+    MenuItems { items, on }
+}
+
+/// A price level, entry `i` of the Price dropdown, replaces the Price maximum typed with `<`;
+/// "all" drops it. The store keeps it for the CLI, as Dev's and Via's picks.
+fn App.set_price_level(mut a: App, i: u64) {
+    a.bounds.retain({ b => b.col != modelcmp.cols.PRICE || b.lo.is_finite() })
+    a.v.store.price_pick = if i > 0 { .Some(i - 1) } else { .None }
+}
+
+/// On Dev and Via, space or enter picks the entry under the cursor, or every entry of the range
+/// `v` started, and `e` (`leave`) leaves them out, as space and `e` act on models: all of them, or
+/// none when all already are, which takes them back. A picked entry is no longer left out, and the
+/// other way round. "all" drops the picks when it is alone, and the range ends.
+fn App.menu_pick(mut a: App, leave: bool) -> Option<Effect> {
+    let col = a.input.col
+    let at: Vec<u64> = []
+    if a.input.list.visual.is_some() {
+        for i in 0..a.input.items.len() { if a.input.list.in_range(i) { at.push(i) } }
+    } else if a.input.at() is .Some(i) { at.push(i) } else { return .None }
+    a.input.list.visual = .None
+    let names: Vec<str> = []
+    for i in at { if i != 0 { names.push(a.input.items[i].label.clone()) } }
+    if names.is_empty() && leave {
+        a.refuse(if at.len() == 1 { "${a.input.items[0].label} cannot be left out" } else { "nothing in the range can be left out" })
+        return .None
+    }
+    let on = if col == 1 { if leave { a.v.store.dev_not.clone() } else { a.v.store.dev_pick.clone() } } else if leave { a.v.store.via_not.clone() } else { a.v.store.via_pick.clone() }
+    let off = if col == 1 { if leave { a.v.store.dev_pick.clone() } else { a.v.store.dev_not.clone() } } else if leave { a.v.store.via_pick.clone() } else { a.v.store.via_not.clone() }
+    if names.is_empty() { on.clear() }
+    off.retain({ h => !names.contains(h) })
+    let all = !names.is_empty()
+    for h in names { if !on.contains(h) { all = false } }
+    if all { on.retain({ h => !names.contains(h) }) } else { for h in names { if !on.contains(h) { on.push(h.clone()) } } }
+    if names.len() > 1 { a.status = "${if leave { if all { "took back" } else { "left out" } } else if all { "dropped" } else { "picked" }} ${names.len()} entries" }
+    let picks = if leave { off.clone() } else { on.clone() }
+    let not = if leave { on } else { off }
+    // Via's harnesses set the price, Dev's entries do not, and it is slow to search.
+    if col == 1 {
+        a.v.store.dev_pick = picks
+        a.v.store.dev_not = not
+        a.rebuild()
+    } else {
+        a.v.store.via_pick = picks
+        a.v.store.via_not = not
+        a.reprice()
+    }
+    // The picks and the entries left out, which the store keeps for the CLI.
+    .Some(.Save)
+}
+
+// ---------- the choosers ----------
+
+/// The `|` chooser: every column right of Model, ticked while shown, on the one under the cursor.
+fn App.ask_cols(mut a: App) {
+    let items: Vec<Item> = []
+    for c in 1..modelcmp.cols.NCOLS { items.push(Item { label: "${modelcmp.view.left(modelcmp.cols.col_name(c), 8)} ${modelcmp.cols.col_about(c, a.v.cached)}", effect: .Col(c) }) }
+    let sel = a.col.saturating_sub(1)
+    a.input = choose("columns?", .Cols, move items, sel)
+}
+
+/// Show the column at cursor index `col`, or leave it out, from now on.
+fn App.toggle_col(mut a: App, col: u64) -> Option<Effect> {
+    let id = modelcmp.cols.col_id(col)
+    if !a.v.store.hide.remove(id) { let _ = a.v.store.hide.insert(id) }
+    a.off_hidden()
+    a.rebuild()
+    .Some(.Save)
+}
+
+/// The `B` chooser: the entries of every shown task column's dropdown, each named with its
+/// column, so a benchmark is found without knowing which task it is for. On the one the
+/// column under the cursor shows. With `only`, that column's alone, as `d` on a task's name
+/// in recommend lists them.
+fn App.ask_benches(mut a: App, only: Option<u64>) {
+    // A task's line is drawn from its score, so its columns show that.
+    if a.task.is_some() { return a.refuse("a task is in use, so the task columns show its score, ${a.key_of('c')} in the table clears it") }
+    let entries: Vec<Counted> = []
+    for c in modelcmp.cols.ECI..modelcmp.cols.AGENTIC + 1 { if !a.hidden(c) && (only.is_none() || only == .Some(c)) { a.bench_entries(mut entries, c, .None) } }
+    if entries.is_empty() {
+        let why = if only is .Some(c) { "${modelcmp.cols.col_name(c)} is hidden, | shows it" } else { "no task column is shown, | shows them" }
+        return a.refuse(why)
+    }
+    let items = counted(entries)
+    let col = only ?? a.col
+    let sel = index_of(items, .Bench { col, bench: a.col_bench(col) })
+    a.input = choose("benchmark?", .Bench, move items, sel)
+}
+
+/// Adds the entries of column `c` to a benchmark list, `B`'s or that of a `task` of your own: its
+/// own score, then its dropdown's benchmarks, each named with its source and column and counted as
+/// the dropdown has them.
+fn App.bench_entries(a: App, mut out: Vec<Counted>, c: u64, task: Option<str>) {
+    let .Some(b) = modelcmp.fit.benched(modelcmp.cols.col_id(c)) else { return }
+    let items = a.menu_items(c).items
+    for i in 0..items.len() {
+        let bench: Option<str> = if i > 0 { .Some(b.more[i - 1].clone()) } else { .None }
+        // A column's own score is a benchmark to the task, which has no score of its own.
+        let effect: Effect = if task is .Some(t) { .TaskBench { task: t.clone(), bench: if i > 0 { bench } else { .Some(b.own.clone()) } } } else { .Bench { col: c, bench } }
+        out.push(Counted { label: "${items[i].label} · ${modelcmp.cols.col_name(c)}", n: items[i].n, effect })
+    }
+}
+
+/// `d` on the name of the task of your own `task` in recommend: the benchmarks that can
+/// rank it, as `B` lists them, after `none`, the models you give it alone, with how many of
+/// them are shown. The cursor on the one it has.
+fn App.ask_task_benches(mut a: App, task: str) {
+    let given: u64 = 0
+    let shown = a.filtered(NONE)
+    let yours: Vec<str> = []
+    for s in modelcmp.store.task_slots(task) { if a.v.store.favorite.get_cloned(s) is .Some(k) { yours.push(k.clone()) } }
+    for i in shown { if yours.contains(a.v.data.models[i].key) { given += 1 } }
+    let entries: Vec<Counted> = [Counted { label: "none · the models you give it", n: given, effect: .TaskBench { task: task.clone(), bench: .None } }]
+    for c in modelcmp.cols.ECI..modelcmp.cols.AGENTIC + 1 { a.bench_entries(mut entries, c, .Some(task.clone())) }
+    let items = counted(entries)
+    let sel = index_of(items, .TaskBench { task: task.clone(), bench: a.v.store.task_bench(task) })
+    a.input = choose("ranked by?", .Bench, move items, sel)
+}
+
+/// `P`: your preferred harness, after "any", with the cursor on it. It is the one `x`, `Y`,
+/// `--cmd` and `--id` go by for a model with no harness of its own (`launch.harness_cmd`).
+/// Listed are the harnesses you have a model on and did not leave out in Via, and it, in Via's order.
+fn App.ask_harness(mut a: App) {
+    let items: Vec<Item> = [Item { label: NO_PREFERENCE.clone(), effect: .Harness(.None) }]
+    for h in modelcmp.harness.vias() {
+        let has = h == a.v.store.harness
+        if !has && !a.v.store.via_not.contains(h) { for m in a.v.data.models { if m.via.contains(h) { has = true; break } } }
+        if has { items.push(Item { label: h.clone(), effect: .Harness(.Some(h.clone())) }) }
+    }
+    let sel = index_of(items, .Harness(.Some(a.v.store.harness.clone())))
+    a.input = choose("preferred harness?", .Harness, move items, sel)
+}
+
+/// The command that starts harness `h` on the model `i`.
+fn App.cmd_on(a: App, i: u64, h: str) -> Option<Vec<str>> { modelcmp.launch.launch_cmd(a.v.data.models[i], h, a.v.data.harness, a.v.here, a.v.cached) }
+
+/// Model `i`, recommend's pick under the cursor, on the harnesses alone where its price fits the
+/// tier (`view.within`), for `x` and `Y` to start it where `--cmd` does. Elsewhere as it is.
+fn App.capped(a: App, i: u64) -> modelcmp.model.Model {
+    if a.panel == .Recommend && a.tier_at() is .Some(t) { return modelcmp.view.within(a.v.store, modelcmp.tiers.TIERS[t.tier].name, a.v.data.models[i], a.v.cached) }
+    a.v.data.models[i].clone()
+}
+
+/// The command `x` starts on model `i`.
+fn App.start(a: App, m: modelcmp.model.Model) -> Option<Vec<str>> { modelcmp.launch.harness_cmd(a.v.store, m, [], a.v.data.harness, a.v.here, a.v.cached) }
+
+/// The id `Y` copies for model `i`.
+fn App.id_of(a: App, i: u64) -> str { modelcmp.launch.harness_id(a.v.store, a.capped(i), [], a.v.data.harness, a.v.here, a.v.cached) }
+
+/// The harness `x` starts tier `c`'s model `i` on in recommend, as its line shows it.
+pub fn App.starts_on(a: App, i: u64, c: u64) -> Option<str> {
+    let .Some(cmd) = a.start(modelcmp.view.within(a.v.store, modelcmp.tiers.TIERS[c].name, a.v.data.models[i], a.v.cached)) else { return .None }
+    for h in modelcmp.harness.vias() { if a.cmd_on(i, h) is .Some(l) { if l[0] == cmd[0] { return .Some(h.clone()) } } }
+    .None
+}
+
+/// `H` on a model, or in `f`'s grid (`back`, its box): the harnesses that have the model
+/// `key`, to run it on one, as `x` lists them, after "any", with the cursor on the one it has.
+fn App.ask_via(mut a: App, key: str, back: Option<str>) {
+    let .Some(i) = a.at(key) else { return }
+    if a.via_list(i, back, .Via) is .Some(list) { a.input = list.clone() } else { a.refuse("no harness has ${a.name_at(i)}, Via shows where you have access") }
+}
+
+/// `ask_via`'s list, of `kind`, none when no harness has the model.
+fn App.via_list(a: App, i: u64, back: Option<str>, kind: Kind) -> Option<Input> {
+    let key = a.key_at(i)
+    let items: Vec<Item> = []
+    // The harness `any` starts it on, in recommend one whose price fits the tier, as `x` there
+    // does, found by its command's first word as `x` finds it.
+    let any = ANY_HARNESS.clone()
+    let m = if back.is_none() { a.capped(i) } else { a.v.data.models[i].clone() }
+    let start = modelcmp.launch.start_cmd(a.v.store, m, "", [], a.v.data.harness, a.v.here, a.v.cached)
+    let named = false
+    for h in modelcmp.harness.vias() {
+        let .Some(c) = a.cmd_on(i, h) else { continue }
+        if start is .Some(s) { if !named && s[0] == c[0] {
+            any = "any harness (default: $h)"
+            named = true
+        } }
+        items.push(Item { label: h.clone(), effect: .Via { key: key.clone(), harness: .Some(h.clone()), back: back.clone() } })
+    }
+    if items.is_empty() { return .None }
+    let all: Vec<Item> = [Item { label: any, effect: .Via { key: key.clone(), harness: .None, back: back.clone() } }]
+    all.append_cloned(items)
+    let sel = index_of(all, .Via { key: key.clone(), harness: a.v.store.runs_on.get_cloned(key), back: back.clone() })
+    .Some(choose("harness for ${a.name_at(i)}?", kind, move all, sel))
+}
+
+/// The ways to get model `i`, which no runner on this machine has yet, each as its label and the
+/// `modelcmp get` that does it in a new terminal: one per runner installed here that lacks the
+/// model, then one per runner that can be installed, when no runner here has the model. None for
+/// a model with no repo on Hugging Face. `size` is the download's, ` (4.7 GB)`, once known.
+fn App.get_items(a: App, i: u64, size: str) -> Vec<Item> {
+    modelcmp.launch.getters(a.v.data.models[i], a.v.here).map({ g => Item {
+        label: "${g.runner} ${g.how}$size",
+        effect: .Launch([a.exe.clone(), "get", a.key_at(i), "--via", g.runner.clone(), "--pause"]),
+    } })
+}
+
+/// `x` on model `i`: a list even of one, as `o`'s.
+fn App.ask_launch(mut a: App, i: u64) -> Option<Effect> {
+    let key = a.key_at(i)
+    let known = a.known(key)
+    let size = if a.size(i) is .Some(b) { " (${modelcmp.view.gb(b)})" } else { "" }
+    let gone = known == .Some(.Gone)
+    let items: Vec<Item> = []
+    for h in a.v.data.models[i].via { if a.cmd_on(i, h) is .Some(c) { items.push(Item { label: std.text.join(c, " "), effect: .Launch(c.clone()) }) } }
+    let gets = a.get_items(i, size)
+    if !gone { items.append_cloned(gets) }
+    if items.is_empty() {
+        // A download was all there was to offer.
+        a.refuse(if gone && !gets.is_empty() { "Hugging Face has no GGUF copy of ${a.name_at(i)} to download" } else { "no harness has ${a.name_at(i)}, Via shows where you have access" })
+        return .None
+    }
+    // On the harness `--cmd` starts.
+    let sel: u64 = 0
+    if a.start(a.capped(i)) is .Some(r) {
+        for k in 0..items.len() { if items[k].effect is .Launch(c) { if c[0] == r[0] { sel = k; break } } }
+    }
+    a.input = choose("open ${a.name_at(i)} in which harness?", .Launch, move items, sel)
+    // Asked already where the cursor rested on the model, and again here when no answer came.
+    if gets.is_empty() || !(known.is_none() || known == .Some(.NoAnswer)) { return .None }
+    a.asked.insert(key.clone(), .Awaited)
+    .Some(.Size { key, repo: a.v.data.models[i].hf_repo() ?? "" })
+}
+
+// ---------- the favorites ----------
+
+/// The favorite slot of box `col` on the row of `task`.
+pub fn box_slot(task: str, col: u64) -> str { modelcmp.store.slot(task, modelcmp.tiers.TIERS[std.num.min(col, BOXES - 1)].name) }
+
+/// The box a slot has on its task's row, the first for a task alone.
+fn slot_col(slot: str) -> u64 {
+    let tier = if slot.contains(":") { modelcmp.text.after_first(slot, ":") } else { "" }
+    for c in 0..BOXES { if modelcmp.tiers.TIERS[c].name == tier { return c } }
+    0
+}
+
+/// `f`'s grid of tasks for the model `key`, starting on the task at hand, so f enter toggles
+/// it: on the cursor's tier in recommend, else on the box the model has there, else on the
+/// first it fits. With no task at hand, on the first box it has.
+fn App.ask_fav(mut a: App, key: str) {
+    let task = task_name(a.task_at_hand())
+    if task.is_none() && a.panel == .Recommend { task = a.custom_at() }
+    let slot = task.clone() ?? modelcmp.fit.TASKS[0].name.clone()
+    for s in a.v.store.favorite_for(key) {
+        if task.is_none() || task == .Some(modelcmp.text.before_first(s, ":")) {
+            slot = s.clone()
+            break
+        }
+    }
+    // On a tier in recommend, that tier's box, so f enter is for it alone.
+    let on_box = a.panel == .Recommend && a.task_sel > 0 && task.is_some()
+    if on_box { slot = box_slot(task ?? "", a.task_sel - 1) }
+    a.fav_at(key, slot)
+    // A tier the model is dearer than cannot take it: said, as the cursor moves to a box that can.
+    if on_box && a.at(key) is .Some(i) {
+        if modelcmp.view.no_fav(a.v.store, slot, a.v.data.models[i], a.v.cached) is .Some(why) { a.refuse(why.clone()) }
+    }
+}
+
+/// `f`'s grid for the model `key`, opened on the box of `slot`: where `f` starts, and where
+/// `H`'s list came from.
+fn App.fav_at(mut a: App, key: str, slot: str) {
+    // Named after the model, as every list of one model's is.
+    a.input = choose("${if a.at(key) is .Some(i) { a.name_at(i) } else { "" }}: favorite for which tasks?", .Fav, [], 0)
+    a.relist(key, slot)
+}
+
+/// `f`'s open grid made again for the model `key`, with the cursor on the box of `slot`: a row
+/// per task, built in then your own, and the entry that names a new one. The key, not the current
+/// model, since a tick can move the rows under the grid. The boxes are drawn from the store, so
+/// they follow any change to it.
+fn App.relist(mut a: App, key: str, slot: str) {
+    let items: Vec<Item> = []
+    for i in 0..a.task_count() { if a.task_named(i) is .Some(t) { items.push(Item { label: t.clone(), effect: .Fav { key: key.clone(), task: t.clone() } }) } }
+    items.push(Item { label: NEW_TASK.clone(), effect: .NewTask(key.clone()) })
+    let sel = index_of(items, .Fav { key: key.clone(), task: modelcmp.text.before_first(slot, ":") })
+    a.input.items = items
+    a.input.list = List { sel, top: a.input.list.top, col: slot_col(slot) }
+    a.snap_fav_col()
+}
+
+/// Whether the open choice list is `f`'s tasks, where space or enter ticks one and the list
+/// stays open.
+pub fn App.choosing_favs(a: App) -> bool { a.input.mode == .Choose && a.input.kind == .Fav }
+
+/// Which boxes of the row under `f`'s cursor can be ticked, so `h` `l` skip the others: a tier
+/// the model is dearer than cannot (`view.over_cap`), unless it is its favorite there, which
+/// `space` clears.
+pub fn App.fav_open(a: App) -> Vec<bool> {
+    let out: Vec<bool> = [true, true, true, true]
+    if !a.choosing_favs() || a.input.list.sel >= a.input.items.len() { return out }
+    if a.input.items[a.input.list.sel].effect is .Fav { key, task } {
+        let .Some(i) = a.at(key) else { return out }
+        for c in 0..BOXES { out[c] = modelcmp.view.no_fav(a.v.store, box_slot(task, c), a.v.data.models[i], a.v.cached).is_none() }
+    }
+    out
+}
+
+/// `f`'s cursor off a box it cannot tick, where `j` `k` `]` `[` or a cleared favorite leave
+/// it: to the nearest open one before it, else after it, `high`'s at worst, which is always open.
+fn App.snap_fav_col(mut a: App) {
+    if !a.choosing_favs() { return }
+    let open = a.fav_open()
+    let col = std.num.min(a.input.list.col, BOXES - 1)
+    let c = col + 1
+    while c > 0 {
+        c -= 1
+        if open[c] {
+            a.input.list.col = c
+            return
+        }
+    }
+    for k in col..BOXES { if open[k] { a.input.list.col = k; return } }
+}
+
+/// `f`: favorite the model `key` for the slot, one tier of a task, built in or your own,
+/// or unfavorite it when it already is.
+fn App.fav(mut a: App, key: str, slot: str) -> Option<Effect> {
+    let at = a.at(key)
+    // A favorite whose model has left the data is still cleared, named by its key.
+    if at.is_none() && a.v.store.favorite.get_cloned(slot) != .Some(key.clone()) { return .None }
+    let name = key.clone()
+    if at is .Some(i) {
+        name = a.name_at(i)
+        // A tier is a budget: a model dearer than it is no favorite for it.
+        if modelcmp.view.no_fav(a.v.store, slot, a.v.data.models[i], a.v.cached) is .Some(why) {
+            a.refuse(why.clone())
+            return .None
+        }
+    }
+    let on = a.custom_at()
+    a.v.store.toggle_favorite(slot, key)
+    a.back_on(on)
+    a.say(if a.v.store.favorite.get_cloned(slot) == .Some(key.clone()) { "★ $name is the favorite for $slot" } else { "$name is no longer the favorite for $slot" })
+    a.rebuild_in_place()
+    .Some(.Save)
+}
+
+// ---------- the tasks of your own ----------
+
+/// Enter on a task written in recommend, or in `f`'s grid: its name and what it is about,
+/// together. In the name it goes on to what the task is about once the name can be, and there
+/// saves both or neither. A new task named as one there is, with nothing written about it, goes to
+/// that one. The writing goes on, with why, when enter did not take it.
+fn App.task_enter(mut a: App) -> Option<Effect> {
+    // The model the grid is for, which its last entry holds.
+    let key: Option<str> = .None
+    if a.input.mode == .Choose { if a.input.items[a.input.items.len() - 1].effect is .NewTask(k) { key = .Some(k.clone()) } }
+    let written = a.input.edit.name()
+    let about = a.input.edit.said()
+    let was = a.input.edit.was.clone()
+    // A task of your own that an agent renamed or deleted meanwhile is no task to save.
+    if was is .Some(w) { if !a.v.store.custom_tasks().contains(w) { return a.unwritten(false, "$w was renamed or deleted meanwhile") } }
+    if was.is_none() && written.trim().is_empty() && about.trim().is_empty() { return a.written() }
+    let name = match modelcmp.store.task_name(written) {
+        .Ok(n) => n.clone(),
+        .Err(e) => return a.unwritten(false, e),
+    }
+    if was != .Some(name.clone()) && a.v.store.has_task(name) {
+        if was.is_some() || !about.trim().is_empty() { return a.unwritten(false, "a task named $name already exists") }
+        let _ = a.written()
+        return a.go_to_named(key, name)
+    }
+    if !a.input.edit.about {
+        a.input.edit.switch()
+        return .None
+    }
+    if was is .Some(w) { return a.save_task(key, w, name, about) }
+    if key is .Some(k) { return a.fav_task(k, name, about) }
+    // Recommend's needs what it is about, as agents choose it by that and it has no model yet:
+    // `d` on its tiers gives it some.
+    if about.trim().is_empty() { return a.unwritten(true, "write what the task is about to add it") }
+    let _ = a.written()
+    modelcmp.store.set_text(mut a.v.store.about, name, about)
+    a.back_on(.Some(name.clone()))
+    a.task_sel = 0
+    a.say("added $name, press d on a tier to choose its model")
+    .Some(.Save)
+}
+
+/// Enter took the writing, which ends.
+fn App.written(mut a: App) -> Option<Effect> {
+    if a.input.mode == .Choose { a.input.list.editing = false } else { a.input = Input {} }
+    .None
+}
+
+fn App.unwritten(mut a: App, about: bool, why: str) -> Option<Effect> {
+    a.input.edit.fail_with(about, why)
+    .None
+}
+
+/// The task named `name`, there already, gone to: in `f`'s grid for the model `key` its row,
+/// on the box the model has there, its tiers keeping their favorites, else in recommend, saying so.
+fn App.go_to_named(mut a: App, key: Option<str>, name: str) -> Option<Effect> {
+    if key is .Some(k) {
+        let slot = name.clone()
+        for s in modelcmp.store.task_slots(name) { if slot == name && a.v.store.favorite.get_cloned(s) == .Some(k.clone()) { slot = s.clone() } }
+        a.relist(k, slot)
+        return .None
+    }
+    for t in 0..a.task_count() { if a.task_named(t) == .Some(name.clone()) {
+        a.task_to(t)
+        a.task_sel = 0
+        a.fail_with("a task named $name already exists")
+        break
+    } }
+    .None
+}
+
+/// A new task named in `f`'s grid for the model `key`, which has it at high, as that takes
+/// any price, so agents can use it at once.
+fn App.fav_task(mut a: App, key: str, name: str, about: str) -> Option<Effect> {
+    let _ = a.written()
+    let slot = box_slot(name, BOXES - 1)
+    // Recommend's cursor stays on the task it was on, which a new one before it would move.
+    let on = a.custom_at()
+    modelcmp.store.set_text(mut a.v.store.about, name, about)
+    let saved = a.fav(key, slot)
+    a.back_on(on)
+    a.relist(key, slot)
+    if saved.is_some() || !about.trim().is_empty() { .Some(.Save) } else { .None }
+}
+
+/// The task of your own `was` named `name` and about `about`, both saved or neither. A task with
+/// no model has only what it is about, so that is not emptied: `D` deletes the task, asking first.
+/// Recommend's cursor stays on the task it was on, and `f`'s grid for the model `key` goes on it,
+/// on the box the cursor was on.
+fn App.save_task(mut a: App, key: Option<str>, was: str, name: str, about: str) -> Option<Effect> {
+    if about.trim().is_empty() && !a.v.store.tasks_for_agents().contains(was) {
+        return a.unwritten(true, "a task with no model keeps its description, ${a.key_of('D')} in recommend deletes the task")
+    }
+    let renamed = name != was
+    if renamed {
+        let on = a.custom_at()
+        if on == .Some(was.clone()) { on = .Some(name.clone()) }
+        if a.v.store.rename_task(was, name) is .Err(e) { return a.unwritten(false, e) }
+        a.back_on(on)
+    }
+    let _ = a.written()
+    // Its line is kept by name.
+    if renamed { a.rebuild_in_place() }
+    let before = a.v.store.about.get_cloned(name)
+    modelcmp.store.set_text(mut a.v.store.about, name, about)
+    let now = a.v.store.about.get_cloned(name)
+    if now == before && !renamed { return .None }
+    let said = if renamed { "$was renamed to $name" } else { name.clone() }
+    if now != before {
+        if now is .Some(n) { said.push(": $n") } else { said.push(if renamed { ", with no description now" } else { " has no description now" }) }
+    }
+    a.say(said)
+    if key is .Some(k) { a.relist(k, box_slot(name, a.input.list.col)) }
+    .Some(.Save)
+}
+
+/// The row of recommend whose task is written under the grid: a task of your own's, none once
+/// that task is gone, and `+ new task`'s, the last, for a new one.
+pub fn App.edit_row(a: App) -> Option<u64> {
+    if a.input.mode != .Task { return .None }
+    let .Some(w) = a.input.edit.was else { return .Some(a.task_count()) }
+    a.own_row(w)
+}
+
+/// The row in recommend of the task of your own `t`.
+fn App.own_row(a: App, t: str) -> Option<u64> {
+    let own = a.v.store.custom_tasks()
+    for i in 0..own.len() { if own[i] == t { return .Some(modelcmp.fit.TASKS.len() + i) } }
+    .None
+}
+
+/// Recommend's cursor back on the task of your own it was `on`, after a change to them: they
+/// are in order of name, so one added, renamed or gone moves the others.
+fn App.back_on(mut a: App, on: Option<str>) {
+    if on is .Some(t) { if a.own_row(t) is .Some(at) { a.task_cur = at } }
+}
+
+/// Why `T` does not edit the built-in `task`.
+fn App.built_in(a: App, task: str) -> str { "$task is built in, ${a.key_of('T')} only works on a task you added" }
+
+/// The task of your own whose name recommend's cursor is on.
+fn App.own_name(a: App) -> Option<str> { if a.among.is_none() && a.task_sel == 0 { a.custom_at() } else { .None } }
+
+/// `T` in recommend: the name of the task of your own under the cursor and what it is about
+/// written together on its name's line, the cursor in its name when on it, else in what it is
+/// about.
+fn App.edit_task(mut a: App) {
+    if a.among.is_none() {
+        if a.custom_at() is .Some(t) {
+            a.input = Input { mode: .Task, edit: task_edit(t, a.v.store, a.task_sel > 0 || a.rec_cell() != NAME_CELL) }
+            return
+        }
+        if a.cur_task() is .Some(t) { return a.refuse(a.built_in(modelcmp.fit.TASKS[t].name)) }
+    }
+    a.refuse("${a.key_of('T')} edits a task you added, put the cursor on it")
+}
+
+// ---------- recommend's lines ----------
+
+/// Recommend's cursor to task `t`, on the name or the tier it was on, and on `+ new task`
+/// on that, which has no tiers.
+fn App.task_to(mut a: App, t: u64) {
+    a.among = .None
+    a.task_cur = t
+    if a.on_new_task() { a.task_sel = 0 }
+}
+
+/// The cells along recommend's line under the cursor: a task's name, and what one of your
+/// own is about, or a tier's cap where it has one, its model and the harness its line shows.
+pub fn App.rec_cells(a: App) -> Vec<u64> {
+    if a.among.is_some() || a.on_new_task() { return [NAME_CELL] }
+    if a.task_sel == 0 { return if a.custom_at().is_some() { [NAME_CELL, MODEL_CELL] } else { [NAME_CELL] } }
+    let v: Vec<u64> = []
+    if modelcmp.tiers.TIERS[a.task_sel - 1].capped { v.push(NAME_CELL) }
+    v.push(MODEL_CELL)
+    if a.current() is .Some(i) { if a.starts_on(i, a.task_sel - 1).is_some() { v.push(HARNESS_CELL) } }
+    v
+}
+
+/// The cell recommend's cursor is on: `rec_col`, or the nearest its line has.
+pub fn App.rec_cell(a: App) -> u64 {
+    let best = NAME_CELL
+    let far = std.u64.MAX
+    for c in a.rec_cells() {
+        let d = std.num.max(c, a.rec_col) - std.num.min(c, a.rec_col)
+        if d < far {
+            best = c
+            far = d
+        }
+    }
+    best
+}
+
+/// The task and the tier, of `tiers.TIERS`, under recommend's cursor.
+struct TierAt { task: str, tier: u64 }
+
+fn App.tier_at(a: App) -> Option<TierAt> {
+    if a.task_sel == 0 || a.among.is_some() { return .None }
+    let .Some(task) = a.task_named(a.task_cur) else { return .None }
+    .Some(TierAt { task, tier: a.task_sel - 1 })
+}
+
+/// `H`'s list for the model of recommend's tier under the cursor, as a click on its harness opens it.
+fn App.ask_tier_via(mut a: App) { if a.current() is .Some(i) { a.ask_via(a.key_at(i), .None) } }
+
+/// `<` in recommend: the price cap of the cursor's tier, `low` or `mid`, written on its
+/// line, from the one it has.
+fn App.ask_cap(mut a: App) {
+    if a.task_sel > 0 && a.among.is_none() && !a.on_new_task() && modelcmp.tiers.TIERS[a.task_sel - 1].capped { return a.edit_cap(a.task_sel - 1) }
+    a.refuse("< sets a price cap, put the cursor on a low or mid tier first")
+}
+
+/// Tier `c`'s cap written on its line, from the one it has, the cursor on it.
+fn App.edit_cap(mut a: App, c: u64) {
+    let text = modelcmp.fmt.plain(a.v.store.tier_cap(modelcmp.tiers.TIERS[c].name))
+    a.input = Input { mode: .Cap, tier: c, cur: text.len(), text, fresh: true }
+    a.rec_col = NAME_CELL
+}
+
+/// The column of task `i` in recommend, whose benchmarks `d` on its name lists: overall's,
+/// coding's and agentic's.
+fn App.name_col(a: App, i: u64) -> Option<u64> {
+    if i >= modelcmp.fit.TASKS.len() { return .None }
+    if modelcmp.cols.task_col(i) is .Some(c) { .Some(modelcmp.cols.TEXT + c) } else { .None }
+}
+
+/// Whether task `i`'s name has a ▾, `d` listing the benchmarks that can rank it, and whether
+/// one is picked there: its column's for a built-in task, not while a task is in use or the
+/// column is hidden, where `d` says so, and its own for a task of your own.
+pub fn App.name_marked(a: App, i: u64) -> Option<bool> {
+    if a.custom_task(i) is .Some(t) { return .Some(a.v.store.task_bench(t).is_some()) }
+    let .Some(c) = a.name_col(i) else { return .None }
+    if !a.menu(c) || a.hidden(c) { return .None }
+    .Some(a.col_bench(c).is_some())
+}
+
+/// `d` in recommend, or a click on a ▾ there: on a task's name the benchmarks of its column,
+/// which rank it, or those a task of your own can be ranked by, on a tier's harness `H`'s
+/// list, else the models of the tier under the cursor.
+fn App.recommend_menu(mut a: App) {
+    if a.own_name() is .Some(t) { return a.ask_task_benches(t.clone()) }
+    if a.task_sel == 0 && a.among.is_none() {
+        let c = a.name_col(a.task_cur)
+        if c.is_some() { return a.ask_benches(c) }
+        return a.ask_pick()
+    }
+    if a.rec_cell() == HARNESS_CELL { a.ask_tier_via() } else { a.ask_pick() }
+}
+
+struct Line3 { name: str, price: str, score: str, key: Option<str> }
+struct Ranked { i: u64, score: Option<f64> }
+
+/// `d` on a tier in recommend, its ▾: the models it can take, to make one its favorite, best first
+/// and the pick with none ahead of them, the cursor on the one it has. They are the ones
+/// recommend ranks at the tier's price or under, scored or not, as a new model may not be yet,
+/// and the favorite it has whatever the filters and the cap, as the grid keeps it.
+fn App.ask_pick(mut a: App) {
+    let .Some(at) = a.tier_at() else { return a.refuse("${a.key_of('d')} lists a tier's models to choose from, put the cursor on a tier first") }
+    let slot = box_slot(at.task, at.tier)
+    let tier = modelcmp.tiers.TIERS[at.tier].name.clone()
+    let fav = a.v.store.favorite.get_cloned(slot) ?? ""
+    // What ranks the task: a task of your own with no benchmark has no score.
+    let r = modelcmp.view.ranking(a.v.store, at.task)
+    let only: Option<u64> = if a.only == .Some(MARKED) { a.only } else { .None }
+    let ms: Vec<Ranked> = []
+    for i in a.filtered_as(NONE, only, false) {
+        let m = a.v.data.models[i]
+        if m.key != fav && a.usable(i) && modelcmp.view.fits(a.v.store, tier, m, a.v.cached) { ms.push(Ranked { i, score: modelcmp.fit.line_score(m, r) }) }
+    }
+    if a.at(fav) is .Some(i) { ms.push(Ranked { i, score: modelcmp.fit.line_score(a.v.data.models[i], r) }) }
+    ms.sort_by({ x, y =>
+        let by = modelcmp.view.by_value(x.score, y.score, true)
+        if by != .Equal { return by }
+        let cost = modelcmp.view.by_value(a.v.cost(x.i), a.v.cost(y.i), false)
+        if cost != .Equal { cost } else { a.v.data.models[x.i].name.cmp(a.v.data.models[y.i].name) }
+    })
+    // What the tier picks with no favorite, as the grid does; a task of your own with no
+    // benchmark has nothing to pick.
+    let lines: Vec<Line3> = [Line3 { name: "none", price: "", score: "", key: .None }]
+    if r.ranks() {
+        if a.recommended(at.task, tier).pick is .Some(e) {
+            lines[0] = Line3 { name: "recommended: ${a.name_at(e.i)}", price: modelcmp.view.price(a.v.data.models[e.i], a.v.cached), score: modelcmp.view.line_shown(r, e.score), key: .None }
+        } else {
+            lines[0].name = "recommended: none"
+        }
+    }
+    let sel: u64 = 0
+    for x in ms {
+        let k = a.key_at(x.i)
+        if k == fav { sel = lines.len() }
+        lines.push(Line3 {
+            name: "${if k == fav { "★ " } else { "" }}${a.name_at(x.i)}",
+            price: modelcmp.view.price(a.v.data.models[x.i], a.v.cached),
+            score: if r.ranks() { modelcmp.view.line_shown(r, x.score ?? std.f64.NAN) } else { "" },
+            key: .Some(k),
+        })
+    }
+    // ponytail: padded by chars, as names are ASCII but for the ★, a wide char would shift its line.
+    let w: Vec<u64> = [0, 0, 0]
+    for l in lines {
+        if l.price.is_empty() { continue }
+        w[0] = std.num.max(w[0], std.text.char_count(l.name))
+        w[1] = std.num.max(w[1], std.text.char_count(l.price))
+        w[2] = std.num.max(w[2], std.text.char_count(l.score))
+    }
+    let items: Vec<Item> = []
+    for l in lines {
+        // The dots lined up, the numbers after them right-aligned.
+        let label = if l.price.is_empty() { l.name.clone() } else { "${modelcmp.view.left(l.name, w[0])} · ${modelcmp.view.right(l.price, w[1])}${if l.score.is_empty() { "" } else { " · ${modelcmp.view.right(l.score, w[2])}" }}" }
+        items.push(Item { label, effect: .Pick { slot: slot.clone(), key: l.key.clone() } })
+    }
+    a.input = choose("which model for this tier?", .Pick, move items, sel)
+}

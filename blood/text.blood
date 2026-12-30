@@ -1,0 +1,32 @@
+/// Text helpers the modules share.
+namespace modelcmp.text
+
+/// Lowercase alphanumerics only: "Claude Opus 4.5" == "claude-opus-4-5" == "claude_opus_4.5".
+/// A "+" is "plus": "Command R+" == "command-r-plus", and is not Command R.
+pub fn norm(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '+' {
+            out.push("plus")
+        } else if std.text.is_ascii_alnum(b) {
+            std.text.push_byte(mut out, std.text.ascii_lower(b))
+        }
+    }
+    out
+}
+
+/// What follows the last `sep`, or all of `s`.
+pub fn after_last(s: str, sep: str) -> str {
+    (try std.text.rfind(s, sep)).ok().map_or(s.clone(), { move i => s[i + sep.len()..].clone() })
+}
+
+/// What precedes the first `sep`, or all of `s`.
+pub fn before_first(s: str, sep: str) -> str {
+    (try s.find(sep)).ok().map_or(s.clone(), { move i => s[..i].clone() })
+}
+
+/// What follows the first `sep`, or nothing.
+pub fn after_first(s: str, sep: str) -> str {
+    (try s.find(sep)).ok().map_or("", { move i => s[i + sep.len()..].clone() })
+}

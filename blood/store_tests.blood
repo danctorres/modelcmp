@@ -1,0 +1,148 @@
+namespace modelcmp.store
+
+test "a task's name is lowercase with dashes" {
+    assert task_name(" Tool  Dispatch ") == .Ok("tool-dispatch")
+    assert task_name(" ").is_err() && task_name("a:b").is_err()
+}
+
+test "tasks of your own are named, renamed and deleted" {
+    let s = Store {}
+    s.toggle_favorite("debugging:low", "flash")
+    s.toggle_favorite("debugging:high", "old")
+    assert s.rename_task("coding", "code").is_err() && s.rename_task("debugging", "coding").is_err()
+    set_text(mut s.about, "debugging", " finding and fixing a bug ")
+    assert s.rename_task("debugging", "bug-hunt").is_ok()
+    assert s.custom_tasks() == ["bug-hunt"]
+    assert s.tier_favorite("bug-hunt", "low") == .Some("flash")
+    assert s.about.get_cloned("bug-hunt") == .Some("finding and fixing a bug")
+    assert s.favorite_for("old") == ["bug-hunt:high"]
+    s.toggle_favorite("bug-hunt:low", "flash")
+    s.toggle_favorite("bug-hunt:high", "old")
+    assert s.custom_tasks() == ["bug-hunt"] && s.tasks_for_agents().is_empty()
+    set_text(mut s.ranked, "bug-hunt", "FrontierCode")
+    assert s.tasks_for_agents() == ["bug-hunt"] && s.task_bench("bug-hunt") == .Some("FrontierCode")
+    s.delete_task("bug-hunt")
+    assert s.custom_tasks().is_empty()
+}
+
+test "a line break in a note is a space" {
+    let s = Store {}
+    set_text(mut s.notes, "opus", "good at refactors\n  free  fake line\n")
+    assert s.notes.get_cloned("opus") == .Some("good at refactors   free  fake line")
+    set_text(mut s.notes, "opus", " ")
+    assert s.notes.is_empty()
+}
+
+test "low's cap stays under mid's" {
+    let s = Store {}
+    assert s.tier_cap("low") == 2.0 && s.tier_cap("high") == std.f64.INFINITY
+    assert s.set_tier_cap("low", .Some(6.0)) == .Err("low's cap ($$6) cannot be above mid's ($$5)")
+    assert s.tier_cap("low") == 2.0
+    assert s.set_tier_cap("low", .Some(3.5)).is_ok() && s.tier_cap("low") == 3.5
+    assert s.set_tier_cap("low", .Some(-1.0)).is_err()
+    assert s.set_tier_cap("low", .None).is_ok() && s.tiers.is_empty()
+}
+
+/// The keys kept of a hand-edited file, `os so`, and whether the start said anything.
+fn kept(keys: str) -> (str, bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let p = "/cfg/user.json"
+    std.sys.Fs.make_dir_all("/cfg")?
+    std.sys.write_text(p, "{\"keys\": $keys}")?
+    let s = load_from(p)
+    let v: Vec<str> = []
+    for e in s.keys.entries_cloned() { v.push("${letter(e.0)}${letter(e.1)}") }
+    // Written back as kept: the next start says nothing.
+    assert load_from(p).warning.is_none()
+    (std.text.join(v, " "), s.warning.is_some())
+}
+
+test "keys that are none or clash are dropped" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        assert kept("{\"s\": \"o\", \"o\": \"s\"}")? == ("os so", false)
+        assert kept("{\"s\": \"p\", \"j\": \"3\", \"p\": \"s\", \"k\": \" \"}")? == ("sp", true)
+        assert kept("{\"s\": \"o\"}")? == ("", true)
+        assert kept("{\"s\": \"p\", \"o\": \"p\"}")? == ("sp", true)
+        assert kept("{\"s\": \"p\", \"o\": \"p\", \"c\": \"s\", \"j\": \"Q\"}")? == ("cs jQ sp", true)
+    }
+}
+
+test "older files load, and pins become marks" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let p = "/cfg/user.json"
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text(p, "{\"preferred\":{\"coding\":\"old\",\"coding:low\":\"old\",\"debugging:fast\":\"x\",\"long-context:low\":\"x\"},\"via\":{\"coding\":\"claude\"},\"favorites\":[\"old\"],\"price_not\":7}")?
+        let s = load_from(p)
+        assert s.warning.is_none() && s.marked == ["old"] && s.price_not.is_none()
+        assert s.custom_tasks() == ["long-context"] && s.favorite_for("old") == ["coding:low"]
+        assert s.save().is_ok()
+        let text = std.sys.Fs.read_text(p)?
+        assert text.contains("\"via\"") && !text.contains("\"favorites\"")
+    }
+}
+
+test "a corrupt file is kept aside" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let p = "/cfg/user.json"
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text(p, "{not json")?
+        let s = load_from(p)
+        assert s.marked.is_empty() && (s.warning ?? "").contains("moved to")
+        assert std.sys.Fs.read_text(p)? == "{}" && std.sys.Fs.read_text("/cfg/user.json.bad")? == "{not json"
+        std.sys.write_text(p, "{again")?
+        load_from(p)
+        assert std.sys.Fs.read_text("/cfg/user.json.bad")? == "{not json"
+        // One field of the wrong type: the others are kept.
+        std.sys.write_text(p, "{\"favorite\": {\"coding:mid\": \"opus\"}, \"excluded\": [\"mini\"], \"favorites\": [\"old\"], \"theme\": 7}")?
+        let part = load_from(p)
+        assert part.favorite.len() == 1 && part.excluded.len() == 1 && part.theme == ""
+        assert (part.warning ?? "").contains("the rest is kept")
+        let again = load_from(p)
+        assert again.warning.is_none() && again.marked == ["old"]
+    }
+}
+
+test "another writer is picked up, and a broken edit is not saved over" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("modelcmp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = "${t.path()}/user.json"
+        let tui = load_from(p)
+        tui.warning = .Some("said at the start")
+        tui.toggle_marked("a")
+        assert tui.save().is_ok() && !tui.reload_if_changed()
+        let agent = load_from(p)
+        agent.toggle_marked("b")
+        assert agent.save().is_ok() && tui.reload_if_changed()
+        assert tui.marked == ["a", "b"] && tui.warning == .Some("said at the start")
+        std.sys.write_text(p, "{\"marked\": [\"a\", \"b\"],}")?
+        assert !tui.reload_if_changed() && tui.marked == ["a", "b"]
+        assert std.sys.Fs.read_text("${t.path()}/user.json.bad")?.contains("],}")
+    }
+}
+
+test "a save keeps the link and the unknown fields" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("modelcmp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let real = "${t.path()}/dotfiles.json"
+        let p = "${t.path()}/user.json"
+        std.sys.write_text(real, "{\"marked\": [\"a\"], \"newer\": {\"x\": 1.50}}")?
+        std.sys.Fs.symlink(real, p)?
+        let s = load_from(p)
+        s.toggle_marked("b")
+        assert s.save().is_ok()
+        assert std.sys.Fs.read_link(p)? == real
+        let saved = std.sys.Fs.read_text(real)?
+        assert saved.contains("\"b\"") && saved.contains("1.50")
+        // Another process's change is seen through the link.
+        assert !s.reload_if_changed()
+        let agent = load_from(p)
+        agent.toggle_marked("c")
+        assert agent.save().is_ok() && s.reload_if_changed() && s.marked == ["a", "b", "c"]
+        // A folder in the file's place is not saved over.
+        let dir = "${t.path()}/dir.json"
+        std.sys.Fs.make_dir_all(dir)?
+        let blocked = load_from(dir)
+        assert blocked.save().is_err()
+    }
+}

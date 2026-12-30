@@ -1,0 +1,43 @@
+namespace modelcmp.cache
+
+test "what is written reads back" {
+    let m = modelcmp.model.Model {
+        key: "gpt55", name: "GPT \"5.5\" é", developer: "OpenAI", country: "USA", context: 400000, max_output: 128000
+        tool_call: true, vision: true, release: "2026-04-23", md: .Some("openai/gpt-5.5")
+        offers: [
+            modelcmp.model.Offer { provider: "openai", provider_name: "OpenAI", id: "gpt-5.5", input: 1.25, output: 10.0, cache_read: .Some(0.125) },
+            modelcmp.model.Offer { provider: "x", id: "y", unpriced: true },
+        ]
+        eci: .Some(151.3), tps: .Some(42.5), aka: ["gpt55pro"]
+    }
+    m.scores.insert("GPQA", 0.875)
+    m.arena_more.insert("Text", -1.5)
+    let d = Data { format: FORMAT, fetched: 1759, kept: ["pi"], benches: ["GPQA"], latest: "0.8.0", coding_kept: .Some(7), warning: .Some("late"), models: [move m] }
+    d.harness.insert("claude", ["anthropic/*"])
+    d.arena_dates.insert("Text", "2026-10-02")
+    let json = d.to_json()
+    let .Some(back) = parse(json) else { return assert false }
+    assert back.to_json() == json
+    assert back.models[0].name == "GPT \"5.5\" é"
+    assert back.models[0].offers[0].cache_read == .Some(0.125)
+}
+
+test "a value of another kind reads as none" {
+    let .Some(d) = parse_any("{\"fetched\":5,\"new\":{\"a\":[1]},\"format\":1.5,\"latest\":7,\"harness\":{\"pi\":[\"a/b\",3]},\"models\":[{\"key\":null,\"context\":-1,\"offers\":{},\"eci\":1e999,\"name\":\"N\"},8]}") else { return assert false }
+    assert d.format == 0 && d.latest == ""
+    assert (d.harness.get_cloned("pi") ?? []) == ["a/b"]
+    assert d.models.len() == 2
+    assert d.models[0].name == "N" && d.models[0].context == 0 && d.models[0].eci.is_none()
+}
+
+test "a broken cache is none" {
+    assert parse_any("").is_none()
+    assert parse_any("[]").is_none()
+    assert parse_any("{\"models\":[]}").is_none()
+    assert parse_any("{\"fetched\":5}").is_none()
+    assert parse_any("{\"fetched\":5,\"models\":{}}").is_none()
+    assert parse_any("{\"fetched\":5,\"models\":[{\"key\":\"a\"").is_none()
+    assert parse_any("{\"fetched\":5,\"models\":[]} x").is_none()
+    assert parse_any("{\"fetched\":5,\"models\":[]}").is_some()
+    assert parse("{\"format\":1,\"fetched\":5,\"models\":[]}").is_none()
+}

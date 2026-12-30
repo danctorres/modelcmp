@@ -1,0 +1,418 @@
+/// A model, its offers and their prices, and finding one by a typed name.
+namespace modelcmp.model
+
+/// The benchmark that scores coding, as `Model.scores` names it.
+pub const FRONTIERCODE: str = "FrontierCode"
+/// Epoch's one benchmark here that is a rating, up to about 3500, and no share of a full score.
+pub const ALE_BENCH: str = "ALE-Bench"
+/// Arena's agent score (`Model.arena`) as the agentic task and the Agentic column's dropdown name it.
+pub const ARENA_AGENT: str = "Agent"
+/// The signals Arena's agent score is made of, each a leaderboard of its own, by the names the
+/// Agentic column's dropdown gives them.
+pub const ARENA_MORE: [str; 5] = ["Task outcome", "Tool hallucination", "Steerability", "Bash reliability", "Praise"]
+
+pub struct Board {
+    name: str
+    /// The leaderboard on arena.ai, which a click on a rating opens.
+    page: str
+}
+
+/// Arena's leaderboards of chat and of web development, in the ECI and Coding columns' dropdowns,
+/// rated as Arena rates them, around 1500 and not in percent.
+pub const ARENA_BOARDS: [Board; 2] = [
+    Board { name: "Chat", page: "https://arena.ai/leaderboard/text" },
+    Board { name: "WebDev", page: "https://arena.ai/leaderboard/code/webdev" },
+]
+const ARENA_PAGE: str = "https://arena.ai/leaderboard/agent"
+
+/// Share of input tokens read from the prompt cache by default: an agent resends the whole
+/// conversation every turn, so most of what it sends was sent before. A one-off prompt caches
+/// nothing: `--cache 0`, or `%` in the TUI.
+pub const AGENT_CACHED: f64 = 0.9
+
+/// Ollama, and the provider of the offer made for a model it runs here (`Offer.local`).
+pub const OLLAMA: str = "ollama"
+/// llama.cpp's CLI, and the provider of the offer made for a model it runs here.
+pub const LLAMA: str = "llama-cli"
+/// models.dev's provider for the models Hugging Face serves, by their repo there.
+const HF: str = "huggingface"
+
+/// Whether `harness` runs its models on this machine.
+pub fn runs_here(harness: str) -> bool { harness == OLLAMA || harness == LLAMA }
+
+/// pi's names for providers models.dev names otherwise, paired by the model ids they share.
+/// omp, a fork of pi, names them the same.
+const PI_PROVIDERS: [(str, str); 10] = [
+    ("azure-openai-responses", "azure"),
+    ("fireworks", "fireworks-ai"),
+    ("kimi-coding", "kimi-code-plan-global"),
+    ("openai-codex", "openai"),
+    ("qwen-token-plan", "alibaba-token-plan"),
+    ("qwen-token-plan-cn", "alibaba-token-plan-cn"),
+    ("qwen-token-plan-individual", "alibaba-token-plan"),
+    ("together", "togetherai"),
+    ("vercel-ai-gateway", "vercel"),
+    ("zai-coding-cn", "zhipuai-coding-plan"),
+]
+
+/// A `provider/model` id `harness` listed, with the provider as models.dev names it.
+pub fn canonical(harness: str, id: str) -> str {
+    if harness == "pi" || harness == "omp" {
+        if (try id.split_once("/")).ok() is .Some(p) {
+            for pair in PI_PROVIDERS { if pair.0 == p.before { return "${pair.1}/${p.after}" } }
+        }
+    }
+    id.clone()
+}
+
+@derive(Default)
+pub struct Offer {
+    provider: str = ""
+    provider_name: str = ""
+    id: str = ""
+    input: f64 = 0.0
+    output: f64 = 0.0
+    /// $ per 1M cached input tokens, when the provider lists a discount.
+    cache_read: Option<f64> = .None
+    /// models.dev lists no price for it: `input` and `output` are 0 but mean unknown, not free.
+    unpriced: bool = false
+    available: bool = false
+    /// Made for a model ollama or llama.cpp runs on this machine, free: models.dev lists none.
+    local: bool = false
+    /// Where you have access: the harnesses listing it.
+    via: Vec<str> = []
+}
+
+/// $ per 1M input tokens with the share `cached` of them read from the cache.
+pub fn Offer.input_cached(o: Offer, cached: f64) -> f64 {
+    cached * o.cache_read.unwrap_or(o.input) + (1.0 - cached) * o.input
+}
+
+/// $ per 1M tokens, 3:1 input:output with the share `cached` of the input cached.
+pub fn Offer.blended(o: Offer, cached: f64) -> f64 {
+    (3.0 * o.input_cached(cached) + o.output) / 4.0
+}
+
+fn paid(o: Offer) -> bool { !o.unpriced && o.input + o.output > 0.0 }
+
+/// Of the `offers` that `keep` takes, the one you'd pay: the cheapest, a free one first, as
+/// OpenCode's `beam-free` beside OpenRouter's paid Beam, else one with no listed price.
+fn cheapest(offers: Vec<Offer>, cached: f64, keep: Offer -> bool) -> Option<u64> {
+    let first: Option<u64> = .None
+    let best: Option<u64> = .None
+    let low: f64 = 0.0
+    for i in 0..offers.len() {
+        if !keep(offers[i]) { continue }
+        if first.is_none() { first = .Some(i) }
+        if offers[i].unpriced { continue }
+        let price = offers[i].blended(cached)
+        if best.is_none() || price < low {
+            best = .Some(i)
+            low = price
+        }
+    }
+    if best.is_some() { best } else { first }
+}
+
+pub struct Model {
+    key: str = ""
+    name: str = ""
+    /// Who trained it: Epoch's organization, else the vendor prefix of an OpenRouter-style id.
+    developer: str = ""
+    /// Where its developer is from, as Epoch says: "China", "USA". Empty when Epoch knows no
+    /// model of the developer's.
+    country: str = ""
+    context: u64 = 0
+    max_output: u64 = 0
+    tool_call: bool = false
+    reasoning: bool = false
+    vision: bool = false
+    open_weights: bool = false
+    release: str = ""
+    knowledge: str = ""
+    /// The model's page name on models.dev, `zhipuai/glm-5.3`: the one most of its offers name.
+    md: Option<str> = .None
+    /// Its id on OpenRouter, `anthropic/claude-opus-5.5`, when OpenRouter lists it.
+    openrouter: Option<str> = .None
+    /// Its repo on Hugging Face, `moonshotai/Kimi-K2-Instruct`, when one is known.
+    hf: Option<str> = .None
+    offers: Vec<Offer> = []
+    /// Epoch Capabilities Index: overall capability, roughly 100..175.
+    eci: Option<f64> = .None
+    /// Benchmark name -> best score across reasoning-effort settings, as Epoch scales it, 0..1.
+    /// `ALE_BENCH` is its rating.
+    scores: std.BTreeMap<str, f64> = std.BTreeMap.new()
+    /// The model's page name on artificialanalysis.ai, when it has one.
+    aa: Option<str> = .None
+    /// The model's page name on epoch.ai, when it has one, though no task uses the benchmarks
+    /// Epoch ran it on.
+    epoch: Option<str> = .None
+    /// Output tokens per second in OpenRouter's GPQA diamond runs, the median over the providers
+    /// that ran it: end to end, the thinking and the time to the first token included.
+    tps: Option<f64> = .None
+    /// Its score on Arena's Agent leaderboard, in percent: the net improvement arena.ai measures
+    /// in real agent sessions, the best of its reasoning settings.
+    arena: Option<f64> = .None
+    /// Its score on each of `ARENA_MORE` that ranks it, by name, in percent as `arena`, and its
+    /// rating on each of `ARENA_BOARDS`.
+    arena_more: std.BTreeMap<str, f64> = std.BTreeMap.new()
+    /// The keys of the rows merged into it, which Arena may rank it under: "nemotron3ultra" of
+    /// "Nemotron 3 Ultra 550B A55B".
+    aka: Vec<str> = []
+    available: bool = false
+    /// Every `Offer.via` of the model, once each.
+    via: Vec<str> = []
+}
+
+/// What a column that picked `b` in its dropdown shows: its score on the benchmark `b` in
+/// percent, or Arena's agent score, one of `arena_more` or `ALE_BENCH`'s rating as it is.
+pub fn Model.picked(m: Model, b: str) -> Option<f64> {
+    if b == ARENA_AGENT { return m.arena }
+    // The ECI column's own, which a task of your own can be ranked by.
+    if b == "ECI" { return m.eci }
+    if m.arena_more.get_cloned(b) is .Some(v) { return .Some(v) }
+    let share: f64 = if b == ALE_BENCH { 1.0 } else { 100.0 }
+    m.scores.get_cloned(b).map({ move s => s * share })
+}
+
+/// The index of the offer you'd actually use: the cheapest available one, a free one first, else
+/// one of yours with no listed price, else the `list` one. It may be `unpriced`, still naming the
+/// id to use; `quoted` is the one with prices to show.
+pub fn Model.price(m: Model, cached: f64) -> Option<u64> {
+    // Your machine's copy is the price of a model nothing else runs for you: free, it
+    // would be what one of yours with no listed price costs.
+    let local = m.local()
+    let mine = cheapest(m.offers, cached, { o => (local || !o.local) && o.available })
+    if mine.is_some() { return mine }
+    let listed = m.list(cached)
+    if listed.is_some() { return listed }
+    for i in 0..m.offers.len() {
+        let o = m.offers.get_view(i)
+        if o is .Some(o) && (local || !o.local) && !o.unpriced { return .Some(i) }
+    }
+    if m.offers.is_empty() { .None } else { .Some(0) }
+}
+
+/// The offer at the most common list price among the paid ones, whoever it is from. Not a
+/// free one: another provider's free tier says nothing of what yours charges.
+// ponytail: mode of prices ≈ list price; resellers with odd pricing are outvoted.
+fn Model.list(m: Model, cached: f64) -> Option<u64> {
+    // Sorted by price bits so that on a tie the cheapest wins, whatever the offers' order.
+    let rows: Vec<(u64, u64, u64, u64)> = []
+    for i in 0..m.offers.len() {
+        if paid(m.offers[i]) {
+            let input = m.offers[i].input
+            let output = m.offers[i].output
+            rows.push((input.to_bits(), output.to_bits(), m.offers[i].input_cached(cached).to_bits(), i))
+        }
+    }
+    rows.sort()
+    let best: Option<u64> = .None
+    let most: u64 = 0
+    let start: u64 = 0
+    for i in 0..rows.len() {
+        if rows[i].0 != rows[start].0 || rows[i].1 != rows[start].1 || rows[i].2 != rows[start].2 { start = i }
+        if i - start + 1 > most {
+            most = i - start + 1
+            best = .Some(rows[start].3)
+        }
+    }
+    best
+}
+
+/// The offer `harness` runs the model on: of the ones it reaches, the one you'd pay, your
+/// machine's copy only when it reaches no other, as with `price`: a free quant is not the
+/// model the scores are of.
+pub fn Model.offer_via(m: Model, harness: str, cached: f64) -> Option<u64> {
+    let cloud = cheapest(m.offers, cached, { o => !o.local && o.via.contains(harness) })
+    if cloud.is_some() { return cloud }
+    cheapest(m.offers, cached, { o => o.via.contains(harness) })
+}
+
+/// The offer whose prices are shown, and whether they are the list ones, yours having none: what
+/// a `~` before them says.
+pub fn Model.quoted(m: Model, cached: f64) -> Option<(u64, bool)> {
+    if m.price(cached) is .Some(i) && !m.offers[i].unpriced { return .Some((i, false)) }
+    m.list(cached).map({ move i => (i, true) })
+}
+
+/// `quoted`'s offer alone.
+pub fn Model.priced_offer(m: Model, cached: f64) -> Option<u64> {
+    m.quoted(cached).map({ move q => q.0 })
+}
+
+/// `Offer.blended` of `priced_offer`; 0 when it is free, none when nobody lists a price.
+pub fn Model.cost(m: Model, cached: f64) -> Option<f64> {
+    m.priced_offer(cached).map({ move i => m.offers[i].blended(cached) })
+}
+
+/// What the Dev dropdown and `--dev` pick the model by: its developer and that one's country.
+pub fn Model.devs(m: Model) -> Vec<str> {
+    let v: Vec<str> = []
+    if !m.developer.is_empty() { v.push(m.developer.clone()) }
+    if !m.country.is_empty() { v.push(m.country.clone()) }
+    v
+}
+
+/// Only your own machine runs it for you: a quantized copy with the context ollama gives
+/// it, which the scores and the context here are not of.
+pub fn Model.local(m: Model) -> bool {
+    let any = false
+    for o in m.offers {
+        if o.available && !o.local { return false }
+        if o.local { any = true }
+    }
+    any
+}
+
+/// Your machine runs a copy of it, through ollama or llama.cpp, whoever else offers it.
+pub fn Model.here(m: Model) -> bool {
+    for h in m.via { if runs_here(h) { return true } }
+    false
+}
+
+/// The model's page on models.dev, which lists every provider's price for it.
+fn Model.md_page(m: Model) -> Option<str> {
+    m.md.clone().map({ move id => "https://models.dev/models/$id/" })
+}
+
+/// Where models.dev shows the price you'd pay: the model's page, else the provider's, which
+/// lists its models with their prices. Your own machine is no provider of its.
+pub fn Model.price_page(m: Model, cached: f64) -> Option<str> {
+    if m.md_page() is .Some(page) { return .Some(page.clone()) }
+    let .Some(i) = m.price(cached) else { return .None }
+    if m.offers[i].local { return .None }
+    .Some("https://models.dev/providers/${m.offers[i].provider}/")
+}
+
+/// Whether `id` is shaped as a Hugging Face repo, `owner/name`.
+pub fn is_repo(id: str) -> bool {
+    let .Some(p) = (try id.split_once("/")).ok() else { return false }
+    !p.before.is_empty() && !p.after.is_empty() && !p.after.contains("/") && !id.contains(" ")
+}
+
+/// The model's Hugging Face repo: the one the copy on this machine was pulled from,
+/// `unsloth/Qwen3.5-4B-GGUF`, when its tag says (ollama's `hf.co/owner/repo:quant`,
+/// llama.cpp's `owner/repo:quant`), else the one Hugging Face serves it from, whose id
+/// there is the repo, else the one OpenRouter names (`hf`). A tag of ollama's own library
+/// or a file downloaded by hand names none.
+pub fn Model.hf_repo(m: Model) -> Option<str> {
+    for o in m.offers {
+        if o.local && !o.id.ends_with(".gguf") && offer_repo(o) is .Some(r) { return .Some(r.clone()) }
+    }
+    for o in m.offers {
+        if o.provider == HF && offer_repo(o) is .Some(r) { return .Some(r.clone()) }
+    }
+    m.hf.clone()
+}
+
+fn offer_repo(o: Offer) -> Option<str> {
+    let id = modelcmp.text.before_first(o.id, ":")
+    if o.provider == OLLAMA {
+        let hub: str = if id.starts_with("hf.co/") { "hf.co/" } else { "huggingface.co/" }
+        if !id.starts_with(hub) { return .None }
+        id = id[hub.len()..].clone()
+    }
+    if is_repo(id) { .Some(id) } else { .None }
+}
+
+/// Arena's Agent leaderboard, for a model it ranks (`arena`), else the first of
+/// `ARENA_BOARDS` that rates it: Arena has no page per model.
+pub fn Model.arena_page(m: Model) -> Option<str> {
+    if m.arena.is_some() { return .Some(ARENA_PAGE) }
+    for b in ARENA_BOARDS { if m.arena_more.contains(b.name) { return .Some(b.page.clone()) } }
+    .None
+}
+
+@derive(Eq)
+pub struct Link { site: str, url: str }
+
+/// The model's pages, of the sites that have one: models.dev, Epoch, Artificial Analysis,
+/// OpenRouter, Hugging Face (`hf_repo`), then Arena's leaderboard (`arena_page`). None is a
+/// guess: a model no site has a page for has no link.
+pub fn Model.links(m: Model) -> Vec<Link> {
+    let v: Vec<Link> = []
+    if m.md_page() is .Some(url) { v.push(Link { site: "models.dev", url: url.clone() }) }
+    if m.epoch is .Some(id) { v.push(Link { site: "epoch.ai", url: "https://epoch.ai/models/$id" }) }
+    if m.aa is .Some(id) {
+        v.push(Link { site: "artificialanalysis.ai", url: "https://artificialanalysis.ai/models/$id" })
+    }
+    if m.openrouter is .Some(id) { v.push(Link { site: "openrouter.ai", url: "https://openrouter.ai/$id" }) }
+    if m.hf_repo() is .Some(id) { v.push(Link { site: "huggingface.co", url: "https://huggingface.co/$id" }) }
+    if m.arena_page() is .Some(url) { v.push(Link { site: "arena.ai", url: url.clone() }) }
+    v
+}
+
+/// How `m` answers the id `q`, already `norm`ed, `pi` the same as pi names the provider: 0 by a
+/// whole `provider/id`, 1 by a bare one only.
+fn by_id(m: Model, q: str, pi: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    for o in m.offers {
+        let id = modelcmp.text.norm(o.id)
+        let whole = "${modelcmp.text.norm(o.provider)}$id"
+        if whole == q || whole == pi { return .Some(0) }
+        if id == q || modelcmp.text.norm(modelcmp.text.after_last(o.id, "/")) == q { best = .Some(1) }
+    }
+    best
+}
+
+/// Whether `q` is in `key` with no version cut short: "sonnet-5" is no part of "claude-sonnet-5.5".
+fn part(key: str, q: str) -> bool {
+    let whole = !std.text.is_ascii_digit(q.byte(q.len() - 1))
+    let from: u64 = 0
+    while (try key.find_from(q, from)).ok() is .Some(i) {
+        let end = i + q.len()
+        if whole || end == key.len() || !std.text.is_ascii_digit(key.byte(end)) { return true }
+        from = end
+    }
+    false
+}
+
+/// Resolve a user-typed model name to its index in `models`. Err = the candidates, none if empty.
+/// A partial name matches the models you have first, and all of them only if none of yours match.
+pub fn find(models: Vec<Model>, query: str) -> Result<u64, Vec<u64>> {
+    let q = modelcmp.text.norm(query)
+    // "--" or "日本" has nothing a key is made of, and an empty string is part of every key.
+    if q.is_empty() { return .Err([]) }
+    for i in 0..models.len() { if models[i].key == q { return .Ok(i) } }
+    // By a provider's id for it, bare or as `list --id` prints it: "granite-4.0-h-micro" or
+    // "openrouter/ibm-granite/granite-4.0-h-micro" is "Granite 4.0 Micro". Or as pi and omp name
+    // the provider, which is the id `pick` prints for them. A whole `provider/id` names its model
+    // before another provider's bare id does, and of two models with one bare id, yours is first.
+    let pi = modelcmp.text.norm(canonical("pi", query))
+    let best: Option<u64> = .None
+    let rank: u64 = 4
+    for i in 0..models.len() {
+        if by_id(models[i], q, pi) is .Some(bare) {
+            let r = bare * 2 + (if models[i].available { 0 } else { 1 })
+            if r < rank {
+                rank = r
+                best = .Some(i)
+            }
+        }
+    }
+    if best is .Some(i) { return .Ok(i) }
+    // Or by the name shown, which says more than the key when it is Epoch's: "Kimi K2 (Sep 2025)".
+    for i in 0..models.len() { if modelcmp.text.norm(models[i].name) == q { return .Ok(i) } }
+    let hits = partial(models, q, true)
+    if hits.is_empty() { hits = partial(models, q, false) }
+    if hits.is_empty() { return .Err(hits) }
+    // The shortest match wins when it is part of every other: "opus-4.5" -> claude-opus-4.5,
+    // not ...-thinking; "claude" matching both Opus and Sonnet stays ambiguous.
+    let short = hits[0]
+    for i in 1..hits.len() {
+        let k = models[hits[i]].key.clone()
+        if k.len() <= models[short].key.len() || !k.contains(models[short].key) { return .Err(hits) }
+    }
+    .Ok(short)
+}
+
+/// The models whose key has `q` as a part, of yours only when `mine`, the shortest key first.
+fn partial(models: Vec<Model>, q: str, mine: bool) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    for i in 0..models.len() {
+        if (!mine || models[i].available) && part(models[i].key, q) { hits.push(i) }
+    }
+    hits.sort_by { a, b => models[a].key.len().cmp(models[b].key.len()) }
+    hits
+}

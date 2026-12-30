@@ -1,0 +1,258 @@
+/// Running programs with a limit, and asking the harnesses for their models.
+namespace modelcmp.probe
+
+const SECOND: u64 = 1000000000
+
+/// Nanoseconds until `end`, 0 once it is past.
+fn left(end: u64) -> u64 needs { std.sys.Clock } { end.saturating_sub(std.sys.Clock.now()) }
+
+fn command(argv: Vec<str>, cwd: str) -> std.sys.Command {
+    let c = std.sys.command(argv[0])
+    c.args = argv.slice(1, argv.len())
+    c.cwd = cwd.clone()
+    c
+}
+
+/// In a process group of its own, which giving up on it ends whole: the rest of a pipeline
+/// `sh -c` runs would else run on.
+fn options(stdin: std.sys.StdinMode) -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions { stdin, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+}
+
+/// What `argv` prints, or none when it is missing, fails, or has not ended within `secs` or when
+/// the refresh is cancelled, which kill it.
+pub fn run(argv: Vec<str>, secs: u64) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let end = std.sys.Clock.now() + secs * SECOND
+    let .Ok(c) = try std.sys.spawn_io(command(argv, ""), options(.Null)) else { return .None }
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = c.read_stdout_within(mut out, left(end)) catch { _ => {
+            std.sys.IoChild.abort(move c)
+            return .None
+        } }
+        if n == 0 { break }
+    }
+    let exit = c.wait_within(left(end)) ?? .None
+    let .Some(e) = exit else {
+        std.sys.IoChild.abort(move c)
+        return .None
+    }
+    let _ = try std.sys.IoChild.close_exit(move c)
+    if !(e is .Code { code: 0 }) { return .None }
+    (try out.to_str()).ok()
+}
+
+/// The JSON-RPC response `id` of `argv`, run in `cwd` and sent the lines `asks`, or none when it
+/// is missing, ends without answering, or has not answered within `secs`.
+pub fn answer(argv: Vec<str>, cwd: str, asks: str, id: u64, secs: u64) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Clock } {
+    let end = std.sys.Clock.now() + secs * SECOND
+    let .Ok(c) = try std.sys.spawn_io(command(argv, cwd), options(.Pipe)) else { return .None }
+    // One that has already gone takes nothing, and has no answer to read either.
+    c.write_all(asks) ?? ()
+    let out = std.bytes.Bytes.new()
+    let found: Option<std.json.Value> = .None
+    let from_: u64 = 0
+    while found.is_none() {
+        let n = c.read_stdout_within(mut out, left(end)) ?? 0
+        if n == 0 { break }
+        // The whole lines that came: not its notifications, nor a request of its own, which has
+        // a method.
+        let all = out.view_of()
+        for i in from_..all.len {
+            if all[i] != '\n' { continue }
+            if (try std.json.Value.parse_bytes(all[from_..i])) is .Ok(v) {
+                if found.is_none() && v.get_view("method").is_none() { if v.get_view("id") is .Some(x) { if x.as_u64() == .Some(id) { found = .Some(v) } } }
+            }
+            from_ = i + 1
+        }
+    }
+    // Its input closed, it ends on its own: killed only when it has not, or gave no answer.
+    c.close_stdin()
+    if found.is_some() { let _ = c.wait_within(2 * SECOND) ?? .None }
+    std.sys.IoChild.abort(move c)
+    found
+}
+
+/// The shell line that runs `cmd` in the shell's place, each argument quoted whatever it holds.
+pub fn exec_line(cmd: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for a in cmd { quoted.push("'${a.replace("'", "'\\''")}'") }
+    "exec ${std.text.join(quoted, " ")}"
+}
+
+/// `cmd` as a new WSL session starts it in `dir`, else here, under WSL with `wsl.exe` on `PATH`:
+/// bare, so a login shell sets up PATH and keys as for a typed command. A harness is asked for its
+/// models the way it is launched, as a key exported by hand in this shell, which opencode would
+/// list a provider for, is not in the new tab. None anywhere else.
+pub fn wsl_session(cmd: Vec<str>, dir: str) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs } {
+    let c = wsl(dir)
+    if c.is_empty() { return .None }
+    c.push(exec_line(cmd))
+    .Some(c)
+}
+
+/// Whether the kernel is WSL's, which also holds where `sudo` or ssh dropped its variables.
+fn on_wsl() -> bool needs { std.sys.Fs } {
+    let said: Option<str> = try std.sys.Fs.read_text("/proc/version")
+    modelcmp.names.lower_ascii(said ?? "").contains("microsoft")
+}
+
+/// `wsl_session` up to the command, empty anywhere else.
+fn wsl(dir: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let distro = std.sys.Env.var("WSL_DISTRO_NAME") ?? ""
+    if distro.is_empty() || !modelcmp.harness.installed("wsl.exe") { return [] }
+    let shell = std.sys.Env.var("SHELL") ?? "/bin/sh"
+    let cwd = if dir.is_empty() { std.sys.Fs.resolve(".") ?? "" } else { dir.clone() }
+    if cwd.is_empty() { return [] }
+    ["wsl.exe", "-d", distro, "--cd", cwd, "-e", shell, "-lic"]
+}
+
+/// What the harnesses are asked with, of the environment: read before the tasks that ask them,
+/// which cannot read it.
+pub struct Around {
+    /// llama.cpp's command here.
+    llama: Vec<str>
+    /// Goes before a command that is asked in a new session (`wsl`).
+    session: Vec<str>
+    /// llama.cpp's own models folder, `LLAMA_ARG_MODELS_DIR`, else the one saved with
+    /// `modelcmp models-dir`.
+    models_dir: str
+    temp: str
+    copilot_home: str
+}
+
+pub fn around(here: modelcmp.harness.Machine, saved: str) -> Around needs { std.sys.Env, std.sys.Fs } {
+    let dir = std.sys.Env.var("LLAMA_ARG_MODELS_DIR") ?? ""
+    Around {
+        llama: here.llama.clone(),
+        session: wsl(""),
+        models_dir: if dir.is_empty() { saved.clone() } else { dir },
+        temp: std.sys.Env.var("TMPDIR") ?? "/tmp",
+        copilot_home: std.sys.Env.var("COPILOT_HOME") ?? "${std.sys.home_dir() ?? ""}/.copilot",
+    }
+}
+
+/// What `cmd` prints, asked in a new session under WSL (`wsl_session`), else here.
+fn listing(cmd: Vec<str>, a: Around, secs: u64) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    if a.session.is_empty() { return run(cmd, secs) }
+    let c = a.session.clone()
+    c.push(exec_line(cmd))
+    run(c, secs)
+}
+
+/// The `llama-cli/path` ids of the `.gguf` files in `dir`: the ones downloaded by hand, which
+/// llama.cpp's cache does not list. Not a vision projector, which is no model.
+fn gguf_ids(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    if dir.is_empty() { return [] }
+    let ids: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] { if e.name.ends_with(".gguf") && e.name != ".gguf" && !e.name.starts_with("mmproj") { ids.push("llama-cli/${std.path.join(dir, e.name)}") } }
+    ids
+}
+
+/// The `github-copilot/model` ids Copilot's CLI takes on your plan, asked of the CLI itself
+/// over the Agent Client Protocol, which has no command for it: a new session's answer lists
+/// them. In the temp dir, so it loads no repository's instructions.
+fn copilot_ids(a: Around) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let asks = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":${std.json.encode(a.temp)},\"mcpServers\":[]}}\n"
+    let .Some(session) = answer(["copilot", "--acp"], a.temp, asks, 2, 30) else { return .None }
+    // Copilot keeps every session for you to resume, this one too, which is none of yours.
+    if copilot_session(session, a.copilot_home) is .Some(kept) { std.sys.Fs.remove_tree(kept) ?? () }
+    modelcmp.harness.copilot_enabled(session)
+}
+
+/// The folder Copilot's CLI keeps the session of a new session's answer in, under its `home`:
+/// none for an id that is no plain name, which could name another folder.
+pub fn copilot_session(answer: std.json.Value, home: str) -> Option<str> {
+    let .Some(r) = answer.get_view("result") else { return .None }
+    let .Some(s) = r.get_view("sessionId") else { return .None }
+    let .Some(id) = s.as_str() else { return .None }
+    if id.is_empty() || !home.starts_with("/") || home == "/.copilot" { return .None }
+    for i in 0..id.len() { if !std.text.is_ascii_alnum(id.byte(i)) && id.byte(i) != '-' { return .None } }
+    .Some("$home/session-state/$id")
+}
+
+/// What the harness `h` says it can use: its ids, or none when its listing failed, hung or was cut
+/// short.
+pub fn ids(h: modelcmp.harness.Harness, a: Around) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    // opencode can take longer than the others to list its models.
+    let secs: u64 = if h.name == "opencode" { 60 } else { 30 }
+    let cmd: Vec<str> = [h.name.clone()]
+    if h.probe == .Cache { cmd = a.llama.clone() }
+    if h.probe != .Provider && h.probe != .Copilot { cmd.append_cloned(h.ask.split(" ")) }
+    match h.probe {
+        // Logged out, it runs none. A check that fails or hangs cannot tell, so it may run them all.
+        .Provider => .Some(if listing(["sh", "-c", h.ask.clone()], a, secs).is_some() { [] } else { ["${h.provider}/*"] }),
+        .Copilot => copilot_ids(a),
+        // A server that is down says so at once and runs none: no model is kept for it. One that
+        // hangs cannot tell, so it keeps its last listing as the others do.
+        .Names => {
+            let .Some(out) = listing(["sh", "-c", "${std.text.join(cmd, " ")} || true"], a, secs) else { return .None }
+            .Some(modelcmp.harness.name_ids(out) ?? [])
+        }
+        .List => {
+            let .Some(out) = listing(cmd, a, secs) else { return .None }
+            let ids: Vec<str> = []
+            for l in out.lines() { if l.contains("/") { ids.push(l.trim()) } }
+            .Some(ids)
+        }
+        .Table => {
+            let .Some(out) = listing(cmd, a, secs) else { return .None }
+            modelcmp.harness.table_ids(out)
+        }
+        .Json => {
+            let .Some(out) = listing(cmd, a, secs) else { return .None }
+            modelcmp.harness.selector_ids(out)
+        }
+        .Cache => {
+            let .Some(out) = listing(cmd, a, secs) else { return .None }
+            let ids = modelcmp.harness.cache_ids(out) ?? []
+            ids.append_cloned(gguf_ids(a.models_dir))
+            .Some(ids)
+        }
+    }
+}
+
+/// Opens `url` with the first program here that opens links, left to run on its own. False with none.
+pub fn open_url(url: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let ways: Vec<Vec<str>> = []
+    if std.os.target() is .MacOs { ways.push(["/usr/bin/open", url.clone()]) } else {
+        // On WSL Windows' own browser, given the address as a variable: no quoting to get wrong.
+        if on_wsl() { ways.push(["sh", "-c", "WSLENV=\"MODELCMP_URL:$$WSLENV\" MODELCMP_URL=\"$$0\" exec powershell.exe -NoProfile -NonInteractive -Command 'Start-Process $$env:MODELCMP_URL'", url.clone()]) }
+        ways.push(["xdg-open", url.clone()])
+        ways.push(["gio", "open", url.clone()])
+        ways.push(["gnome-open", url.clone()])
+        ways.push(["kde-open", url.clone()])
+    }
+    for w in ways {
+        let needs_ = if w[0] == "sh" { "powershell.exe" } else { w[0].clone() }
+        if !needs_.starts_with("/") && !modelcmp.harness.installed(needs_) { continue }
+        if start(w) { return true }
+    }
+    false
+}
+
+/// Starts `argv` on its own, to outlive this process.
+pub fn start(argv: Vec<str>) -> bool needs { std.sys.Process } { start_in(argv, "") }
+
+/// The same in the folder `cwd`, else here where empty.
+pub fn start_in(argv: Vec<str>, cwd: str) -> bool needs { std.sys.Process } {
+    let .Ok(c) = try std.sys.spawn_io(command(argv, cwd), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) else { return false }
+    let gone = std.sys.IoChild.detach(move c)
+    match move gone {
+        .Ok(_) => true,
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            std.sys.IoChild.abort(move child)
+            false
+        }
+    }
+}
+
+/// Runs `argv` with `text` on its stdin, and whether it took it all and ended well.
+pub fn feed(argv: Vec<str>, text: str) -> bool needs { std.sys.Process } {
+    let .Ok(c) = try std.sys.spawn_io(command(argv, ""), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) else { return false }
+    let written = (try c.write_all(text)).is_ok()
+    c.close_stdin()
+    let end = std.sys.IoChild.close_exit(move c) ?? .Unknown
+    written && end is .Code { code: 0 }
+}

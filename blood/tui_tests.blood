@@ -1,0 +1,122 @@
+namespace modelcmp.tui
+
+fn model(name: str, price: f64, eci: f64) -> modelcmp.model.Model {
+    modelcmp.model.Model {
+        key: modelcmp.names.lower_ascii(name)
+        name: name.clone()
+        developer: "Dev"
+        release: "2026-01"
+        context: 1000000
+        available: true
+        eci: .Some(eci)
+        offers: [modelcmp.model.Offer { provider: "p", provider_name: "P", id: "p/$name", input: price, output: price, available: true, via: ["opencode"] }]
+    }
+}
+
+fn app_of(n: u64) -> modelcmp.app.App {
+    let data = modelcmp.cache.Data {}
+    for i in 0..n { data.models.push(model("Model$i", 1.0 + i.to_f64(), 150.0 - i.to_f64())) }
+    let a = modelcmp.app.new(modelcmp.view.View { any: n > 0, data, store: modelcmp.store.Store {}, cached: 0.9, here: modelcmp.harness.Machine {}, memory: .None })
+    a.version = "0.8.0"
+    a
+}
+
+/// The screen as text, a line a row.
+fn screen(mut a: modelcmp.app.App, w: u64, h: u64) -> Vec<str> {
+    let b = blank(w, h)
+    let _ = draw(mut b, mut a)
+    a.more = b.clicks()
+    let out: Vec<str> = []
+    for y in 0..h {
+        let l = ""
+        for x in 0..w { l.push(b.symbol(x, y)) }
+        out.push(l)
+    }
+    out
+}
+
+fn row_of(lines: Vec<str>, s: str) -> u64 {
+    for i in 0..lines.len() { if lines[i].contains(s) { return i } }
+    9999
+}
+
+fn down(x: u64, y: u64) -> Pointer { Pointer { did: .Down, x, y } }
+
+test "the table has a row per model and a click selects the one drawn there" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let a = app_of(5)
+        let lines = screen(mut a, 120, 20)
+        assert lines[1].contains("mine")
+        for i in 0..5 { assert row_of(lines, "Model$i") < 20 }
+        let y = row_of(lines, "Model3")
+        assert hit(a, 120, 20, down(20, y)).is_some()
+        let .Some(m) = hit(a, 120, 20, down(20, y)) else { return }
+        let c = Clicks {}
+        // One press is a click on the row, a second one soon after opens the cell.
+        let .Some(first) = c.double(m, 1000) else { return }
+        let _ = a.mouse(first)
+        assert a.name_at(a.current() ?? 99) == "Model3"
+        assert first is .At { .. }
+        assert c.double(m, 2000) == .Some(m)
+        // Much later it is a click again.
+        assert c.double(m, 9000000000) == .Some(first)
+    }
+}
+
+test "every panel draws in a terminal of any size" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let keys: Vec<u32> = ['?', 'R', '!', 'C', 'f', '|', 't', 'q', 'd', '/', '>', 'i', 'K', 'x', 'H']
+        for k in keys {
+            let a = app_of(4)
+            let _ = a.key(modelcmp.app.plain(.Char(k)))
+            for w in [1u64, 3u64, 4u64, 5u64, 9u64, 17u64, 33u64, 61u64, 140u64] {
+                for h in [1u64, 3u64, 4u64, 5u64, 7u64, 12u64, 30u64] {
+                    assert screen(mut a, w, h).len() == h
+                    // And a click anywhere on it is found or is none.
+                    for y in 0..h { let _ = hit(a, w, h, down(w / 2, y)) }
+                }
+            }
+        }
+    }
+}
+
+test "a click outside a panel closes it and one on a tab opens that" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let a = app_of(4)
+        let _ = a.key(modelcmp.app.plain(.Char('?')))
+        let lines = screen(mut a, 120, 30)
+        assert row_of(lines, "keys") < 9999
+        assert hit(a, 120, 30, down(1, 25)) == .Some(.Close)
+        assert hit(a, 120, 30, down(4, 1)) == .Some(.Tab(0))
+    }
+}
+
+test "a drag off a scroll bar still goes along it, to its ends at most" {
+    let more: Vec<modelcmp.app.More> = [modelcmp.app.More { x: 9, y: 3, act: .Page(-5) }, modelcmp.app.More { x: 9, y: 4, act: .Page(0) }, modelcmp.app.More { x: 9, y: 5, act: .Page(5) }]
+    let c = Clicks {}
+    c.grab(down(9, 4), .Some(.Page(0)))
+    let p = c.along(more, Pointer { did: .Drag, x: 2, y: 40 })
+    assert p.x == 9 && p.y == 5
+}
+
+test "the wordmark lands in the middle and says the version last" {
+    let b = blank(100, 30)
+    assert !intro_frame(mut b, 1, "0.8.0").landed
+    let end = intro_frame(mut b, 20, "0.8.0").end
+    let last = blank(100, 30)
+    let p = intro_frame(mut last, end, "0.8.0")
+    assert p.landed
+    let all = ""
+    for i in 0..last.cells.len() { all.push(last.symbol(i % 100, i / 100)) }
+    assert all.contains(TAGLINE) && all.contains("v0.8.0")
+    // No room for either wordmark: no intro.
+    let small = blank(30, 10)
+    assert intro_frame(mut small, 1, "0.8.0").end == 0
+}
+
+test "a wide glyph cut by a box leaves no half of it" {
+    let b = blank(8, 1)
+    let _ = b.put(0, 0, "日本", 8, Style {})
+    b.clear(modelcmp.app.Rect { x: 1, y: 0, w: 2, h: 1 })
+    assert b.symbol(0, 0) == " "
+}

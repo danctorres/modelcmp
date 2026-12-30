@@ -1,0 +1,24 @@
+namespace modelcmp.fmt
+
+test "money is written short" {
+    assert money(0.0) == "free"
+    assert money(0.0036) == "0.004"
+    assert money(0.125) == "0.12"
+    assert money(2.25) == "2.2"
+    assert money(12.5) == "12"
+}
+
+test "context, scores and ages" {
+    assert ctx(0) == "-"
+    assert ctx(999) == "999"
+    assert ctx(200_000) == "200k"
+    assert ctx(1_000_000) == "1M"
+    assert ctx(1_050_000) == "1.1M"
+    assert score(.None) == "-"
+    assert score(.Some(46.5)) == "46"
+    assert signed(8.7) == "+8.7"
+    assert signed(-1.2) == "-1.2"
+    assert signed(0.0) == "0.0"
+    assert age(300) == "5m"
+    assert age(172_800) == "2d"
+}

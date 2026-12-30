@@ -1,0 +1,1327 @@
+/// Non-interactive commands. Text for humans, `--json` for agents.
+namespace modelcmp.commands
+
+/// An error with the process exit code it deserves: 3 for an ambiguous model name, 2 for a usage
+/// error, 1 otherwise.
+pub struct Exit { code: u8 = 1, msg: str }
+
+fn stop(move msg: str) -> Exit { Exit { msg } }
+
+fn usage(move msg: str) -> Exit { Exit { code: 2, msg } }
+
+/// The value, or the error as the command's.
+fn need<T: std.Clone>(r: Result<T, str>) -> T fails { Exit } {
+    match r {
+        .Ok(x) => x.clone(),
+        .Err(e) => fail stop(e.clone()),
+    }
+}
+
+fn put(text: str) needs { std.sys.Stdio } fails { Exit } {
+    std.sys.Stdio.write_out(text) catch { e => fail stop("cannot write the output: ${e.kind.message()}") }
+}
+
+fn say(line: str) needs { std.sys.Stdio } fails { Exit } { put("$line\n")? }
+
+// ---------- JSON ----------
+
+@derive(std.Json)
+struct Price {
+    provider: str
+    /// The provider's model id: what a harness or API call takes.
+    id: str
+    available: bool
+    /// Where you have access: the harnesses (opencode, claude, ...) listing it.
+    via: Vec<str>
+    /// Null when the provider lists no price.
+    input_per_mtok: Option<f64>
+    /// Cached input; null when the provider lists no discount, so input costs full price.
+    cache_read_per_mtok: Option<f64>
+    output_per_mtok: Option<f64>
+    /// True when this provider lists no price and the prices are the list ones of other providers.
+    @std.Json(omit_empty)
+    listed: Option<bool> = .None
+}
+
+fn price_of(o: modelcmp.model.Offer) -> Price {
+    Price {
+        provider: o.provider.clone()
+        id: o.id.clone()
+        available: o.available
+        via: o.via.clone()
+        input_per_mtok: if o.unpriced { .None } else { .Some(o.input) }
+        cache_read_per_mtok: o.cache_read
+        output_per_mtok: if o.unpriced { .None } else { .Some(o.output) }
+    }
+}
+
+@derive(std.Json)
+struct ModelOut {
+    key: str
+    name: str
+    developer: str
+    available: bool
+    via: Vec<str>
+    selected: bool
+    /// You have it but cannot use it; --task and recommend skip it.
+    excluded: bool
+    note: Option<str>
+    /// Tasks, or `task:tier`s, this model is your favorite for (`modelcmp fav`); `--tier` picks it
+    /// for them.
+    favorite_for: Vec<str>
+    price: Option<Price>
+    context: u64
+    max_output: u64
+    tool_call: bool
+    reasoning: bool
+    vision: bool
+    open_weights: bool
+    release: str
+    knowledge: str
+    /// The model's page, the one `open` opens: the first site of `pages` to have one, null when
+    /// none has.
+    url: Option<str>
+    /// Site -> the model's page there, for each of models.dev, epoch.ai, artificialanalysis.ai,
+    /// openrouter.ai and huggingface.co that has one, and arena.ai's agent leaderboard when it
+    /// ranks the model.
+    @std.Json(omit_empty)
+    pages: Option<std.Map<str, str>>
+    /// Epoch Capabilities Index, as Epoch publishes it.
+    eci: Option<f64>
+    /// Task -> its score as the table shows it (ECI, FrontierCode's percent, Arena's), or a
+    /// benchmark's 0..100 score when one is picked in the task's column.
+    tasks: std.Map<str, f64>
+    /// Net improvement in real agent sessions, in percent, from arena.ai's Agent leaderboard.
+    @std.Json(omit_empty)
+    arena_agent: Option<f64>
+    /// Rating from people's votes on chat, around 1500, from arena.ai's Text leaderboard.
+    @std.Json(omit_empty)
+    arena_chat: Option<f64>
+    /// Rating from people's votes on web development, from arena.ai's WebDev leaderboard.
+    @std.Json(omit_empty)
+    arena_webdev: Option<f64>
+    /// Output tokens per second in OpenRouter's GPQA diamond runs, end to end with the thinking,
+    /// the median over the providers that ran the model.
+    @std.Json(omit_empty)
+    tokens_per_second: Option<f64>
+    @std.Json(omit_empty)
+    benchmarks: Option<std.Map<str, f64>>
+    @std.Json(omit_empty)
+    providers: Option<Vec<Price>>
+}
+
+/// The entries by key, as JSON prints them.
+fn by_key<V: std.Clone>(m: std.BTreeMap<str, V>) -> std.Map<str, V> {
+    let out: std.Map<str, V> = std.Map.new()
+    for e in m.entries_cloned() { out.insert(e.0.clone(), e.1.clone()) }
+    out
+}
+
+fn tenth(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
+
+fn out(v: modelcmp.view.View, i: u64, full: bool) -> ModelOut {
+    let m = v.data.models[i]
+    let links = m.links()
+    let price: Option<Price> = .None
+    if m.price(v.cached) is .Some(at) {
+        // Yours lists no price: the id to call stays yours, the prices are the list ones.
+        let p = price_of(m.offers[m.priced_offer(v.cached) ?? at])
+        let yours = m.offers[at]
+        p.listed = .Some(if m.quoted(v.cached) is .Some(q) { q.1 } else { false })
+        p.provider = yours.provider.clone()
+        p.id = yours.id.clone()
+        p.available = yours.available
+        p.via = yours.via.clone()
+        price = .Some(p)
+    }
+    let pages: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for l in links { pages.insert(l.site.clone(), l.url.clone()) }
+    // As the table shows it, with the benchmark picked in the task's column.
+    let tasks: std.BTreeMap<str, f64> = std.BTreeMap.new()
+    for t in modelcmp.fit.TASKS {
+        if modelcmp.fit.line_score(m, modelcmp.view.ranking(v.store, t.name)) is .Some(s) { tasks.insert(t.name.clone(), tenth(s)) }
+    }
+    ModelOut {
+        key: m.key.clone()
+        name: m.name.clone()
+        developer: m.developer.clone()
+        available: m.available
+        via: m.via.clone()
+        selected: v.store.marked.contains(m.key)
+        excluded: modelcmp.view.excluded(v, i)
+        note: v.store.notes.get_cloned(m.key)
+        favorite_for: v.store.favorite_for(m.key)
+        price
+        context: m.context
+        max_output: m.max_output
+        tool_call: m.tool_call
+        reasoning: m.reasoning
+        vision: m.vision
+        open_weights: m.open_weights
+        release: m.release.clone()
+        knowledge: m.knowledge.clone()
+        url: if links.is_empty() { .None } else { .Some(links[0].url.clone()) }
+        pages: if full { .Some(by_key(pages)) } else { .None }
+        eci: m.eci
+        tasks: by_key(tasks)
+        arena_agent: m.arena
+        arena_chat: m.arena_more.get_cloned(modelcmp.model.ARENA_BOARDS[0].name)
+        arena_webdev: m.arena_more.get_cloned(modelcmp.model.ARENA_BOARDS[1].name)
+        tokens_per_second: m.tps
+        benchmarks: if full { .Some(by_key(m.scores)) } else { .None }
+        providers: if full { .Some(m.offers.map({ o => price_of(o) })) } else { .None }
+    }
+}
+
+/// Indented for a person at a terminal, one line for an agent or a pipe: it reads the same
+/// and costs a third less context.
+fn print_json(json: str) needs { std.sys.Stdio } fails { Exit } {
+    say(if std.sys.Stdio.is_tty(1) { std.json.format_pretty(json) ?? json.clone() } else { json.clone() })?
+}
+
+// ---------- the table ----------
+
+/// The TUI's columns, so both show the same thing: Model, Dev, every numeric column, Via. A
+/// column shows the benchmark picked in its dropdown, as the bounds go by it.
+fn table(v: modelcmp.view.View, models: Vec<u64>) -> str {
+    let n = modelcmp.cols.COLS.len
+    let widths: Vec<u64> = []
+    let picks: Vec<Option<str>> = []
+    for c in 0..n {
+        widths.push(modelcmp.cols.COLS[c].name.len())
+        picks.push(modelcmp.cols.stored_bench(v.store.bench, c + modelcmp.cols.TEXT))
+    }
+    let nw: u64 = 5
+    let dw: u64 = 3
+    let cells: Vec<Vec<str>> = []
+    for i in models {
+        let m = v.data.models[i]
+        nw = std.num.max(nw, std.text.char_count(m.name))
+        dw = std.num.max(dw, std.text.char_count(m.developer))
+        let listed = if m.quoted(v.cached) is .Some(q) { q.1 } else { false }
+        let row: Vec<str> = []
+        for c in 0..n {
+            let cell = "-"
+            if modelcmp.cols.col_value(m, c, v.store.bench, v.cached) is .Some(x) { cell = modelcmp.cols.shown(c, x, modelcmp.cols.COLS[c].price && listed, picks[c]) }
+            widths[c] = std.num.max(widths[c], std.text.char_count(cell))
+            row.push(cell)
+        }
+        cells.push(row)
+    }
+    nw = std.num.min(nw, 34)
+    dw = std.num.min(dw, 12)
+    let out = "   ${modelcmp.view.left("Model", nw)} ${modelcmp.view.left("Dev", dw)}"
+    for c in 0..n { out.push(" ${modelcmp.view.right(modelcmp.cols.COLS[c].name, widths[c])}") }
+    out.push("  Via\n")
+    for k in 0..models.len() {
+        let m = v.data.models[models[k]]
+        let mark = if modelcmp.view.excluded(v, models[k]) { "✗ " } else if v.store.marked.contains(m.key) { "✓ " } else { "  " }
+        out.push("$mark ${modelcmp.view.left(modelcmp.view.truncate(m.name, nw), nw)} ${modelcmp.view.left(modelcmp.view.truncate(m.developer, dw), dw)}")
+        for c in 0..n { out.push(" ${modelcmp.view.right(cells[k][c], widths[c])}") }
+        out.push("  ${modelcmp.view.via(m, v.any, "")}\n")
+    }
+    out
+}
+
+/// Every name in `asked` must be one of `known`, any case, or the filter would silently match nothing.
+fn check(flag: str, asked: Vec<str>, known: Vec<str>) fails { Exit } {
+    if asked.is_empty() { return () }
+    // "not available" is no harness to ask for, as --all and its absence split by access.
+    let all: std.BTreeSet<str> = std.BTreeSet.new()
+    for k in known { if !k.is_empty() && k != modelcmp.view.OUT_OF_REACH { all.insert(std.text.lower(k)) } }
+    for a in asked {
+        if !all.contains(std.text.lower(a)) { fail stop("$flag '$a' matches no model, use one of: ${std.text.join(all.to_vec_cloned(), ", ")}") }
+    }
+}
+
+fn check_dev(v: modelcmp.view.View, dev: Vec<str>) fails { Exit } {
+    let known: Vec<str> = []
+    if !dev.is_empty() { for m in v.data.models { known.append_cloned(m.devs()) } }
+    check("--dev", dev, known)?
+}
+
+fn check_via(v: modelcmp.view.View, via: Vec<str>) fails { Exit } {
+    let known: Vec<str> = []
+    if !via.is_empty() { for m in v.data.models { known.append_cloned(modelcmp.view.shown_via(m, v.any)) } }
+    check("--via", via, known)?
+}
+
+/// The index of the model `q` names.
+fn resolve(v: modelcmp.view.View, q: str) -> u64 fails { Exit } {
+    match modelcmp.model.find(v.data.models, q) {
+        .Ok(i) => i,
+        .Err(c) => {
+            if c.is_empty() { fail stop("no model matches '$q'") }
+            let names: Vec<str> = []
+            for k in 0..std.num.min(c.len(), 15) { names.push("  ${v.data.models[c[k]].name} (${v.data.models[c[k]].key})") }
+            fail Exit { code: 3, msg: "'$q' is ambiguous, candidates:\n${std.text.join(names, "\n")}" }
+        }
+    }
+}
+
+// ---------- list and pick ----------
+
+/// A `--min` (`hi` infinite) or a `--max` on `cols.COLS[col]`.
+@derive(Copy)
+pub struct Limit { col: u64, lo: f64, hi: f64 }
+
+pub struct ListOpts {
+    /// A task by its name, built in or your own.
+    task: Option<str> = .None
+    /// `low`, `mid` or `high`: one model from the task's frontier.
+    tier: Option<str> = .None
+    /// Index into `cols.COLS`.
+    sort: Option<u64> = .None
+    bounds: Vec<Limit> = []
+    all: bool = false
+    selected: bool = false
+    dev: Vec<str> = []
+    via: Vec<str> = []
+    limit: u64 = 0
+    json: bool = false
+    /// Print only the command that starts a harness on the model per line, for a shell substitution.
+    cmd: bool = false
+    /// Print only `provider/model` per line, for a shell substitution.
+    id: bool = false
+    /// With `cmd`: the command that runs one prompt on the model and exits, as `pick` prints it.
+    prompt: bool = false
+    /// With a tier: its pick on merit, your favorites aside.
+    no_fav: bool = false
+    /// Leave aside the entries picked in the TUI's dropdowns and the bounds typed there. The
+    /// entries left out of a dropdown still hold.
+    no_picks: bool = false
+    /// Keys of models to leave out, favorites too: `pick --not`.
+    not: Vec<str> = []
+}
+
+/// The store with what `o`'s flags replace taken out: `--dev`, `--via` and `--max price` the
+/// dropdowns' picks, a `--min` or `--max` the bound of its kind on its column, and `--no-picks`
+/// every pick and bound.
+fn flagged(store: modelcmp.store.Store, o: ListOpts) -> modelcmp.store.Store {
+    let s = store.clone()
+    if o.no_picks || !o.dev.is_empty() { s.dev_pick = [] }
+    if o.no_picks || !o.via.is_empty() { s.via_pick = [] }
+    if o.no_picks { s.price_pick = .None }
+    for b in o.bounds { if b.col == modelcmp.cols.PRICE - modelcmp.cols.TEXT && b.hi.is_finite() { s.price_pick = .None } }
+    s.bounds = if o.no_picks { [] } else { s.bounds.filter({ b =>
+        let kept = true
+        for f in o.bounds { if modelcmp.cols.COLS[f.col].id == b.col && f.lo.is_finite() == b.min.is_some() { kept = false } }
+        kept
+    }) }
+    s
+}
+
+/// Says on stderr what of the TUI's filters hides models, as it says it after its tab, so an
+/// agent finding fewer models than it expects knows why, and the `flags` that replace them.
+fn say_filters(store: modelcmp.store.Store, flags: str) needs { std.sys.Stdio } {
+    let on = modelcmp.view.picks_said(store).map({ p => p.text.clone() })
+    on.append_cloned(modelcmp.view.bounds_said(store))
+    if !on.is_empty() {
+        let how = if flags.is_empty() { "" } else { "$flags replace the matching ones, and " }
+        std.sys.Stdio.eprintln("note: filters set in the TUI hide some models: ${std.text.join(on, " ")} (${how}c in the TUI clears them)")
+    }
+    say_benches(store)
+}
+
+/// Says on stderr which tasks a benchmark picked in the TUI ranks.
+fn say_benches(store: modelcmp.store.Store) needs { std.sys.Stdio } {
+    let by: Vec<str> = []
+    for t in 0..modelcmp.fit.TASKS.len { if modelcmp.view.task_bench(store, t) is .Some(b) { by.push("${modelcmp.fit.TASKS[t].name} by $b") } }
+    if !by.is_empty() { std.sys.Stdio.eprintln("note: benchmarks picked in the TUI rank some tasks: ${std.text.join(by, ", ")} (c in the TUI resets them)") }
+}
+
+/// A task's line and the best model your machine runs for it.
+struct Front { line: modelcmp.view.Line, local: Option<modelcmp.view.Entry> }
+
+/// The models asked for, and how many before `--limit` cut them. With a tier, whether the best
+/// model your machine runs took it (`local_over`), so its pick runs there.
+struct Matched { models: Vec<u64>, total: u64, ran: bool = false }
+
+fn has(list: Vec<str>, x: str) -> bool {
+    for l in list { if std.text.eq_ignore_ascii_case(l, x) { return true } }
+    false
+}
+
+/// Whether `o`'s bounds allow the model.
+fn allowed(v: modelcmp.view.View, o: ListOpts, i: u64) -> bool {
+    for b in o.bounds {
+        let .Some(x) = modelcmp.cols.col_value(v.data.models[i], b.col, v.store.bench, v.cached) else { return false }
+        if !modelcmp.cols.meets(b.col, modelcmp.cols.stored_bench(v.store.bench, modelcmp.cols.TEXT + b.col), x, b.lo, b.hi) { return false }
+    }
+    true
+}
+
+fn keep(v: modelcmp.view.View, o: ListOpts, i: u64) -> bool {
+    let m = v.data.models[i]
+    if o.not.contains(m.key) { return false }
+    if !o.dev.is_empty() {
+        let some = false
+        for d in m.devs() { if has(o.dev, d) { some = true } }
+        if !some { return false }
+    }
+    if !o.via.is_empty() {
+        // On a task not through ollama or llama.cpp: its copy is no pick on merit (`Model.local`).
+        let some = false
+        for h in modelcmp.view.shown_via(m, v.any) { if has(o.via, h) && !(o.task.is_some() && modelcmp.model.runs_here(h)) { some = true } }
+        if !some { return false }
+    }
+    // A task's frontier is a recommendation, so models you cannot use stay out of it.
+    allowed(v, o, i) && !(o.task.is_some() && modelcmp.view.excluded(v, i))
+}
+
+fn front_of(v: modelcmp.view.View, o: ListOpts, name: str) -> Front {
+    let filtered = modelcmp.view.visible(v, o.all, o.selected).filter({ i => keep(v, o, i) })
+    // Your favorites stay on a task's line whatever the filters, as in the recommend panel.
+    let pool = modelcmp.view.visible(v, o.all, false).filter({ i => !modelcmp.view.excluded(v, i) && !o.not.contains(v.data.models[i].key) })
+    // None with `--via`, whose harnesses an agent that cannot start another one names, and where a
+    // copy on your machine is picked only as your favorite.
+    // No download, as on the TUI's `mine`: a model not on your machine is not one you have.
+    let local: Option<modelcmp.view.Entry> = if o.tier.is_none() || !o.via.is_empty() { .None } else { modelcmp.view.local_best(v, filtered, modelcmp.view.ranking(v.store, name), std.Map.new(), .None) }
+    Front { line: modelcmp.view.line(v, filtered, pool, name), local }
+}
+
+/// The models `o` asks for. `v.store` is `flagged` for it. `known` keeps each task's line for the
+/// next tier `pick` asks, by task and the models left out: it is the same for every tier.
+fn matched(v: modelcmp.view.View, o: ListOpts, mut known: std.Map<str, Front>) -> Matched fails { Exit } {
+    check_dev(v, o.dev)?
+    check_via(v, o.via)?
+    if o.task is .Some(name) {
+        // A usage error, as a tier's name none has.
+        if !v.store.has_task(name) {
+            let tasks: Vec<str> = []
+            for t in modelcmp.fit.TASKS { tasks.push(t.name.clone()) }
+            tasks.append_cloned(v.store.custom_tasks())
+            fail usage("no task '$name': the tasks are ${std.text.join(tasks, ", ")}. To make it a task of your own, run modelcmp fav $name <model> --tier <tier>")
+        }
+        let at = "$name|${std.text.join(o.not, "|")}"
+        if !known.contains(at) { known.insert(at.clone(), front_of(v, o, name)) }
+        let .Some(f) = known.get_view(at) else { fail stop("no line for $name") }
+        let .Some(tier) = o.tier else {
+            let all = f.line.front.map({ e => e.i })
+            let total = all.len()
+            return Matched { models: cut(all, o.limit), total }
+        }
+        // Your caps still hold with `--no-fav`.
+        let favs = v.store.clone()
+        if o.no_fav { favs.favorite = std.BTreeMap.new() }
+        let pick = modelcmp.view.tier_pick(v, f.line, favs, name, tier)
+        let won = modelcmp.view.or_local(v, pick, f.local, favs, name, tier)
+        let models: Vec<u64> = []
+        if won is .Some(e) { models.push(e.i) }
+        let total = models.len()
+        return Matched { models, total, ran: won.is_some() && modelcmp.view.of(won) != modelcmp.view.of(pick) }
+    }
+    let models = modelcmp.view.visible(v, o.all, o.selected).filter({ i => keep(v, o, i) })
+    // Best first, ECI then names breaking ties, by what the column shows, as the bounds go.
+    // With no --sort the table's: Agentic, or ECI while it is left out with `|`.
+    let shown = modelcmp.cols.shown_sort(v.store.hide).col
+    let by: Option<u64> = if o.sort.is_some() { o.sort } else if shown >= modelcmp.cols.TEXT { .Some(shown - modelcmp.cols.TEXT) } else { .None }
+    let keys: std.Map<u64, modelcmp.view.Key> = std.Map.new()
+    for i in models {
+        let m = v.data.models[i]
+        // Both left out: names A-Z, as the table.
+        let k = modelcmp.view.Key { value: .None, tie: .None, name: m.name.clone() }
+        if by is .Some(c) {
+            k.value = modelcmp.cols.col_value(m, c, v.store.bench, v.cached)
+            k.tie = m.eci
+        }
+        keys.insert(i, k)
+    }
+    let desc = if by is .Some(c) { !modelcmp.cols.COLS[c].lower_better } else { false }
+    models.sort_by({ a, b =>
+        let .Some(x) = keys.get_view(a) else { return .Equal }
+        let .Some(y) = keys.get_view(b) else { return .Equal }
+        modelcmp.view.ranked(x, y, desc)
+    })
+    let total = models.len()
+    Matched { models: cut(models, o.limit), total }
+}
+
+fn cut(models: Vec<u64>, limit: u64) -> Vec<u64> { if limit > 0 && models.len() > limit { models.slice(0, limit) } else { models.clone() } }
+
+/// `launch`, with a model your machine runs that took the tier (`ran`) started on its runner and
+/// not on a harness that runs it in full, at a price: the one you run it on (`H`) when it is a
+/// runner, else the first, but not one left out in Via, as `local_best` takes it.
+fn launch_local(v: modelcmp.view.View, o: ListOpts, i: u64, ran: bool) -> str fails { Exit } {
+    if !ran { return launch(v, o, i)? }
+    let m = v.data.models[i]
+    let on: Vec<str> = [modelcmp.launch.runs_on(v.store, m, v.cached)]
+    on.append_cloned(m.via)
+    // Free on your machine, so no tier's price (`within`) holds it back.
+    let free = o.clone()
+    free.tier = .None
+    free.via = []
+    for h in on {
+        if modelcmp.model.runs_here(h) && !modelcmp.view.left_out(v.store, h) {
+            free.via.push(h.clone())
+            break
+        }
+    }
+    launch(v, free, i)?
+}
+
+const NO_HARNESS: str = "no harness lists any models"
+
+pub fn list(mut v: modelcmp.view.View, o: ListOpts) needs { std.sys.Stdio } fails { Exit } {
+    v.store = flagged(v.store, o)
+    let got = matched(v, o, mut std.Map.new())?
+    say_filters(v.store, "--dev, --via, --min and --max")
+    // `--tier` is the one model to use: none is a failure however it is printed, as a script
+    // reading `[0]` of an empty list would go on with no model. So is an empty `--id` or
+    // `--cmd`, whose substitution would start the harness on no model at all, or nothing.
+    let one = o.tier.is_some() || o.id || o.cmd
+    if got.models.is_empty() && one { fail stop("no models match") }
+    // Nor one out of every model there is, shown for want of yours: an id no harness here takes.
+    if !v.any && !o.all && one { fail stop("$NO_HARNESS, so there is no model to start (--all lists every model)") }
+    if o.json { return print_json(std.json.encode(got.models.map({ i => out(v, i, false) })))? }
+    if o.id || o.cmd {
+        // All or none: a script must not start on the first of two commands.
+        let lines: Vec<str> = []
+        for i in got.models { lines.push(launch_local(v, o, i, got.ran)?) }
+        for l in lines { say(l)? }
+        // What an agent checks before it uses a tier's pick, on stderr so a `$(...)` reads
+        // the id alone.
+        if o.tier.is_some() {
+            for i in got.models {
+                let m = v.data.models[i]
+                let note = if v.store.notes.get_cloned(m.key) is .Some(n) { ", note: $n" } else { "" }
+                std.sys.Stdio.eprintln("${m.name}: context ${m.context}$note")
+            }
+        }
+        return ()
+    }
+    if got.models.is_empty() { return say("no models match")? }
+    put(table(v, got.models))?
+    if got.models.len() < got.total { say("\n${got.models.len()} of ${got.total} shown, -n 0 shows all")? }
+}
+
+/// Lines of `pick`: what each is headed by, and its tiers' lines.
+struct Group { heads: Vec<str>, lines: Vec<str> }
+
+struct TierLine { tiers: str, line: str }
+
+/// For an agent, in one call: every task with what it is for, yours with a model last, and under
+/// it the model of each tier as `--tier` picks it, with its context and your note. With `via` the
+/// id that harness takes, else the command that starts the harness you run the model on. Tiers
+/// with the same model share a line. Tasks with the same lines are said together, heads first, at
+/// the first one's place: with few models most tasks pick the same ones, and an agent reads them
+/// once. The models `not` names are left out, as ones a note rules out.
+pub fn pick(mut v: modelcmp.view.View, o: ListOpts, not: Vec<str>) needs { std.sys.Stdio } fails { Exit } {
+    let base = o.clone()
+    for q in not { base.not.push(v.data.models[resolve(v, q)?].key.clone()) }
+    v.store = flagged(v.store, o)
+    say_filters(v.store, "--via and --min")
+    // An agent told only what is known goes on to guess a model for its harness.
+    check_via(v, o.via) catch { e => fail Exit { code: e.code, msg: "${e.msg}. Do not choose a model, tell the user" } }
+    // Every line would be a model with no way to run it.
+    if !v.any { fail stop("$NO_HARNESS. Do not choose a model, tell the user") }
+    say_picks(v, base, o)?
+}
+
+struct Asked { name: str, when: str }
+
+fn say_picks(v: modelcmp.view.View, base: ListOpts, o: ListOpts) needs { std.sys.Stdio } fails { Exit } {
+    let tasks: Vec<Asked> = []
+    for t in modelcmp.fit.TASKS { tasks.push(Asked { name: t.name.clone(), when: t.when.clone() }) }
+    for t in own_tasks(v) { tasks.push(Asked { name: t.clone(), when: "the user's own task, ${v.store.about.get_cloned(t) ?? modelcmp.view.CUSTOM_WHEN}" }) }
+    // One task, or one tier, for an agent that chose it already.
+    if o.task is .Some(c) {
+        tasks = tasks.filter({ t => t.name == c }).map({ t => t.clone() })
+        if tasks.is_empty() {
+            let names: Vec<str> = []
+            for t in modelcmp.fit.TASKS { names.push(t.name.clone()) }
+            names.append_cloned(own_tasks(v))
+            fail usage("no task '$c': the tasks are ${std.text.join(names, ", ")}")
+        }
+    }
+    let groups: Vec<Group> = []
+    let found = false
+    let known: std.Map<str, Front> = std.Map.new()
+    for t in tasks {
+        let lines: Vec<TierLine> = []
+        for tier in modelcmp.tiers.TIERS {
+            if o.tier is .Some(x) { if x != tier.name { continue } }
+            let each = base.clone()
+            each.task = .Some(t.name.clone())
+            each.tier = .Some(tier.name.clone())
+            each.cmd = o.via.is_empty()
+            each.prompt = true
+            let line = tier_line(v, each, mut known)?
+            if has_model(line) {
+                found = true
+            } else if tier.name == modelcmp.tiers.TIERS[0].name && o.tier.is_none() {
+                // Most tasks have no free model: no line for it, unless it is the tier asked for
+                // or has your favorite on another harness.
+                continue
+            }
+            let n = lines.len()
+            if n > 0 && lines[n - 1].line == line { lines[n - 1].tiers.push("/${tier.name}") } else { lines.push(TierLine { tiers: tier.name.clone(), line }) }
+        }
+        let head = "${t.name}: ${t.when}"
+        let said = lines.map({ l => "  ${l.tiers}  ${l.line}" })
+        let at: Option<u64> = .None
+        for g in 0..groups.len() { if at.is_none() && groups[g].lines == said { at = .Some(g) } }
+        if at is .Some(g) { groups[g].heads.push(head) } else { groups.push(Group { heads: [head], lines: said }) }
+    }
+    // `no model` on every line would send an agent from task to task for nothing.
+    if !found { fail stop(none_said(o)) }
+    let text = ""
+    for g in groups {
+        for h in g.heads { text.push("$h\n") }
+        for l in g.lines { text.push("$l\n") }
+    }
+    put(text)?
+}
+
+fn none_said(o: ListOpts) -> str {
+    // One task with none is no reason to stop: another task may have one.
+    if o.task is .Some(c) {
+        // With a tier asked, the task's other tiers come first: the next one up may have one.
+        let then = if o.tier is .Some(t) { " on $t, run pick without --tier for its other tiers, or" } else { ", run pick" }
+        return "$c has no model for this request$then without --task for another task"
+    }
+    // A copy your machine runs is no pick on merit (`Model.local`).
+    let local = !o.via.is_empty()
+    for h in o.via { if !modelcmp.model.runs_here(std.text.lower(h)) { local = false } }
+    let why = if local { ". A model your machine runs is only picked as a favorite (modelcmp fav)" } else { "" }
+    "no task has a model for this request$why. Do not choose a model, tell the user"
+}
+
+const NO_MODEL: str = "no model"
+
+/// Whether a line of `pick` has a model to run: a favorite on another harness is a model too,
+/// and its line the one to relay.
+fn has_model(line: str) -> bool { !line.starts_with(NO_MODEL) || line.contains("★ favorite") }
+
+/// The model `o` picks, and what calls it when the bounds allow it: an id alone is no command to run.
+struct Called { first: Option<u64>, line: Option<str> }
+
+fn called(v: modelcmp.view.View, o: ListOpts, mut known: std.Map<str, Front>) -> Called fails { Exit } {
+    let got = matched(v, o, mut known)?
+    if got.models.is_empty() { return Called { first: .None, line: .None } }
+    let i = got.models[0]
+    let line: Option<str> = .None
+    if allowed(v, o, i) {
+        if (try launch_local(v, o, i, got.ran)) is .Ok(id) {
+            let m = v.data.models[i]
+            let note = if v.store.notes.get_cloned(m.key) is .Some(n) { "  note: $n" } else { "" }
+            line = .Some("$id  ${modelcmp.fmt.ctx(m.context)}$note")
+        }
+    }
+    Called { first: .Some(i), line }
+}
+
+/// A tier's line in `pick`: your favorite when `o`'s harness has it and its bounds allow it,
+/// else the tier's pick on merit, followed by the favorite's command on the harness that has it.
+fn tier_line(v: modelcmp.view.View, o: ListOpts, mut known: std.Map<str, Front>) -> str fails { Exit } {
+    let own = called(v, o, mut known)?
+    if own.line is .Some(l) { return l.clone() }
+    // The tier's model ruled out: the next it picks, else its pick without your favorites.
+    let rest = o.clone()
+    if own.first is .Some(i) { rest.not.push(v.data.models[i].key.clone()) }
+    let next = called(v, rest, mut known)?
+    if next.line.is_none() {
+        rest.no_fav = true
+        next = called(v, rest, mut known)?
+    }
+    let merit = next.line ?? NO_MODEL.clone()
+    if own.first is .Some(i) {
+        if allowed(v, o, i) {
+            let anywhere = o.clone()
+            anywhere.via = []
+            anywhere.cmd = true
+            if (try launch(v, anywhere, i)) is .Ok(c) { merit.push("  (★ favorite ${v.data.models[i].name} is not on ${std.text.join(o.via, ", ")}, run it with: $c)") }
+        }
+    }
+    merit
+}
+
+/// What `--id` or `--cmd` prints for a model: the id a harness takes, or the command that starts it.
+fn launch(v: modelcmp.view.View, o: ListOpts, i: u64) -> str fails { Exit } {
+    // A tier's pick starts on a harness at the tier's price, among `--via`'s too: `on_via` priced
+    // it at the cheapest of them, which need not be the one `harness_cmd` starts.
+    let m = if o.tier is .Some(t) { modelcmp.view.within(v.store, t, v.data.models[i], v.cached) } else { v.model(i) }
+    // `--via` naming a harness asks for the id that one takes, so one without the model is
+    // an error for `--id` as for `--cmd`, not another harness's id.
+    let named = false
+    for h in modelcmp.harness.vias() { if has(o.via, h) { named = true } }
+    if !o.cmd && !named { return modelcmp.launch.harness_id(v.store, m, o.via, v.data.harness, v.here, v.cached) }
+    if modelcmp.launch.harness_cmd(v.store, m, o.via, v.data.harness, v.here, v.cached) is .Some(c) {
+        if !o.cmd { return c[c.len() - 1].clone() }
+        if !o.prompt { return std.text.join(c.map({ w => quote(w) }), " ") }
+        if one_shot(c) is .Some(line) { return line.clone() }
+    }
+    // A favorite stays the pick though `--via` asks for a harness without it.
+    let on = if o.via.is_empty() { "no harness has" } else { "${std.text.join(o.via, ", ")} does not have" }
+    fail stop("$on ${m.name}, so there is no command to start it")
+}
+
+/// Prices each model a harness of `via` has at its offers there (`view.reach`), so it is ranked,
+/// bounded and given a tier at the price paid on them: one opencode has free costs what pi
+/// charges with `--via pi`. A model none of them has keeps its price, as a favorite run
+/// elsewhere. `list` and `pick` take the data so.
+pub fn on_via(mut v: modelcmp.view.View, via: Vec<str>) {
+    if via.is_empty() { return () }
+    for i in 0..v.data.models.len() { let _ = modelcmp.view.reach(mut v.data.models[i], via) }
+}
+
+/// `cmd` run as `pick` prints it: the steps a harness prints on stderr (opencode's every
+/// command with its output) stay out of the agent's context, and a run that fails says their
+/// last lines, where the error is, and fails with its code. With no stdin, which a harness
+/// given a prompt would wait on.
+pub fn quiet(argv: Vec<str>) needs { std.sys.Process } fails { Exit } {
+    let cmd = std.sys.command(argv[0])
+    cmd.args = argv.slice(1, argv.len())
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let c = std.sys.spawn_io(cmd, how) catch { e => fail stop("${argv[0]}: ${e.kind.message()}") }
+    let log = std.bytes.Bytes.new()
+    loop { if (c.read_stderr_some(mut log) ?? 0) == 0 { break } }
+    let exit = std.sys.IoChild.close_exit(move c) catch { e => fail stop("${argv[0]}: ${e.kind.message()}") }
+    if exit is .Code { code: 0 } { return () }
+    let lines = std.text.from_utf8_lossy(log.view_of()).lines()
+    // A harness that fails saying nothing still leaves the agent something to read.
+    let msg = if lines.is_empty() { "${argv[0]}: ${ended(exit)}" } else { std.text.join(lines.slice(lines.len().saturating_sub(20), lines.len()), "\n") }
+    fail Exit { code: if exit is .Code { code } { code } else { 1 }, msg }
+}
+
+/// How a program ended, as said to you.
+pub fn ended(e: std.sys.Exit) -> str {
+    match e {
+        .Code { code } => "exit status: $code",
+        .Signal { number } => "signal: $number",
+        .Unknown => "unknown exit",
+    }
+}
+
+/// `cmd`, which opens a harness on a model, as the command that runs one prompt there and exits:
+/// what an agent runs, where the other waits on a terminal. With the flags that let the harness
+/// edit files and run commands (tests, builds) where it would ask, as opencode, pi and omp do
+/// unasked: with nobody to ask, it would refuse them.
+/// None for llama.cpp's server, which takes no prompt.
+/// Behind `modelcmp quiet`.
+fn one_shot(cmd: Vec<str>) -> Option<str> {
+    let words: Vec<str> = ["modelcmp quiet", quote(cmd[0])]
+    let flags: Vec<str> = ["-p"]
+    let sub: Vec<str> = []
+    match cmd[0] {
+        "llama-server" => return .None,
+        "opencode" => {
+            sub = ["run"]
+            flags = []
+        }
+        "codex" => {
+            sub = ["exec", "--sandbox", "workspace-write"]
+            flags = []
+        }
+        "claude" => flags = ["--permission-mode", "acceptEdits", "--allowedTools", "Bash", "-p"],
+        "gemini" => flags = ["--approval-mode", "yolo", "-p"],
+        "copilot" => flags = ["--allow-all-tools", "-p"],
+        // Its answer alone: no thinking, and no line wrapping's terminal codes.
+        "ollama" => flags = ["--nowordwrap", "--hidethinking"],
+        // By name, as `launch_cmd` put it there: no search of `PATH` for each line of `pick`.
+        "llama-cli" | "llama" => flags = ["-st", "-p"],
+        // pi, omp
+        _ => {}
+    }
+    words.append_cloned(sub)
+    for w in cmd.slice(1, cmd.len()) { words.push(quote(w)) }
+    words.append_cloned(flags)
+    words.push("\"<prompt>\"")
+    .Some(std.text.join(words, " "))
+}
+
+const SHELL_PLAIN: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@%+=:,./-~"
+
+/// A file's path with a space, a quote or a `;` in it is one word to the shell.
+fn quote(w: str) -> str {
+    // `~` too: it opens no word of an id ("openrouter/~anthropic/..."), where alone the shell expands it.
+    let plain = !w.starts_with("~")
+    for c in w.chars() {
+        let one = ""
+        std.text.push_scalar(mut one, c)
+        if !SHELL_PLAIN.contains(one) { plain = false }
+    }
+    if plain { w.clone() } else { "'${w.replace("'", "'\\''")}'" }
+}
+
+// ---------- one model, or a few ----------
+
+pub fn show(v: modelcmp.view.View, q: str, json: bool, all: bool) needs { std.sys.Stdio } fails { Exit } {
+    let i = resolve(v, q)?
+    if json { return print_json(std.json.encode(out(v, i, true)))? }
+    let lines = modelcmp.view.detail(v, i, "", .None).map({ d => d.text.clone() })
+    // The providers end the lines, yours first: the others are prices you do not pay.
+    let offers = v.data.models[i].offers.len()
+    let others = v.data.models[i].offers.filter({ o => !o.available }).len()
+    if !all && others > 0 && others < offers {
+        lines = lines.slice(0, lines.len() - others)
+        lines.push("    $others more providers that none of your harnesses use, --all lists them")
+    }
+    say(std.text.join(lines, "\n"))?
+}
+
+pub fn compare(v: modelcmp.view.View, qs: Vec<str>, json: bool) needs { std.sys.Stdio } fails { Exit } {
+    let models: Vec<u64> = []
+    for q in qs { models.push(resolve(v, q)?) }
+    if json { return print_json(std.json.encode(models.map({ i => out(v, i, true) })))? }
+    say_benches(v.store)
+    let rows = modelcmp.view.verdict(v, models)
+    let w0: u64 = 0
+    let w1: u64 = 0
+    for r in rows {
+        w0 = std.num.max(w0, std.text.char_count(r.question))
+        w1 = std.num.max(w1, std.text.char_count(r.winner))
+    }
+    let text = "verdict:\n"
+    for r in rows { text.push("  ${modelcmp.view.left(r.question, w0)}  ${modelcmp.view.left(r.winner, w1)}  ${r.margin}\n") }
+    text.push("\n")
+    let table = modelcmp.view.compare_rows(v, models, [])
+    let lw: u64 = 22
+    for r in table { lw = std.num.max(lw, std.text.char_count(r.label) + 1) }
+    let section = ""
+    for r in table {
+        // A rule above each group of rows, as the TUI splits its columns.
+        if r.section != section {
+            section = r.section.clone()
+            text.push("${std.text.repeat("─", lw + 18 * models.len())}\n")
+        }
+        text.push(modelcmp.view.left(r.label, lw))
+        for c in r.cells { text.push(modelcmp.view.right(modelcmp.view.truncate(c, 17), 18)) }
+        text.push("\n")
+    }
+    put(text)?
+}
+
+/// The page `open --on` asks for: the first, as `o` then `enter` in the TUI, when it names no
+/// site, else that of the site `on` starts the name of, in any case; "aa" is Artificial
+/// Analysis and "hf" Hugging Face. The error says which sites have the model.
+fn page(m: modelcmp.model.Model, on: Option<str>) -> str fails { Exit } {
+    let links = m.links()
+    let .Some(asked) = on else {
+        if links.is_empty() { fail stop("no site has a page for ${m.name}") }
+        return links[0].url.clone()
+    }
+    let site = std.text.lower(asked)
+    if site == "aa" { site = "artificialanalysis" } else if site == "hf" { site = "huggingface" }
+    for l in links { if !site.is_empty() && l.site.starts_with(site) { return l.url.clone() } }
+    let has = if links.is_empty() { "or on any other site" } else { "only on ${std.text.join(links.map({ l => l.site.clone() }), ", ")}" }
+    fail stop("${m.name} has no page on $asked, $has")
+}
+
+pub fn open(v: modelcmp.view.View, q: str, on: Option<str>) needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Exit } {
+    let url = page(v.data.models[resolve(v, q)?], on)?
+    // Printed first, so that it is there to copy when nothing opens it.
+    say(url)?
+    if !modelcmp.probe.open_url(url) { fail stop("could not open $url: no program here opens links") }
+}
+
+/// Download a copy of the model to this machine and run it there, on `via` or the runner
+/// installed here, installing one first, once you agree, where there is none: the copy it
+/// already has, else the GGUF one Hugging Face has of the model's repo (`local.gguf_repo`).
+pub fn get(v: modelcmp.view.View, q: str, via: Option<str>, wait: bool)
+    needs { std.sys.Stdio, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks }
+    fails { Exit }
+{
+    let i = resolve(v, q)?
+    let m = v.data.models[i]
+    let runner = runner_for(v, m, via)?
+    let cmd = modelcmp.launch.launch_cmd(m, runner, v.data.harness, v.here, v.cached) ?? []
+    let repo = ""
+    if cmd.is_empty() {
+        let .Some(base) = m.hf_repo() else { fail stop("${m.name} has no repo on Hugging Face to download") }
+        let .Some(found) = need(modelcmp.local.gguf_repo(base, m.key))? else { fail stop("Hugging Face has no GGUF copy of $base") }
+        repo = found.clone()
+        // Said before anything is installed or downloaded, and the download goes on without it.
+        if modelcmp.local.gguf_size(repo) is .Ok(.Some(bytes)) { std.sys.Stdio.eprintln("$repo is a download of about ${modelcmp.view.gb(bytes)}") }
+        cmd = modelcmp.local.get_cmd(runner, repo, v.here)
+    }
+    if !modelcmp.harness.has(runner, v.here) { install(runner)? }
+    std.sys.Stdio.eprintln("$$ ${std.text.join(cmd, " ")}")
+    if !repo.is_empty() {
+        // The copy is that model here from now on, whatever its repo is called.
+        modelcmp.local.keep_repo(m.key, repo)
+        std.sys.Stdio.eprintln("Once it is downloaded, `modelcmp --refresh` (or `r` in the TUI) shows it as on your machine.")
+    }
+    // In a terminal opened for it, an error of the runner's own is waited on too.
+    if !wait {
+        let path = modelcmp.harness.path_of(cmd[0]) ?? cmd[0].clone()
+        std.sys.exec_replace(path, cmd, std.sys.Env.snapshot()) catch { _ => fail stop("could not start ${cmd[0]}") }
+    }
+    let end = inherit(cmd) catch { e => fail stop("could not start ${cmd[0]}: ${e.kind.message()}") }
+    if !(end is .Code { code: 0 }) { fail stop("${cmd[0]} ended with ${ended(end)}") }
+}
+
+fn runner_for(v: modelcmp.view.View, m: modelcmp.model.Model, via: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { Exit } {
+    let local: Vec<str> = [modelcmp.model.LLAMA.clone(), modelcmp.model.OLLAMA.clone()]
+    if via is .Some(x) {
+        for h in local { if std.text.eq_ignore_ascii_case(h, x) { return h.clone() } }
+        fail stop("$x does not run models on this machine, --via takes ${modelcmp.model.OLLAMA} or ${modelcmp.model.LLAMA}")
+    }
+    // The one that has the model, else one installed, else one that can be.
+    for h in local { if modelcmp.launch.launch_cmd(m, h, v.data.harness, v.here, v.cached).is_some() { return h.clone() } }
+    for h in local { if modelcmp.harness.has(h, v.here) { return h.clone() } }
+    for h in local { if !modelcmp.harness.install_cmd(h).is_empty() { return h.clone() } }
+    modelcmp.model.LLAMA.clone()
+}
+
+/// `argv` run on this terminal to its end.
+pub fn inherit(argv: Vec<str>) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0])
+    cmd.args = argv.slice(1, argv.len())
+    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    std.sys.IoChild.wait(move c)?
+}
+
+fn install(runner: str) needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Exit } {
+    let how = modelcmp.harness.install_cmd(runner)
+    if how.is_empty() {
+        let page = if runner == modelcmp.model.OLLAMA { "https://ollama.com/download" } else { "https://github.com/ggml-org/llama.cpp" }
+        fail stop("$runner is not installed, and modelcmp does not know how to install it here: see $page")
+    }
+    let line = std.text.join(if how[0] == "sh" { how.slice(2, how.len()) } else { how.clone() }, " ")
+    std.sys.Stdio.write_err_bytes("$runner is not installed. Run `$line`? [y/N] ") ?? ()
+    let yes: Vec<str> = ["y", "Y", "yes"]
+    if !yes.contains(read_line().trim()) { fail stop("$runner is not installed") }
+    let end = inherit(how) ?? .Unknown
+    if !(end is .Code { code: 0 }) { fail stop("$line failed") }
+}
+
+/// A line typed, empty at the end of the input.
+pub fn read_line() -> str needs { std.sys.Stdio } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        if (std.sys.Stdio.read_in_max(mut got, 1) ?? 0) == 0 { break }
+        if got.view_of()[got.len() - 1] == '\n' { break }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+// ---------- settings ----------
+
+pub fn select(mut v: modelcmp.view.View, q: str, rm: bool) needs { std.sys.Stdio, std.sys.Fs } fails { Exit } {
+    let m = v.model(resolve(v, q)?)
+    if rm == v.store.marked.contains(m.key) { v.store.toggle_marked(m.key) }
+    need(v.store.save())?
+    say("${if rm { "deselected" } else { "✓ selected" }} ${m.name}")?
+}
+
+pub fn exclude(mut v: modelcmp.view.View, q: str, rm: bool) needs { std.sys.Stdio, std.sys.Fs } fails { Exit } {
+    let i = resolve(v, q)?
+    let m = v.model(i)
+    if rm == v.store.excluded.contains(m.key) { v.store.toggle_excluded(m.key) }
+    need(v.store.save())?
+    // Taken back in the TUI alone: the dropdown's entry, which excludes more than this model.
+    if rm { if modelcmp.view.left_out_by(v, i, false) is .Some(by) { return say("included ${m.name}, but the TUI's filters still hide it: $by")? } }
+    say("${if rm { "included" } else { "✗ excluded" }} ${m.name}")?
+}
+
+struct Named { key: str, name: str }
+
+/// Show your preferred harness, or set or clear it: the one `--cmd` and `--id` go by when none is
+/// asked for and it has the model. With models, the harness each runs on, ahead of the preferred one.
+pub fn harness(mut v: modelcmp.view.View, name: Option<str>, models: Vec<str>, rm: bool) needs { std.sys.Stdio, std.sys.Fs } fails { Exit } {
+    let known = modelcmp.harness.vias()
+    let .Some(first) = name else {
+        if rm {
+            v.store.harness = ""
+            need(v.store.save())?
+            return say("no preferred harness")?
+        }
+        say(if v.store.harness.is_empty() { "no preferred harness, modelcmp harness <name> sets one" } else { v.store.harness.clone() })?
+        for e in v.store.runs_on.entries_cloned() { say("${e.0}: ${e.1}")? }
+        return ()
+    }
+    // `--rm` takes every name as a model's, all found before any is cleared, so a typo leaves
+    // each as it was. A key `harness` lists goes too, for a model the data no longer has.
+    if rm {
+        let names: Vec<str> = [first.clone()]
+        names.append_cloned(models)
+        for h in names { if has(known, h) { fail usage("--rm takes the models alone, not $h: modelcmp harness --rm <model>") } }
+        let found: Vec<Named> = []
+        for q in names {
+            if v.store.runs_on.contains(q) && v.at(q).is_none() {
+                found.push(Named { key: q.clone(), name: q.clone() })
+            } else {
+                let m = v.model(resolve(v, q)?)
+                found.push(Named { key: m.key.clone(), name: m.name.clone() })
+            }
+        }
+        let text = ""
+        for f in found {
+            let _ = v.store.runs_on.remove(f.key)
+            text.push("${f.name}: any harness\n")
+        }
+        put(text)?
+        return need(v.store.save())?
+    }
+    let h = std.text.lower(first)
+    if !known.contains(h) { fail usage("no harness '$h': the harnesses are ${std.text.join(known, ", ")}") }
+    if models.is_empty() {
+        v.store.harness = h.clone()
+        need(v.store.save())?
+        return say("preferred harness: $h")?
+    }
+    let found: Vec<u64> = []
+    for q in models { found.push(resolve(v, q)?) }
+    // A harness that cannot run the model would leave `--cmd` with nothing to start.
+    for i in found {
+        let m = v.data.models[i]
+        if modelcmp.launch.launch_cmd(m, h, v.data.harness, v.here, v.cached).is_some() { continue }
+        fail stop("$h does not have ${m.name}: ${if m.via.is_empty() { "no harness has it" } else { "it is on ${std.text.join(m.via, ", ")}" }}")
+    }
+    for i in found {
+        let m = v.model(i)
+        modelcmp.store.set_text(mut v.store.runs_on, m.key, h)
+        say("${m.name}: $h")?
+    }
+    need(v.store.save())?
+}
+
+fn cap_said(s: modelcmp.store.Store, tier: str) -> str {
+    let c = s.tier_cap(tier)
+    if c == 0.0 { "only free models" } else if !c.is_finite() { "any price" } else { "up to $$${modelcmp.fmt.plain(c)} per 1M tokens" }
+}
+
+/// Show the tiers' price caps, or set or reset `low`'s or `mid`'s.
+pub fn tier(mut s: modelcmp.store.Store, name: Option<str>, usd: Option<f64>, rm: bool) needs { std.sys.Stdio, std.sys.Fs } fails { Exit } {
+    let .Some(t) = name else {
+        for x in modelcmp.tiers.TIERS { say("${modelcmp.view.left(x.name, 5)} ${cap_said(s, x.name)}")? }
+        return ()
+    }
+    if usd.is_some() || rm {
+        if s.set_tier_cap(t, usd) is .Err(e) { fail usage(e.clone()) }
+        need(s.save())?
+    }
+    say("$t: ${cap_said(s, t)}")?
+}
+
+/// Show the memory local models run in, or set it or go back to the one found
+/// (`local.memory`): on the TUI's `all` and `✓ selected` tabs a tier picks a model whose download
+/// fits in it (`view.local_best`), and a size that does not is grey.
+pub fn memory(mut v: modelcmp.view.View, gb: Option<f64>, rm: bool) needs { std.sys.Stdio, std.sys.Fs } fails { Exit } {
+    if gb is .Some(g) { if !(g.is_finite() && g > 0.0) { fail usage("${modelcmp.fmt.plain(g)} GB is not a valid memory size") } }
+    if gb.is_some() || rm {
+        v.store.memory = gb
+        need(v.store.save())?
+    }
+    let .Some(bytes) = v.runs_in() else { return say("could not find this machine's memory, modelcmp memory <GB> sets it")? }
+    // In GB of 2^30 bytes, as a GPU's is said: 24 GB, not 25.8.
+    let size = bytes.to_f64() / 1073741824.0
+    let off = size - size.round()
+    let shown = modelcmp.fmt.fixed(size, if off < 0.05 && off > -0.05 { 0 } else { 1 })
+    let whose = if v.store.memory.is_some() { "set by you" } else { "found on this machine" }
+    let room = if v.room() is .Some(r) { modelcmp.view.gb(r) } else { "-" }
+    say("$shown GB ($whose): fits local models with a download of up to $room")?
+}
+
+/// Show the folder of the `.gguf` files you downloaded, or set or clear it: llama.cpp runs the
+/// models in it, and a refresh lists them.
+pub fn models_dir(mut s: modelcmp.store.Store, dir: Option<str>, rm: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { Exit } {
+    let env = std.sys.Env.var("LLAMA_ARG_MODELS_DIR") ?? ""
+    if dir is .Some(d) {
+        let full = std.path.resolve(d) ?? ""
+        let folder = if modelcmp.files.stat(full) is .Some(st) { st.kind is .Dir } else { false }
+        if full.is_empty() || !folder { fail usage("$d is not a folder") }
+        s.models_dir = full.clone()
+        need(s.save())?
+        say("models folder: $full, modelcmp --refresh lists its models")?
+        if !env.is_empty() { say("LLAMA_ARG_MODELS_DIR is set, so $env is read instead")? }
+        return ()
+    }
+    if rm {
+        s.models_dir = ""
+        need(s.save())?
+        return say("no models folder")?
+    }
+    let now = if env.is_empty() { s.models_dir.clone() } else { env }
+    say(if now.is_empty() { "no models folder, modelcmp models-dir <folder> sets one" } else { now })?
+}
+
+pub fn note(mut v: modelcmp.view.View, q: str, text: Option<str>, rm: bool) needs { std.sys.Stdio, std.sys.Fs } fails { Exit } {
+    let m = v.model(resolve(v, q)?)
+    if text.is_none() && !rm { return say(v.store.notes.get_cloned(m.key) ?? "no note for ${m.name}")? }
+    modelcmp.store.set_text(mut v.store.notes, m.key, text ?? "")
+    need(v.store.save())?
+}
+
+// ---------- favorites ----------
+
+/// Give a task of your own another name.
+pub fn rename(mut s: modelcmp.store.Store, task: str, new: str) needs { std.sys.Stdio, std.sys.Fs } fails { Exit } {
+    need(s.rename_task(task, new))?
+    need(s.save())?
+    say("$task renamed to $new")?
+}
+
+/// The benchmark `fit.all_benches` names as `b`, whatever its case, or empty for "".
+fn bench_named(b: str) -> str fails { Exit } {
+    let asked = b.trim()
+    if asked.is_empty() { return "" }
+    let all = modelcmp.fit.all_benches()
+    for x in all { if std.text.eq_ignore_ascii_case(x, asked) { return x.clone() } }
+    fail usage("no benchmark '$asked': they are ${std.text.join(all, ", ")}")
+}
+
+pub struct FavOpts {
+    task: Option<str>
+    tier: Option<str>
+    model: Option<str>
+    rm: bool
+    about: Option<str>
+    bench: Option<str>
+}
+
+/// Show the favorite model of every task, of one, or set or clear one; with `about` or `bench`,
+/// write what a task of your own is about or the benchmark that ranks it, alone or with its model.
+pub fn fav(mut v: modelcmp.view.View, o: FavOpts) needs { std.sys.Stdio, std.sys.Fs } fails { Exit } {
+    let .Some(name) = o.task else {
+        if v.store.favorite.len() == 0 { say("no favorites, modelcmp fav <task> <model> --tier <tier> sets one")? }
+        for e in v.store.favorite.entries_cloned() { say("${modelcmp.view.left(e.0, 18)} ${fav_line(v, e.0, e.1)}")? }
+        return ()
+    }
+    if o.about.is_some() || o.bench.is_some() {
+        describe(mut v, name, o)?
+        // With a model, saved with it below.
+        if o.model.is_none() { return () }
+    }
+    // The task's tiers, or with --tier the one, and what is shown or cleared.
+    let slots: Vec<str> = if o.tier is .Some(x) { [modelcmp.store.slot(name, x)] } else { modelcmp.store.task_slots(name) }
+    let what = if o.tier is .Some(x) { modelcmp.store.slot(name, x) } else { name.clone() }
+    if o.model is .Some(q) { return set_fav(mut v, name, q, o.tier)? }
+    if o.rm {
+        // Clearing what is clear already is no failure: a script's reset step runs twice.
+        let cleared = ""
+        for s in slots { if v.store.favorite.remove(s).is_some() { cleared.push("cleared $s\n") } }
+        if cleared.is_empty() { return say("no favorite for $what")? }
+        need(v.store.save())?
+        return put(cleared)?
+    }
+    let favs = slots.filter({ s => v.store.favorite.contains(s) })
+    // A model's name where the task goes, or a typo, is no task: not a task with no favorite.
+    if favs.is_empty() && !v.store.has_task(name) {
+        fail usage("no task '$name'. To make it a task of your own, run modelcmp fav $name <model> --tier <tier>")
+    }
+    if v.store.task_bench(name) is .Some(b) { say("$name ranked by $b")? }
+    if favs.is_empty() { return say("no favorite for $what")? }
+    for s in favs {
+        let line = fav_line(v, s, v.store.favorite.get_cloned(s) ?? "")
+        say(if o.tier.is_some() { line } else { "${modelcmp.view.left(s, 18)} $line" })?
+    }
+}
+
+fn fav_line(v: modelcmp.view.View, slot: str, key: str) -> str {
+    let task = modelcmp.text.before_first(slot, ":")
+    let about = if v.store.about.get_cloned(task) is .Some(a) { "  $a" } else { "" }
+    let .Some(i) = v.at(key) else { return "★ $key [$key]$about" }
+    let m = v.data.models[i]
+    // A favorite the task cannot score, as its line is ranked, is on the line unranked.
+    let r = modelcmp.view.ranking(v.store, task)
+    let skipped = if r.ranks() && modelcmp.fit.line_score(m, r).is_none() { "  (no score)" } else { "" }
+    let on = modelcmp.launch.runs_on(v.store, m, v.cached)
+    let via = if on.is_empty() { "" } else { "  via $on" }
+    // One a later cap left dearer than its tier: kept for when the cap is raised.
+    let over = if modelcmp.view.over_cap(v.store, slot, m, v.cached) is .Some(w) { "  (unused: $w)" } else { "" }
+    "★ ${m.name} [$key]$via$skipped$over$about"
+}
+
+/// What a task of your own is about, or the benchmark that ranks it.
+fn describe(mut v: modelcmp.view.View, t: str, o: FavOpts) needs { std.sys.Stdio, std.sys.Fs } fails { Exit } {
+    if modelcmp.fit.task(t).is_some() { fail stop("$t is built in: ${if o.about.is_some() { "--about" } else { "--bench" }} is for a task of your own") }
+    // A tier is for a model alone, not for what the task is about.
+    if o.model.is_none() { if o.tier is .Some(x) { fail usage("--tier needs a model: modelcmp fav $t <model> --tier $x") } }
+    // Checked before anything is written, so a wrong model or benchmark changes nothing.
+    let picked = bench_named(o.bench ?? "")?
+    if o.model is .Some(q) { let _ = resolve(v, q)? }
+    let new = !v.store.custom_tasks().contains(t)
+    if o.bench.is_some() { modelcmp.store.set_text(mut v.store.ranked, t, picked) }
+    if o.about is .Some(a) { modelcmp.store.set_text(mut v.store.about, t, a) }
+    if o.model.is_some() { return () }
+    need(v.store.save())?
+    say("$t: ${v.store.about.get_cloned(t) ?? "no --about text"}")?
+    let by = v.store.task_bench(t)
+    if by is .Some(b) { say("ranked by $b")? }
+    // A typo of a task's name makes one too, so it is said.
+    if new && v.store.custom_tasks().contains(t) {
+        say(if by.is_some() { "new task $t: its tiers pick the best model by the benchmark at their price" } else { "new task $t: agents see it once it has a model (modelcmp fav $t <model> --tier <tier>)" })?
+    }
+}
+
+fn set_fav(mut v: modelcmp.view.View, name: str, q: str, tier: Option<str>) needs { std.sys.Stdio, std.sys.Fs } fails { Exit } {
+    // The arguments ask for --tier with a model, and a slot of no tier would be gone on the next load.
+    let .Some(x) = tier else { fail usage("a model needs --tier: modelcmp fav $name <model> --tier <tier>") }
+    let slot = modelcmp.store.slot(name, x)
+    let m = v.model(resolve(v, q)?)
+    // A tier is a budget: its favorite fits it.
+    if modelcmp.view.no_fav(v.store, slot, m, v.cached) is .Some(why) { fail stop("$why, so make it the favorite of a higher tier") }
+    // Said, as a mistyped task makes one of your own too.
+    let new = !v.store.has_task(name)
+    v.store.favorite.insert(slot.clone(), m.key.clone())
+    need(v.store.save())?
+    say("★ $slot${if new { " (new task)" } else { "" }}: ${m.name}")?
+    // Kept for when a harness has it, and said: `pick` and `recommend` pass it over.
+    if !modelcmp.view.in_reach(m, false, v.any) { std.sys.Stdio.eprintln("note: no harness here has ${m.name}, so no pick uses it until one does") }
+}
+
+// ---------- recommend ----------
+
+/// The line of the task named `name` among the models you have and can use, the ones the TUI's
+/// filters exclude left out, as its recommend ranks them, and the favorites on it only for
+/// being favorites (`view.line`).
+fn front(v: modelcmp.view.View, name: str) -> modelcmp.view.Line {
+    let models = modelcmp.view.usable(v)
+    modelcmp.view.line(v, models, models, name)
+}
+
+/// The best model your machine runs for the task.
+fn local_of(v: modelcmp.view.View, name: str) -> Option<modelcmp.view.Entry> {
+    // No download, as on the TUI's `mine`: a model not on your machine is not one you have.
+    let all: Vec<u64> = []
+    for i in 0..v.data.models.len() { if v.data.models[i].here() && !modelcmp.view.excluded(v, i) { all.push(i) } }
+    modelcmp.view.local_best(v, all, modelcmp.view.ranking(v.store, name), std.Map.new(), .None)
+}
+
+/// Your own tasks agents see (`Store.tasks_for_agents`), the ones with a model on their line:
+/// one ranked by a benchmark that scores no model you can use has nothing for them either.
+fn own_tasks(v: modelcmp.view.View) -> Vec<str> { v.store.tasks_for_agents().filter({ t => !front(v, t).front.is_empty() }) }
+
+/// A model on a task's line in `recommend --json`, with the harnesses that have it (`via`) and
+/// the one you run it on (`harness`) while it has it; a `score` the task does not have is null.
+@derive(std.Json)
+struct FrontOut {
+    context: u64
+    @std.Json(omit_empty)
+    harness: Option<str>
+    key: str
+    /// As `price.listed` of `list --json`: an estimate from other providers' list price.
+    @std.Json(omit_empty)
+    listed: Option<bool>
+    name: str
+    @std.Json(omit_empty)
+    note: Option<str>
+    price: Option<f64>
+    recommended: bool
+    score: Option<f64>
+    via: Vec<str>
+}
+
+/// A task of `recommend --json`: what agents read to choose a task and its model. Your own tasks
+/// with a model on their line come after the built-in ones, in their shape and marked `custom`.
+@derive(std.Json)
+struct TaskOut {
+    /// What ranks it: a built-in task's own score with no benchmark picked in its column, nothing
+    /// for a task of your own without one.
+    benchmarks: Vec<str>
+    @std.Json(omit_empty)
+    custom: Option<bool>
+    frontier: Vec<FrontOut>
+    /// The key of the best model your machine runs.
+    local: Option<str>
+    name: str
+    /// The tiers' favorites on the line: one excluded or out of reach is off it, so agents are not
+    /// pointed at it either, and one dearer than the tier is no pick of it.
+    tier_favorites: std.Map<str, str>
+    /// The key each tier picks, as recommend in the TUI shows.
+    tiers: std.Map<str, Option<str>>
+    when: str
+}
+
+fn key_of(v: modelcmp.view.View, e: Option<modelcmp.view.Entry>) -> Option<str> { if e is .Some(x) { .Some(v.data.models[x.i].key.clone()) } else { .None } }
+
+fn entry(v: modelcmp.view.View, e: modelcmp.view.Entry, recommended: bool) -> FrontOut {
+    let m = v.data.models[e.i]
+    let on = modelcmp.launch.runs_on(v.store, m, v.cached)
+    let listed = if m.quoted(v.cached) is .Some(q) { q.1 } else { false }
+    FrontOut {
+        context: m.context
+        harness: if on.is_empty() { .None } else { .Some(on) }
+        key: m.key.clone()
+        listed: if listed { .Some(true) } else { .None }
+        name: m.name.clone()
+        note: v.store.notes.get_cloned(m.key)
+        price: if m.cost(v.cached) is .Some(c) { .Some((c * 1000.0).round() / 1000.0) } else { .None }
+        recommended
+        score: if e.score.is_nan() { .None } else { .Some(tenth(e.score)) }
+        via: m.via.clone()
+    }
+}
+
+fn task_out(v: modelcmp.view.View, name: str, when: str, custom: bool) -> TaskOut {
+    let l = front(v, name)
+    let local = local_of(v, name)
+    let r = modelcmp.view.ranking(v.store, name)
+    let benches: Vec<str> = []
+    if r.bench is .Some(b) { benches.push(b.clone()) } else if r.task is .Some(t) { benches.push(modelcmp.fit.basis(modelcmp.fit.TASKS[t])) }
+    let favs: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let tiers: std.BTreeMap<str, Option<str>> = std.BTreeMap.new()
+    let picks = modelcmp.view.tier_picks(v, l, local, name)
+    for k in 0..modelcmp.tiers.TIERS.len {
+        let t = modelcmp.tiers.TIERS[k].name
+        tiers.insert(t.clone(), key_of(v, picks[k].pick))
+        if v.store.tier_favorite(name, t) is .Some(key) {
+            if v.at(key) is .Some(i) { if l.has(i) && modelcmp.view.fits(v.store, t, v.data.models[i], v.cached) { favs.insert(t.clone(), key.clone()) } }
+        }
+    }
+    TaskOut {
+        benchmarks: benches
+        custom: if custom { .Some(true) } else { .None }
+        frontier: l.front.map({ e => entry(v, e, !l.off.contains(e.i)) })
+        local: key_of(v, local)
+        name: name.clone()
+        tier_favorites: by_key(favs)
+        tiers: by_key(tiers)
+        when: when.clone()
+    }
+}
+
+/// The best model at each price for each task, as recommend in the TUI shows it, and when
+/// to use each task.
+pub fn recommend(v: modelcmp.view.View, json: bool) needs { std.sys.Stdio } fails { Exit } {
+    say_filters(v.store, "")
+    let tasks: Vec<Asked> = []
+    for t in modelcmp.fit.TASKS { tasks.push(Asked { name: t.name.clone(), when: t.when.clone() }) }
+    // The built-in tasks, then your own, each with when to use it.
+    for t in own_tasks(v) { tasks.push(Asked { name: t.clone(), when: modelcmp.view.custom_when(v.store, t) }) }
+    if json { return print_json(std.json.encode(tasks.map({ t => task_out(v, t.name, t.when, modelcmp.fit.task(t.name).is_none()) })))? }
+    say("${modelcmp.view.RECOMMEND_LEGEND.replace("{tiers}", modelcmp.view.tiers_said(v.store))}\n")?
+    for t in tasks { say(task_said(v, t.name, t.when))? }
+}
+
+/// A model as a line of `recommend` says it: `took` is whether the best model your machine runs
+/// took the tier.
+fn said(v: modelcmp.view.View, l: modelcmp.view.Line, r: modelcmp.fit.Ranking, e: modelcmp.view.Entry, fav: bool, took: bool) -> str {
+    let m = v.data.models[e.i]
+    let score = modelcmp.view.line_shown(r, e.score)
+    // Free on your machine, which its price would not say.
+    if took { return "${m.name} [${m.key}] · free on your machine · $score" }
+    let p = modelcmp.view.priced(m, score, true, fav, v.cached)
+    // A task of your own with no benchmark ranks nothing, so none of its models is "not recommended".
+    if l.off.contains(e.i) && r.ranks() { "$p not recommended" } else { p }
+}
+
+fn task_said(v: modelcmp.view.View, name: str, when: str) -> str {
+    // What ranks it where that is not its own score, as in the TUI: a benchmark picked in its
+    // column or for a task of your own, or what a task with none goes by.
+    let r = modelcmp.view.ranking(v.store, name)
+    let by = ""
+    if r.bench is .Some(b) { by = ", ranked by $b" } else if r.task is .Some(t) { if modelcmp.fit.TASKS[t].ranked is .Some(b) { by = ", ranked by $b" } }
+    let text = "$name$by  (modelcmp list --task $name)\n  use for:         $when\n"
+    let l = front(v, name)
+    let local = local_of(v, name)
+    let picks = modelcmp.view.tier_picks(v, l, local, name)
+    for k in 0..modelcmp.tiers.TIERS.len {
+        let tier = modelcmp.tiers.TIERS[k].name
+        text.push("  ${modelcmp.view.left("$tier:", 17)}")
+        let .Some(e) = picks[k].pick else {
+            text.push("-\n")
+            continue
+        }
+        let fav = v.store.tier_favorite(name, tier) == .Some(v.data.models[e.i].key.clone())
+        text.push("${said(v, l, r, e, fav, picks[k].local)}\n")
+        // A favorite in place of the tier's own pick, with what it would recommend, as the TUI.
+        if fav {
+            let rec = modelcmp.view.recommended(v, l, v.store.tier_cap(tier), local)
+            if rec.pick is .Some(x) { if x.i != e.i { text.push("  ${modelcmp.view.left("recommended:", 17)}${said(v, l, r, x, false, rec.local)}\n") } }
+        }
+    }
+    text
+}

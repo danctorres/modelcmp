@@ -1,0 +1,319 @@
+/// The merged data, and the file it is kept in from one run to the next: the same one the Rust
+/// version writes, field for field.
+namespace modelcmp.cache
+
+/// Bumped when the cached fields change meaning, so an older cache refreshes.
+pub const FORMAT: u64 = 42
+
+pub struct Data {
+    /// `FORMAT` when fetched.
+    format: u64 = 0
+    /// In seconds since 1970.
+    fetched: u64 = 0
+    /// Harness -> the `provider/model` ids it reported access to at the last refresh;
+    /// `provider/*` stands for all of a provider's models.
+    harness: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    /// The harnesses that gave no listing at the last refresh and kept the one before in
+    /// `harness`: kept once, so one silent again loses it.
+    kept: Vec<str> = []
+    /// `fit.task_benches()` when fetched; a cache made with other benchmarks is stale.
+    benches: Vec<str> = []
+    /// modelcmp's newest release at the last refresh, "0.2.0"; empty when unknown.
+    latest: str = ""
+    /// The day Arena published the leaderboard `Model.arena` is of, "2026-10-02"; empty with none.
+    arena_date: str = ""
+    /// The day Arena published each of `ARENA_BOARDS` that `Model.arena_more` has, by name.
+    arena_dates: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// huggingface.co did not send one of Arena's leaderboards, kept from the last refresh or
+    /// empty: the cache is stale sooner.
+    arena_missed: bool = false
+    /// The task benchmarks Epoch sent no scores of, as when its index names no file for one:
+    /// their scores are empty, and the cache is stale sooner.
+    missed: Vec<str> = []
+    /// When FrontierCode's scores came, if not at this refresh: kept from then, or 0 with none,
+    /// and the cache is then stale sooner.
+    coding_kept: Option<u64> = .None
+    models: Vec<modelcmp.model.Model> = []
+    /// What went wrong in a refresh that still gave data, for the caller to show. Cached, so the
+    /// frame says the last refresh had issues until the next one, after a restart too.
+    warning: Option<str> = .None
+    /// A harness still asked for its models has no listing, not even the cache's: a refresh's
+    /// early data, too soon to say that there is access to no model. Not cached.
+    listing: bool = false
+}
+
+// ---------- writing ----------
+
+fn put_texts(mut w: std.json.Writer, key: str, xs: Vec<str>) {
+    w.key(key)
+    w.begin_array()
+    for x in xs { w.str(x) }
+    w.end_array()
+}
+
+fn put_maybe(mut w: std.json.Writer, key: str, x: Option<str>) {
+    if x is .Some(s) { w.field_str(key, s) } else { w.field_null(key) }
+}
+
+fn put_number(mut w: std.json.Writer, key: str, x: Option<f64>) {
+    if x is .Some(n) { w.field_f64(key, n) } else { w.field_null(key) }
+}
+
+fn put_scores(mut w: std.json.Writer, key: str, m: std.BTreeMap<str, f64>) {
+    w.key(key)
+    w.begin_object()
+    for e in m.entries_cloned() { w.field_f64(e.0, e.1) }
+    w.end_object()
+}
+
+fn put_model(mut w: std.json.Writer, m: modelcmp.model.Model) {
+    w.begin_object()
+    w.field_str("key", m.key)
+    w.field_str("name", m.name)
+    w.field_str("developer", m.developer)
+    w.field_str("country", m.country)
+    w.field_u64("context", m.context)
+    w.field_u64("max_output", m.max_output)
+    w.field_bool("tool_call", m.tool_call)
+    w.field_bool("reasoning", m.reasoning)
+    w.field_bool("vision", m.vision)
+    w.field_bool("open_weights", m.open_weights)
+    w.field_str("release", m.release)
+    w.field_str("knowledge", m.knowledge)
+    put_maybe(mut w, "md", m.md)
+    put_maybe(mut w, "openrouter", m.openrouter)
+    put_maybe(mut w, "hf", m.hf)
+    w.key("offers")
+    w.begin_array()
+    for o in m.offers {
+        // Made anew at each load (`apply_available`).
+        if o.local { continue }
+        w.begin_object()
+        w.field_str("provider", o.provider)
+        w.field_str("provider_name", o.provider_name)
+        w.field_str("id", o.id)
+        w.field_f64("input", o.input)
+        w.field_f64("output", o.output)
+        put_number(mut w, "cache_read", o.cache_read)
+        w.field_bool("unpriced", o.unpriced)
+        w.end_object()
+    }
+    w.end_array()
+    put_number(mut w, "eci", m.eci)
+    put_scores(mut w, "scores", m.scores)
+    put_maybe(mut w, "aa", m.aa)
+    put_maybe(mut w, "epoch", m.epoch)
+    put_number(mut w, "tps", m.tps)
+    put_number(mut w, "arena", m.arena)
+    put_scores(mut w, "arena_more", m.arena_more)
+    if !m.aka.is_empty() { put_texts(mut w, "aka", m.aka) }
+    w.end_object()
+}
+
+pub fn Data.to_json(d: Data) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("format", d.format)
+    w.field_u64("fetched", d.fetched)
+    w.key("harness")
+    w.begin_object()
+    for e in d.harness.entries_cloned() { put_texts(mut w, e.0, e.1) }
+    w.end_object()
+    put_texts(mut w, "kept", d.kept)
+    put_texts(mut w, "benches", d.benches)
+    w.field_str("latest", d.latest)
+    w.field_str("arena_date", d.arena_date)
+    w.key("arena_dates")
+    w.begin_object()
+    for e in d.arena_dates.entries_cloned() { w.field_str(e.0, e.1) }
+    w.end_object()
+    w.field_bool("arena_missed", d.arena_missed)
+    put_texts(mut w, "missed", d.missed)
+    if d.coding_kept is .Some(at) { w.field_u64("coding_kept", at) } else { w.field_null("coding_kept") }
+    w.key("models")
+    w.begin_array()
+    for m in d.models { put_model(mut w, m) }
+    w.end_array()
+    if d.warning is .Some(s) { w.field_str("warning", s) }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+// ---------- reading ----------
+
+// Straight from the bytes into the structs: a `std.json.Value` of the 2 MB in between doubles
+// the time and the memory. A value of another kind than asked for reads as none, not as a
+// failure, as in a cache of another format (`parse_any`).
+
+fn maybe(mut p: std.json.Pull) -> Option<str> fails { std.json.Bad } {
+    if p.peek_kind()? is .Str { return .Some(p.read_str()?) }
+    p.skip_value()?
+    .None
+}
+
+fn text(mut p: std.json.Pull) -> str fails { std.json.Bad } { maybe(mut p)? ?? "" }
+
+fn number(mut p: std.json.Pull) -> Option<f64> fails { std.json.Bad } {
+    if p.peek_kind()? is .Number {
+        // One that does not fit is still unread after the failure.
+        if (try p.read_f64()) is .Ok(n) { return .Some(n) }
+    }
+    p.skip_value()?
+    .None
+}
+
+fn whole(mut p: std.json.Pull) -> Option<u64> fails { std.json.Bad } {
+    if p.peek_kind()? is .Number {
+        // One that does not fit is still unread after the failure.
+        if (try p.read_u64()) is .Ok(n) { return .Some(n) }
+    }
+    p.skip_value()?
+    .None
+}
+
+fn flag(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    if p.peek_kind()? is .Bool { return p.read_bool()? }
+    p.skip_value()?
+    false
+}
+
+/// Whether the value is an object, entered then, else skipped.
+fn object(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    let is_one = p.peek_kind()? is .Object
+    if is_one { p.enter_object()? } else { p.skip_value()? }
+    is_one
+}
+
+/// As `object`, of an array.
+fn array(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    let is_one = p.peek_kind()? is .Array
+    if is_one { p.enter_array()? } else { p.skip_value()? }
+    is_one
+}
+
+fn texts(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if !array(mut p)? { return out }
+    while p.next_elem_kind()? is .Some(_) { if maybe(mut p)? is .Some(s) { out.push(s) } }
+    out
+}
+
+fn scores(mut p: std.json.Pull) -> std.BTreeMap<str, f64> fails { std.json.Bad } {
+    let out: std.BTreeMap<str, f64> = std.BTreeMap.new()
+    if !object(mut p)? { return out }
+    while p.next_field_key()? is .Some(k) {
+        let key = std.json.key_str(k)?
+        if number(mut p)? is .Some(n) { out.insert(key, n) }
+    }
+    out
+}
+
+fn read_offer(mut p: std.json.Pull) -> modelcmp.model.Offer fails { std.json.Bad } {
+    let o = modelcmp.model.Offer {}
+    if !object(mut p)? { return o }
+    while p.next_field_key()? is .Some(k) {
+        match std.json.key_str(k)? {
+            "provider" => o.provider = text(mut p)?,
+            "provider_name" => o.provider_name = text(mut p)?,
+            "id" => o.id = text(mut p)?,
+            "input" => o.input = number(mut p)? ?? 0.0,
+            "output" => o.output = number(mut p)? ?? 0.0,
+            "cache_read" => o.cache_read = number(mut p)?,
+            "unpriced" => o.unpriced = flag(mut p)?,
+            _ => p.skip_value()?,
+        }
+    }
+    o
+}
+
+fn read_model(mut p: std.json.Pull) -> modelcmp.model.Model fails { std.json.Bad } {
+    let m = modelcmp.model.Model {}
+    if !object(mut p)? { return m }
+    while p.next_field_key()? is .Some(k) {
+        match std.json.key_str(k)? {
+            "key" => m.key = text(mut p)?,
+            "name" => m.name = text(mut p)?,
+            "developer" => m.developer = text(mut p)?,
+            "country" => m.country = text(mut p)?,
+            "context" => m.context = whole(mut p)? ?? 0,
+            "max_output" => m.max_output = whole(mut p)? ?? 0,
+            "tool_call" => m.tool_call = flag(mut p)?,
+            "reasoning" => m.reasoning = flag(mut p)?,
+            "vision" => m.vision = flag(mut p)?,
+            "open_weights" => m.open_weights = flag(mut p)?,
+            "release" => m.release = text(mut p)?,
+            "knowledge" => m.knowledge = text(mut p)?,
+            "md" => m.md = maybe(mut p)?,
+            "openrouter" => m.openrouter = maybe(mut p)?,
+            "hf" => m.hf = maybe(mut p)?,
+            "offers" => if array(mut p)? { while p.next_elem_kind()? is .Some(_) { m.offers.push(read_offer(mut p)?) } },
+            "eci" => m.eci = number(mut p)?,
+            "scores" => m.scores = scores(mut p)?,
+            "aa" => m.aa = maybe(mut p)?,
+            "epoch" => m.epoch = maybe(mut p)?,
+            "tps" => m.tps = number(mut p)?,
+            "arena" => m.arena = number(mut p)?,
+            "arena_more" => m.arena_more = scores(mut p)?,
+            "aka" => m.aka = texts(mut p)?,
+            _ => p.skip_value()?,
+        }
+    }
+    m
+}
+
+/// None when it lacks what every cache has.
+fn read_data(mut p: std.json.Pull) -> Option<Data> fails { std.json.Bad } {
+    let d = Data {}
+    let dated = false
+    let listed = false
+    if !object(mut p)? { return .None }
+    while p.next_field_key()? is .Some(k) {
+        match std.json.key_str(k)? {
+            "format" => d.format = whole(mut p)? ?? 0,
+            "fetched" => if whole(mut p)? is .Some(at) {
+                d.fetched = at
+                dated = true
+            },
+            "harness" => if object(mut p)? {
+                while p.next_field_key()? is .Some(h) {
+                    let name = std.json.key_str(h)?
+                    d.harness.insert(name, texts(mut p)?)
+                }
+            },
+            "kept" => d.kept = texts(mut p)?,
+            "benches" => d.benches = texts(mut p)?,
+            "latest" => d.latest = text(mut p)?,
+            "arena_date" => d.arena_date = text(mut p)?,
+            "arena_dates" => if object(mut p)? {
+                while p.next_field_key()? is .Some(b) {
+                    let name = std.json.key_str(b)?
+                    if maybe(mut p)? is .Some(day) { d.arena_dates.insert(name, day) }
+                }
+            },
+            "arena_missed" => d.arena_missed = flag(mut p)?,
+            "missed" => d.missed = texts(mut p)?,
+            "coding_kept" => d.coding_kept = whole(mut p)?,
+            "models" => if array(mut p)? {
+                listed = true
+                while p.next_elem_kind()? is .Some(_) { d.models.push(read_model(mut p)?) }
+            },
+            "warning" => d.warning = maybe(mut p)?,
+            _ => p.skip_value()?,
+        }
+    }
+    if dated && listed && p.at_end() { .Some(d) } else { .None }
+}
+
+/// The data in a cache file. None when it is none, or of another format, which would read wrong
+/// here (a missing price as free), so it is no fallback.
+pub fn parse(bytes: [u8]) -> Option<Data> {
+    let .Some(d) = parse_any(bytes) else { return .None }
+    if d.format == FORMAT { .Some(d) } else { .None }
+}
+
+/// `parse`, whatever the format: what the harnesses listed reads the same in all.
+pub fn parse_any(bytes: [u8]) -> Option<Data> {
+    let p = std.json.Pull.new(bytes)
+    let .Ok(d) = try read_data(mut p) else { return .None }
+    d
+}

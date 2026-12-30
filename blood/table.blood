@@ -1,0 +1,526 @@
+/// The table: where its columns are, its rows, and the dropdown under a header.
+namespace modelcmp.tui
+
+/// Blank columns between two table columns.
+const GAP: u64 = 2
+const NAME_MIN: u64 = 16
+/// A longer name is cut with `…`, whole in the details: one fine-tune's 65 characters do not
+/// widen Model for every row.
+const NAME_MAX: u64 = 47
+/// Notes is never narrower than this, so it is the least a note is written in.
+const NOTE_MIN: u64 = 6
+
+/// A column of the table: its cursor index, where it starts and its width.
+@derive(Copy)
+struct Place { col: u64, x: u64, w: u64 }
+
+/// Column layout relative to the table's left edge. A numeric column is as wide as its header
+/// plus the sort arrow or its widest value, so neighbours always sit `GAP` apart whatever the filter.
+struct Layout {
+    /// Where Model starts: right of the row numbers, the checkbox, the ☆ and the ✗ box.
+    name_x: u64
+    name_w: u64
+    dev_w: u64
+    /// The columns right of Dev that fit, whole but for Via and Notes.
+    cols: Vec<Place>
+    /// The first column right of Model shown (0 is Dev, the last Notes), for `App.hscroll`.
+    first: u64
+    /// Where the view is in the columns, those not left out, Model the first and always in
+    /// view: the frame's bar. The cursor's column among them, and how many are in view, whole or
+    /// cut short, which the cursor's mark goes along the thumb by.
+    bar: Scrolled
+    bar_cur: u64
+    bar_seen: u64
+    /// The cursor index a click on `▶` pages to: the first column right of the view or cut short,
+    /// or the one after it when it starts the view.
+    next: Option<u64>
+    /// Where a `│` parts two groups of columns (`cols.GROUPS`): after Model when scrolled, and
+    /// before each group that starts right of it.
+    seps: Vec<u64>
+}
+
+/// Where the column at cursor index `col` is, Model and Dev too, when it is in view.
+fn Layout.place(l: Layout, col: u64) -> Option<Place> {
+    if col == 0 { return .Some(Place { col, x: l.name_x, w: l.name_w }) }
+    if col == 1 { return .Some(Place { col, x: l.name_x + l.name_w + GAP, w: l.dev_w }) }
+    for c in l.cols { if c.col == col { return .Some(c) } }
+    .None
+}
+
+/// Whether the column at cursor index `col` has its header in view, wide enough for its sort
+/// arrow: Model always, Via and Notes where they are not cut short.
+fn Layout.shows(l: Layout, col: u64) -> bool {
+    if col == 1 { return l.dev_w > 0 }
+    let .Some(p) = l.place(col) else { return false }
+    p.w >= 6 || (col != modelcmp.cols.VIA && col != modelcmp.cols.NOTES)
+}
+
+/// Header of the column at cursor index `col`, its own name whatever its dropdown picked, and
+/// the `*` after it while a benchmark picked there is shown in its place.
+fn col_head(a: modelcmp.app.App, col: u64) -> str { "${modelcmp.cols.col_name(col)}${if a.col_bench(col).is_some() { "*" } else { "" }}" }
+
+/// The note being written in the table's Notes cell of the model `key`.
+fn note_in_table(a: modelcmp.app.App, key: str) -> bool { a.input.mode == .Note && a.panel == .Table && a.input.key == key }
+
+/// The cells of a model's harnesses as drawn: the short names, a space between.
+fn via_w(via: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for h in via { n += modelcmp.view.short(h).len() + 1 }
+    n.saturating_sub(1)
+}
+
+/// Each column's width by cursor index less one: Dev, the numbers, Via and Notes. One left out
+/// takes no room at all.
+fn col_widths(a: modelcmp.app.App) -> Vec<u64> {
+    let models = a.v.data.models
+    let dev_w: u64 = 6
+    let via: u64 = 6
+    for m in models {
+        dev_w = std.num.max(dev_w, std.text.char_count(m.developer))
+        via = std.num.max(via, via_w(m.via))
+    }
+    for r in a.rows {
+        // A shown model you have no access to says so in Via.
+        let reach = a.accessible(r)
+        if !reach { via = std.num.max(via, modelcmp.view.OUT_OF_REACH.len()) }
+        // A shown one `x` can download says that after them, or alone when out of reach.
+        if a.download(r) is .Some(get) {
+            let before = if reach { via_w(models[r].via) } else { 0 }
+            via = std.num.max(via, std.text.char_count(get) + (if before > 0 { before + 1 } else { 0 }))
+        }
+    }
+    // As wide as drawn: a CJK character or an emoji takes two cells. Of the models the data has.
+    // A note being written in its cell is as wide as it would be once kept, a cell more for the
+    // cursor, in place of the one it had.
+    let notes = NOTE_MIN
+    let typing = a.input.mode == .Note && a.panel == .Table
+    a.v.store.notes.for_each({ k, s => if width(s) > notes && !(typing && a.input.key == k) && models.any({ m => m.key == k }) { notes = width(s) } })
+    if typing { notes = std.num.max(notes, width(a.input.text) + 1) }
+    let out: Vec<u64> = [std.num.min(dev_w, 12)]
+    // Headers need room for the sort arrow, and a dropdown's for its " ▾".
+    for i in 0..modelcmp.cols.COLS.len() {
+        let col = i + modelcmp.cols.TEXT
+        out.push(std.num.max(std.text.char_count(col_head(a, col)) + 1 + (if a.menu(col) { 2 } else { 0 }), a.widths[i]))
+    }
+    out.push(via)
+    out.push(std.num.min(notes, 40))
+    for k in 0..out.len() { if a.hidden(k + 1) { out[k] = 0 } }
+    out
+}
+
+/// The leftmost first column that still shows column `s`. Each column brought in on the left
+/// costs its width and gap, and the one it displaces as first its `│`; hidden ones cost nothing
+/// and are never first.
+fn reach_left(ws: Vec<u64>, starts: Vec<u64>, s: u64, lead: u64, room: u64) -> u64 {
+    let lo = s
+    let used = ws[s] + GAP
+    let k = s
+    while k > 0 {
+        k -= 1
+        if ws[k] == 0 { continue }
+        let cost = ws[k] + GAP + (if starts.contains(lo + 1) { 1 } else { 0 })
+        // Plus the first's own `│`, unless it is the leftmost.
+        if used + cost + (if k > lead { 1 } else { 0 }) > room { break }
+        lo = k
+        used += cost
+    }
+    lo
+}
+
+fn layout(a: modelcmp.app.App, w: u64) -> Layout {
+    let ws = col_widths(a)
+    let numbers = modelcmp.cols.COLS.len()
+    // Of the models listed, not of all: one long name filtered out leaves no gap before Dev.
+    let longest: u64 = 0
+    for r in a.rows { longest = std.num.max(longest, std.text.char_count(a.v.data.models[r].name)) }
+    // Row numbers as wide as the last one, a space, then the checkbox, the ☆ and the ✗ box,
+    // each with a spare cell: some terminals draw them two cells wide, and the
+    // spare keeps that off the neighbour.
+    let name_x = "${std.num.max(a.rows.len(), 1)}".len() + 7
+    // The leftmost shown: Dev, or the next one when it is left out. And the last.
+    let lead: u64 = 0
+    while lead < ws.len() && ws[lead] == 0 { lead += 1 }
+    if lead == ws.len() { lead = 0 }
+    let last = ws.len()
+    while last > 0 && ws[last - 1] == 0 { last -= 1 }
+    // A column starting a group has a `│` in its gap, one cell wider; so does the first shown
+    // when scrolled, parting it from Model. Dev and Released, in Model's group, have neither.
+    let starts = modelcmp.cols.group_starts(a.v.store.hide)
+    // Model is not cut to make room for every column: those right of it scroll, and the
+    // frame's bar says so. Only for one, the widest of Dev and the numbers, so a long name never
+    // leaves the table with none.
+    let keep: u64 = 0
+    for k in 0..=numbers { keep = std.num.max(keep, ws[k]) }
+    keep += GAP + 1
+    let name_w = std.num.max(std.num.min(std.num.min(longest, NAME_MAX), w.saturating_sub(name_x + GAP + keep)), NAME_MIN)
+    let x = name_x + name_w + GAP
+    // The columns right of Model scroll sideways, Dev the first of them: only as far as it takes
+    // to show the selected one, keeping the last position otherwise. Model stays put. Never
+    // further than it takes to show the last column, so a wider window brings back the columns
+    // on the left.
+    let room = w.saturating_sub(x) + GAP
+    let end = if last == 0 { 0 } else { reach_left(ws, starts, last - 1, lead, room) }
+    let first: u64 = 0
+    if a.col > 0 { first = std.num.min(std.num.clamp(a.hscroll, reach_left(ws, starts, a.col - 1, lead, room), a.col - 1), end) }
+    let l = Layout { name_x, name_w, dev_w: 0, cols: [], first, bar: Scrolled {}, bar_cur: 0, bar_seen: 0, next: .None, seps: [] }
+    let started = false
+    let seen: u64 = 0
+    for k in first..ws.len() {
+        if ws[k] == 0 { continue }
+        let part = if started { starts.contains(k + 1) } else { k > lead }
+        if part { x += 1 }
+        // Dev, Via and Notes are cut to the room left rather than dropped, so none of it is
+        // blank. Not a number: cut short it reads as another number.
+        let cw = if k >= 1 && k <= numbers { ws[k] } else { std.num.min(ws[k], w.saturating_sub(x)) }
+        started = true
+        let gone = cw == 0 || x + cw > w
+        if (gone || cw < ws[k]) && l.next.is_none() {
+            // The cut column, or the one after it when it already starts the view.
+            if k > first { l.next = .Some(k + 1) } else {
+                for j in k + 1..ws.len() {
+                    if ws[j] > 0 {
+                        l.next = .Some(j + 1)
+                        break
+                    }
+                }
+            }
+        }
+        if gone { break }
+        // One cut short is in view too: the cursor on it is at the thumb's end, not out of it.
+        seen += 1
+        if part { l.seps.push(x - 2) }
+        if k == 0 { l.dev_w = cw } else { l.cols.push(Place { col: k + 1, x, w: cw }) }
+        x += cw + GAP
+    }
+    // Model counts, always in view and first: the cursor on it has its mark too, at the bar's
+    // start. As many in view as leave the view its furthest at the bar's end: counted as they
+    // show, wide and narrow, the thumb changed size as the view went.
+    let all = showing(ws, ws.len()) + 1
+    l.bar = Scrolled { top: showing(ws, first), shown: all - showing(ws, end), n: all }
+    l.bar_cur = if a.col == 0 { 0 } else { showing(ws, a.col - 1) + 1 }
+    l.bar_seen = seen + 1
+    l
+}
+
+/// How many of the first `n` columns show.
+fn showing(ws: Vec<u64>, n: u64) -> u64 {
+    let c: u64 = 0
+    for k in 0..n { if ws[k] > 0 { c += 1 } }
+    c
+}
+
+/// Lines of the table above its first row: the header, the rule and, with access to no model,
+/// `NO_ACCESS`.
+fn head(a: modelcmp.app.App) -> u64 { if a.no_access() { 3 } else { 2 } }
+
+/// Where a note is being written, and its text cursor.
+@derive(Copy)
+struct Written { at: modelcmp.app.Rect, cursor: At }
+
+/// How a row of the table is drawn: its own style, and whether colours are off it.
+@derive(Copy)
+struct Look { base: Style, solid: bool, dim: bool, reach: bool, excluded: bool, marked: bool }
+fn Look.tint(k: Look, c: u32) -> Style { if k.solid { k.base } else { fg(c) } }
+fn Look.text(k: Look) -> Style { if k.dim { k.tint(MUTED) } else { k.base } }
+fn Look.soft(k: Look, c: u32) -> Style { if k.dim { k.text() } else { k.tint(c) } }
+
+/// The table in `area` with the columns of `l`, the first row shown kept in `App.offset`.
+/// Returns the cell a note is being written in.
+fn table(mut b: Buf, area: modelcmp.app.Rect, mut a: modelcmp.app.App, l: Layout, faint: bool) -> Option<Written> {
+    if area.h == 0 { return .None }
+    a.hscroll = l.first
+    header(mut b, area, a, l)
+    let top_rows = head(a)
+    let right = area.x + area.w
+    let name_x = area.x + l.name_x
+    if top_rows > 2 && area.h > 2 { let _ = b.put(name_x, area.y + 2, modelcmp.view.NO_ACCESS, right.saturating_sub(name_x), fg(YELLOW)) }
+    // The status bar has no count to say 0: an empty table says it, as an empty list does.
+    if a.rows.is_empty() && area.h > top_rows { let _ = b.put(name_x, area.y + top_rows, "no match", right.saturating_sub(name_x), fg(MUTED)) }
+    let height = area.h.saturating_sub(top_rows)
+    // Keep the selection in view, and never leave rows blank below while some are hidden above.
+    a.offset = std.num.min(list_top(a.offset, a.selected(), height), a.rows.len().saturating_sub(height))
+    let drawn = std.num.min(a.rows.len() - a.offset, height)
+    let typing: Option<Written> = .None
+    let star = if a.task_at_hand() is .Some(t) { task_color(modelcmp.fit.TASKS[t].name) } else { STAR }
+    for k in a.offset..a.offset + drawn { if row(mut b, area, a, l, faint, k, area.y + top_rows + k - a.offset, star) is .Some(t) { typing = .Some(t) } }
+    // The cursor's column is a fainter fill than its row (`COLUMN`), from its header down, on
+    // the rows with none of their own, so the row stays the one read and a marked row its blue.
+    // Not the line under the rule that says no model is in reach, which is no column's.
+    if l.place(a.col) is .Some(p) {
+        for y in 0..top_rows + drawn {
+            if (y >= 2 && y < top_rows) || y >= area.h { continue }
+            for x in area.x + p.x..std.num.min(area.x + p.x + p.w, right) { if b.at(x, area.y + y).bg == RESET { b.restyle(modelcmp.app.Rect { x, y: area.y + y, w: 1, h: 1 }, on(COLUMN)) } }
+        }
+    }
+    if a.input.mode == .Menu { dropdown(mut b, area, menu_x(area, l, a.input.col), mut a, faint) }
+    typing
+}
+
+fn header(mut b: Buf, area: modelcmp.app.Rect, a: modelcmp.app.App, l: Layout) {
+    let y = area.y
+    let right = area.x + area.w
+    let style = fg(ACCENT).with(BOLD)
+    let num_w = l.name_x - 7
+    let _ = b.put(area.x, y, modelcmp.view.right("#", num_w), num_w, fg(MUTED))
+    for c in 0..modelcmp.cols.NCOLS {
+        let .Some(p) = l.place(c) else { continue }
+        // Arrows, not the triangles a dropdown's ▾ and the scroll bars have.
+        let arrow = if c != a.sort_col { "" } else if a.descending { "↓" } else { "↑" }
+        let said = if c == 0 { "Model$arrow" } else if c == 1 { "Dev$arrow ▾" } else { "${col_head(a, c)}$arrow${if a.menu(c) { " ▾" } else { "" }}" }
+        let x = area.x + p.x
+        // In a terminal too narrow for both they are cut at the frame, not drawn over its border.
+        let w = std.num.min(p.w, right.saturating_sub(x))
+        let text = if modelcmp.cols.numeric(c).is_some() { modelcmp.view.right(said, w) } else { modelcmp.view.left(said, w) }
+        let _ = b.put(x, y, text, w, style)
+        // A header whose dropdown narrows the table, by an entry picked or left out, has its ▾ in
+        // the yellow the filters are said in after the tab that is on. One showing a benchmark
+        // picked in it has it yellow too, though no model is hidden and the filters do not say it.
+        let s = a.v.store
+        let picked = if c == 1 { !s.dev_pick.is_empty() } else if c == modelcmp.cols.VIA { !s.via_pick.is_empty() } else if c == modelcmp.cols.PRICE { s.price_pick.is_some() } else { a.col_bench(c).is_some() }
+        if picked || !a.left_out(c).is_empty() { for k in x..x + w { if b.at(k, y).glyph == 0x25be { b.restyle(modelcmp.app.Rect { x: k, y, w: 1, h: 1 }, fg(YELLOW)) } } }
+    }
+    // A rule parts the header from the rows, crossing the group lines.
+    if area.h > 1 { let _ = b.put(area.x, y + 1, std.text.repeat("─", area.w), area.w, fg(MUTED)) }
+    for x in l.seps {
+        let _ = b.put(area.x + x, y, "│", 1, fg(MUTED))
+        if area.h > 1 { let _ = b.put(area.x + x, y + 1, "┼", 1, fg(MUTED)) }
+    }
+}
+
+/// How the value `v` of column `i` of the model `r` is drawn.
+fn value_style(a: modelcmp.app.App, k: Look, r: u64, i: u64, v: f64) -> Style {
+    let c = modelcmp.cols.COLS[i]
+    // A list price is not one you'd pay: no level, no best or worst.
+    if a.listed[r] && c.price { return k.tint(MUTED).with(ITALIC) }
+    if i + modelcmp.cols.TEXT == modelcmp.cols.PRICE {
+        // The blended price is coloured by level, so its colour says the same thing on every screen.
+        return k.soft(LEVEL[modelcmp.tiers.level(v)])
+    }
+    // Free is green and no more, in $in, $cache and $out as in Price: every free model ties for
+    // the best, and a column of them in bold says nothing of any one.
+    if c.lower_better && v == 0.0 { return k.soft(GOOD) }
+    if a.ext[i] is .Some(e) && !k.dim {
+        // Nor is the largest context bold: it is a size many models share, as free is.
+        if v == e.best { return if c.id == "ctx" { k.tint(GOOD) } else { k.tint(GOOD).with(BOLD) } }
+        if v == e.worst { return k.tint(BAD) }
+    }
+    k.text()
+}
+
+/// Row `k` of the table on the screen's row `y`, `star` the colour of a favorite's ★.
+fn row(mut b: Buf, area: modelcmp.app.Rect, a: modelcmp.app.App, l: Layout, faint: bool, k: u64, y: u64, star: u32) -> Option<Written> {
+    let r = a.rows[k]
+    let m = a.v.data.models[r]
+    let right = area.x + area.w
+    let num_w = l.name_x - 7
+    // The marks: the checkbox, then the ☆, then the ✗ box.
+    let box_x = area.x + num_w + 1
+    // The cursor, or the visual range, is a faint fill between the frame's borders; the row
+    // keeps its colours on it.
+    let sel = k == a.selected()
+    let at = sel || a.is_selected(k)
+    // A model excluded or out of reach has its row muted: the text and the developer, harness,
+    // price level, best and worst colours go grey, while the ✓, ★ and ✗ keep theirs. The
+    // extremes are those of the other rows (`App.ext`), so a column does not lose them.
+    let excluded = a.v.store.excluded.contains(m.key)
+    let reach = a.accessible(r)
+    // A marked row off the cursor is filled between the borders too, in the mark's colour.
+    // The fill is faint (`WASH`), so the row keeps its colours on it. The terminal's own 16
+    // have no faint one, so with them it takes a terminal that told its background; else
+    // the fill is solid like a pill, with colours off it, a muted row's grey included, and
+    // the filled ★ and the ✗ say favorite and excluded by their shape.
+    let marked = a.v.store.marked.contains(m.key)
+    let solid = !at && marked && !faint
+    let base = if at { FILL } else if solid { Style { fg: BLACK, bg: MARK } } else if marked { on(MARK) } else { Style {} }
+    let look = Look { base, solid, dim: excluded || !reach, reach, excluded, marked }
+    b.restyle(modelcmp.app.Rect { x: area.x, y, w: area.w, h: 1 }, base)
+    if at && area.x > 0 { b.cursor_ends(area.x - 1, right, y) }
+    // The cursor's row has its number in the text's colour, the others' being grey.
+    let _ = b.put(area.x, y, modelcmp.view.right("${k + 1}", num_w), num_w, if sel { base } else { look.tint(MUTED) })
+    // Off, a mark is its own glyph in grey, as the ☆ is the ★'s, so it says what a click on
+    // it does. Where colours are off (the reverse-video cursor, a solid fill) a grey one
+    // would read as on, so there off is a shape of its own. On, it is bold as well as blue: on
+    // a solid fill, which keeps colours off, that is all the mark has left to show itself with.
+    if marked { let _ = b.put(box_x, y, "✓", 1, look.tint(MARK).with(BOLD)) } else { let _ = b.put(box_x, y, if faint { "✓" } else { "☐" }, 1, look.tint(MUTED)) }
+    // A ★ is in the colour of the task at hand, as its name in recommend; gold with no task, as
+    // it then stands for any of them. Bold so it stands out as much as the ✓. The gap after it
+    // takes the colour too, short of the frame's border: a font may draw the ★ wider than its
+    // cell, and a terminal paints what hangs over in the next cell's colour.
+    if a.starred(m.key) { let _ = b.put(box_x + 2, y, "★ ", std.num.min(right.saturating_sub(box_x + 2), 2), look.tint(star).with(BOLD)) } else { let _ = b.put(box_x + 2, y, "☆", 1, look.tint(MUTED)) }
+    if excluded { let _ = b.put(box_x + 4, y, "✗ ", std.num.min(right.saturating_sub(box_x + 4), 2), look.tint(BAD).with(BOLD)) } else { let _ = b.put(box_x + 4, y, if faint { "✗" } else { "·" }, 1, look.tint(MUTED)) }
+    // A marked model's name is bold, as the ✓, and takes no colour: the fill says the row is
+    // marked, and under the cursor the ✓ and the bold do. Out of reach, its Via says so.
+    // A cut name says so: "Claude Sonnet 5…" is not "Claude Sonnet 5.5" misread as "5.".
+    let name_x = area.x + l.name_x
+    let nw = std.num.min(l.name_w, right.saturating_sub(name_x))
+    let _ = b.put(name_x, y, modelcmp.view.truncate(m.name, std.num.max(nw, 1)), nw, if marked { look.text().with(BOLD) } else { look.text() })
+    let dev_x = name_x + l.name_w + GAP
+    let dw = std.num.min(l.dev_w, right.saturating_sub(dev_x))
+    let _ = b.put(dev_x, y, m.developer, dw, look.soft(dev_color(m.developer)))
+    let typing: Option<Written> = .None
+    let note = a.note(m.key)
+    for p in l.cols {
+        let x = area.x + p.x
+        if modelcmp.cols.numeric(p.col) is .Some(i) {
+            if a.vals[r * modelcmp.cols.COLS.len() + i] is .Some(v) { b.put_right(x, y, modelcmp.cols.shown(i, v, a.listed[r], a.col_bench(p.col)), p.w, value_style(a, look, r, i, v)) } else { let _ = b.put(x + p.w - 1, y, "-", 1, look.tint(MUTED)) }
+        } else if p.col == modelcmp.cols.VIA { via_cell(mut b, a, look, r, x, y, p.w) } else {
+            // The note being written, scrolled sideways in its cell to keep the text cursor in view.
+            // A cell cut narrower leaves it to the status bar.
+            if note_in_table(a, m.key) && p.w >= NOTE_MIN {
+                let s = in_view(0, a.input.text, a.input.cur, p.w)
+                note = s.text.clone()
+                typing = .Some(Written { at: modelcmp.app.Rect { x, y, w: p.w, h: 1 }, cursor: At { x: x + s.at, y } })
+            }
+            let _ = b.put(x, y, note, p.w, look.text().with(ITALIC))
+        }
+    }
+    for x in l.seps { let _ = b.put(area.x + x, y, "│", 1, look.tint(MUTED)) }
+    if !a.query.is_empty() { light(mut b, a, area, l, look, r, y, note) }
+    typing
+}
+
+/// Via of the model `r`: its harnesses, and the download `x` offers.
+fn via_cell(mut b: Buf, a: modelcmp.app.App, look: Look, r: u64, start: u64, y: u64, w: u64) {
+    let m = a.v.data.models[r]
+    let end = start + w
+    let x = start
+    let get = a.download(r)
+    if look.reach {
+        // The harness it runs on (`H`) a chip in its colour, so a model with one shows it.
+        let runs = modelcmp.launch.runs_on(a.v.store, m, a.v.cached)
+        for j in 0..m.via.len() {
+            if j > 0 { x += 1 }
+            let h = m.via[j]
+            let c = via_color(a, h)
+            x = b.put(x, y, modelcmp.view.short(h), end.saturating_sub(x), if runs == h { chip(if look.dim { MUTED } else { c }) } else { look.soft(c) })
+        }
+    } else if get.is_none() { let _ = b.put(x, y, modelcmp.view.OUT_OF_REACH, w, look.tint(MUTED).with(ITALIC)) }
+    // The download `x` offers, after the harnesses or alone: grey when it is too big for
+    // your machine's memory, and in the text's colour when it fits, on a muted row too.
+    if get is .Some(g) {
+        if x > start { x += 1 }
+        let fits = a.fits_here(r)
+        let _ = b.put(x, y, g, end.saturating_sub(x), if fits == .Some(false) { look.tint(MUTED) } else if fits == .Some(true) && !look.excluded { look.base } else { look.text() })
+    }
+}
+
+/// What the search matched in a row, underlined in bold; Notes may be scrolled off. On a solid
+/// fill the yellow is behind the hit, as yellow text would not read there. Via is drawn as its
+/// harnesses' short names, so one a hit touches, in either of its names (`view.via_text`), is lit
+/// whole; out of reach, it is not.
+// ponytail: a char is taken as one cell; wide chars would shift the underline.
+fn light(mut b: Buf, a: modelcmp.app.App, area: modelcmp.app.Rect, l: Layout, look: Look, r: u64, y: u64, note: str) {
+    let m = a.v.data.models[r]
+    let .Some(hits) = modelcmp.search.hits(a.query, [m.name.clone(), m.developer.clone(), modelcmp.view.via_text(m), note.clone()], a.typos) else { return }
+    let style = (if look.solid { look.base.bg_of(MATCH) } else { look.tint(MATCH) }).with(BOLD | UNDERLINE)
+    let cols: [u64; 4] = [0, 1, modelcmp.cols.VIA, modelcmp.cols.NOTES]
+    for h in hits {
+        let .Some(p) = l.place(cols[h.at]) else { continue }
+        if h.at == 2 {
+            if !look.reach { continue }
+            let from: u64 = 0
+            let at: u64 = 0
+            for v in m.via {
+                let to = from + modelcmp.view.via_names(v).len()
+                let n = modelcmp.view.short(v).len()
+                if h.span.from < to && h.span.to > from { b.light_at(area, p, at, at + n, y, style) }
+                from = to + 2
+                at += n + 1
+            }
+        } else { b.light_at(area, p, h.span.from, h.span.to, y, style) }
+    }
+}
+
+fn Buf.light_at(mut b: Buf, area: modelcmp.app.Rect, p: Place, from: u64, to: u64, y: u64, style: Style) {
+    let w = std.num.min(p.w, area.w.saturating_sub(p.x))
+    let lo = std.num.min(from, w)
+    b.restyle(modelcmp.app.Rect { x: area.x + p.x + lo, y, w: std.num.min(to, w).saturating_sub(lo), h: 1 }, style)
+}
+
+/// A harness's colour, grey when it is left out in the Via dropdown: the model shows for
+/// its others. The table, `x`, the details and compare all say it so.
+fn via_color(a: modelcmp.app.App, h: str) -> u32 { if a.v.store.via_not.contains(h) { MUTED } else { dev_color(h) } }
+
+// ---------- a header's dropdown ----------
+
+/// Screen column where the dropdown of `col` opens: under its header, or Dev's when scrolled off.
+fn menu_x(area: modelcmp.app.Rect, l: Layout, col: u64) -> u64 { area.x + (if l.place(col) is .Some(p) { p.x } else { l.name_x + l.name_w + GAP }) }
+
+/// What Via calls the harness `label` of its dropdown, when not by its name: said after it there.
+fn menu_tag(col: u64, label: str) -> str {
+    let t = modelcmp.view.short(label)
+    if col == modelcmp.cols.VIA && t != label { t } else { "" }
+}
+
+/// Whether the entries of `col`'s dropdown can be left out: they have the ✗ box after the ✓ one.
+fn leaves_out(col: u64) -> bool { col == 1 || col == modelcmp.cols.PRICE || col == modelcmp.cols.VIA }
+
+/// The dropdown's box and its entries' width.
+@derive(Copy)
+struct MenuBox { at: modelcmp.app.Rect, label_w: u64, n_w: u64 }
+
+/// None when fewer than one entry would fit.
+fn menu_box(area: modelcmp.app.Rect, x: u64, a: modelcmp.app.App) -> Option<MenuBox> {
+    let col = a.input.col
+    let label_w: u64 = 0
+    let n_w: u64 = 0
+    for i in a.input.items {
+        let t = menu_tag(col, i.label)
+        label_w = std.num.max(label_w, std.text.char_count(i.label) + (if t.is_empty() { 0 } else { t.len() + 1 }))
+        n_w = std.num.max(n_w, "${i.n}".len())
+    }
+    let n = a.input.items.len()
+    // A table too short for one entry has the box higher, over the header and the tabs.
+    let room = area.h.saturating_sub(1)
+    let h = std.num.min(n + 2, std.num.max(room, 3))
+    let y = (area.y + 1).saturating_sub(h.saturating_sub(room))
+    // Room for where you are, when the entries may not all fit.
+    let foot = if n + 2 > room { position(n, 0, n).len() + 2 } else { 0 }
+    let ex: u64 = if leaves_out(col) { 2 } else { 0 }
+    let w = std.num.min(std.num.max(label_w + n_w + 8 + ex, foot), area.w)
+    if h < 3 || y + h > area.y + area.h { return .None }
+    // A box cut to the table's width cuts its labels, the counts staying.
+    label_w = std.num.min(label_w, w.saturating_sub(n_w + 8 + ex))
+    .Some(MenuBox { at: modelcmp.app.Rect { x: std.num.max(std.num.min(x.saturating_sub(2), area.x + area.w - w), area.x), y, w, h }, label_w, n_w })
+}
+
+/// The list under a header opened with `d`, each entry with how many models it would show,
+/// scrolled so the selection stays in view. Every entry is listed, what the search found
+/// underlined. Picked entries show `✓`, the rest the mark a table row has when off, grey
+/// (`faint`) or a shape of its own. Where one can be left out its `✗` follows, as on a table
+/// row: red for the ones left out.
+fn dropdown(mut b: Buf, area: modelcmp.app.Rect, x: u64, mut a: modelcmp.app.App, faint: bool) {
+    let .Some(m) = menu_box(area, x, a) else { return }
+    let r = m.at
+    let len = a.input.items.len()
+    let shown = r.h.saturating_sub(2)
+    let top = std.num.min(list_top(a.input.list.top, a.input.list.sel, shown), len.saturating_sub(shown))
+    a.input.list.top = top
+    let col = a.input.col
+    let not = a.left_out(col)
+    // Where you are, as every box says it. Short as the box keeps its width while typing.
+    b.box(area, r, "", if a.input.no_match() { " no match " } else if len > shown { position(top, shown, len) } else { "" })
+    for i in top..std.num.min(top + shown, len) {
+        let y = r.y + 1 + i - top
+        let label = a.input.items[i].label
+        // Entries keep the colour they have in the table, under the cursor like there.
+        let color = if i == 0 { RESET } else if col == modelcmp.cols.PRICE { LEVEL[i - 1] } else if col == 1 || col == modelcmp.cols.VIA { dev_color(label) } else { RESET }
+        // The cursor runs through the box's border, as in the table.
+        if i == a.input.list.sel || a.input.list.in_range(i) { b.cursor_ends(r.x, r.x + r.w - 1, y) }
+        // Checkboxes as on the table's marks, in the mark's own colour there too, so a picked
+        // entry does not read as an empty box in the entry's colour; "all" is ticked while
+        // nothing is picked, as it is then what applies.
+        let to = if a.menu_ticked(i) { b.put(r.x + 2, y, "✓ ", 2, fg(MARK).with(BOLD)) } else { b.put(r.x + 2, y, if faint { "✓ " } else { "☐ " }, 2, fg(MUTED)) }
+        if leaves_out(col) {
+            if not.contains(label) { let _ = b.put(to, y, "✗", 1, fg(BAD).with(BOLD)) } else if i > 0 { let _ = b.put(to, y, if faint { "✗" } else { "·" }, 1, fg(MUTED)) }
+            to += 2
+        }
+        let after = b.put(to, y, "${modelcmp.view.left(modelcmp.view.truncate(label, m.label_w), m.label_w)}  ", m.label_w + 2, fg(color))
+        let t = menu_tag(col, label)
+        if !t.is_empty() && label.len() + 1 + t.len() <= m.label_w { let _ = b.put(to + label.len() + 1, y, t, t.len(), fg(MUTED)) }
+        // "all" is never a match.
+        if i > 0 { for h in modelcmp.search.found(label, a.input.list.query) { b.restyle(modelcmp.app.Rect { x: to + std.num.min(h.from, m.label_w), y, w: std.num.min(h.to, m.label_w).saturating_sub(std.num.min(h.from, m.label_w)), h: 1 }, hit_style(fg(color))) } }
+        let _ = b.put(after, y, modelcmp.view.right("${a.input.items[i].n}", m.n_w), m.n_w, fg(MUTED))
+    }
+    b.vbar(r.x + r.w - 1, r.y + 1, Scrolled { top, shown, n: len }, .Some(a.input.list.sel))
+}

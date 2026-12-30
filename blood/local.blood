@@ -1,0 +1,200 @@
+/// The models this machine can run: its memory, and the copies Hugging Face has to download.
+namespace modelcmp.local
+
+/// How long Hugging Face has to say which repo to download, and its size: it answers in a
+/// fraction of a second, and `x` and `get` wait on it.
+const HF_WAIT: u64 = 10
+
+/// The command by which `runner` downloads the GGUF `repo` from Hugging Face and runs it.
+pub fn get_cmd(runner: str, repo: str, here: modelcmp.harness.Machine) -> Vec<str> {
+    if runner != modelcmp.model.LLAMA { return [modelcmp.model.OLLAMA.clone(), "run", "hf.co/$repo"] }
+    // Not installed yet, it is `llama-cli` that the install brings.
+    let cmd = if here.llama.is_empty() { [modelcmp.model.LLAMA.clone()] } else { here.llama.clone() }
+    cmd.push("-hf")
+    cmd.push(repo.clone())
+    cmd
+}
+
+/// The GGUF repo to download for the model `key`, whose weights are in the Hugging Face repo
+/// `base`: `base` when it is one, else the most downloaded one quantized from it whose name is
+/// the model's (`harness.local_tags`), else is `base`'s (`gguf_named`). None when Hugging Face has
+/// no such copy, an error when it did not answer.
+pub fn gguf_repo(base: str, key: str) -> Result<Option<str>, str> needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    if modelcmp.names.lower_ascii(base).ends_with("-gguf") { return .Ok(.Some(base.clone())) }
+    let url = "https://huggingface.co/api/models?filter=gguf&filter=base_model:quantized:$base&sort=downloads&direction=-1&limit=20"
+    match modelcmp.fetch.within(url, HF_WAIT) {
+        .Ok(list) => .Ok(gguf_named(list, base, key)),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+/// The repo to download out of Hugging Face's `[{"id": "owner/name"}]`: the first whose name is
+/// the model `key`'s, else the first named as the repo `base` it is quantized from, as
+/// `bartowski/Meta-Llama-3.1-8B-Instruct-GGUF` for the model `llama318b`. Its name is then
+/// `base`'s and no more, but for what of `base`'s owner some put before it
+/// (`deepseek-ai_DeepSeek-R1-0528-GGUF`): a name with more to it (`-abliterated`) is another
+/// model's, as a fine-tune's copy is listed among them at times.
+fn gguf_named(list: [u8], base: str, key: str) -> Option<str> {
+    let v = std.json.Value.parse_bytes(list) ?? .Null
+    if !v.is_array() { return .None }
+    let ids: Vec<str> = []
+    for i in 0..v.len() {
+        let .Some(r) = v.at_view(i) else { return .None }
+        let .Some(id) = r.get_view("id") else { return .None }
+        let .Some(s) = id.as_str() else { return .None }
+        ids.push(s)
+    }
+    let keys: std.Set<str> = std.Set.new()
+    keys.insert(key.clone())
+    for id in ids { if modelcmp.harness.local_tags(["llama-cli/$id"], keys, std.Map.new()).contains(key) { return .Some(id.clone()) } }
+    let low = modelcmp.names.lower_ascii(base)
+    let owner = if low.contains("/") { modelcmp.text.before_first(low, "/") } else { "" }
+    let named = if low.contains("/") { modelcmp.text.after_first(low, "/") } else { low }
+    for id in ids {
+        let name = modelcmp.text.after_last(modelcmp.names.lower_ascii(id), "/")
+        while name.ends_with("-gguf") { name = name[..name.len() - 5].clone() }
+        if !name.ends_with(named) { continue }
+        let before = name[..name.len() - named.len()].clone()
+        while before.ends_with("-") || before.ends_with("_") || before.ends_with(".") { before = before[..before.len() - 1].clone() }
+        if owner.starts_with(before) { return .Some(id.clone()) }
+    }
+    .None
+}
+
+/// The bytes the GGUF `repo` takes to download: the file Hugging Face gives llama.cpp for it
+/// (`gguf_file`) and its vision projector, every part of a split one as its files list them.
+/// None when it lists no `.gguf` one, so there is nothing to download.
+pub fn gguf_size(repo: str) -> Result<Option<u64>, str> needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let manifest = "https://huggingface.co/v2/$repo/manifests/latest"
+    let chosen: Option<Chosen> = .None
+    // Asked as llama.cpp is, or the answer is ollama's, which has no file named. A repo with
+    // none, refused, has `gguf_bytes` guess the file from the list. No answer is an error: a
+    // guess is the wrong file at times, and a size is kept for good.
+    match try modelcmp.fetch.request(manifest, "llama-cpp", HF_WAIT) {
+        .Ok(m) => chosen = gguf_file(m),
+        .Err(e) => if e.passing() { return .Err("$manifest: ${e.why}") },
+    }
+    if chosen is .Some(c) { if modelcmp.names.split_stem(modelcmp.names.lower_ascii(c.file)).is_none() { return .Ok(.Some(c.size + c.projector)) } }
+    match modelcmp.fetch.within("https://huggingface.co/api/models/$repo/tree/main?recursive=true", HF_WAIT) {
+        .Ok(tree) => {
+            let file = if chosen is .Some(c) { c.file.clone() } else { "" }
+            let more = if chosen is .Some(c) { c.projector } else { 0 }
+            let .Some(b) = gguf_bytes(tree, file) else { return .Ok(.None) }
+            .Ok(.Some(b + more))
+        }
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+/// `gguf_size` of the GGUF repo `gguf_repo` finds for the model `key`, whose weights are in the
+/// Hugging Face repo `base`: None when Hugging Face has no such copy.
+pub fn download_size(base: str, key: str) -> Result<Option<u64>, str> needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    match gguf_repo(base, key) {
+        .Ok(found) => {
+            let .Some(repo) = found else { return .Ok(.None) }
+            gguf_size(repo)
+        }
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+/// The file Hugging Face's manifest for llama.cpp names, its size and its projector's (0 for
+/// none).
+struct Chosen { file: str, size: u64, projector: u64 }
+
+fn number(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_u64()
+}
+
+/// Out of `{"ggufFile": {"rfilename": "x.gguf", "size": 1}, "mmprojFile": {...}}`.
+fn gguf_file(manifest: [u8]) -> Option<Chosen> {
+    let v = std.json.Value.parse_bytes(manifest) ?? .Null
+    let .Some(f) = v.get_view("ggufFile") else { return .None }
+    let .Some(name) = f.get_view("rfilename") else { return .None }
+    let .Some(file) = name.as_str() else { return .None }
+    let .Some(size) = number(f, "size") else { return .None }
+    let projector: u64 = 0
+    if v.get_view("mmprojFile") is .Some(p) { projector = number(p, "size") ?? 0 }
+    .Some(Chosen { file, size, projector })
+}
+
+struct File { path: str, size: u64 }
+
+/// The size of the weights ollama and llama.cpp take from a repo named with no quantization,
+/// out of Hugging Face's `[{"path": "x-Q4_K_M.gguf", "size": 1}]`: the `file` named, else the
+/// first Q4_K_M one, else the first `.gguf`, with every part of it when it is split
+/// (`x-Q4_K_M-00001-of-00002.gguf`).
+fn gguf_bytes(tree: [u8], file: str) -> Option<u64> {
+    let v = std.json.Value.parse_bytes(tree) ?? .Null
+    if !v.is_array() { return .None }
+    let weights: Vec<File> = []
+    let named: Option<u64> = .None
+    let usual: Option<u64> = .None
+    for i in 0..v.len() {
+        let .Some(f) = v.at_view(i) else { return .None }
+        let .Some(p) = f.get_view("path") else { return .None }
+        let .Some(path) = p.as_str() else { return .None }
+        let low = modelcmp.names.lower_ascii(path)
+        if !low.ends_with(".gguf") || low.contains("mmproj") { continue }
+        if named.is_none() && path == file { named = .Some(weights.len()) }
+        if usual.is_none() && low.contains("q4_k_m") { usual = .Some(weights.len()) }
+        weights.push(File { path: low, size: number(f, "size") ?? 0 })
+    }
+    if weights.is_empty() { return .None }
+    let first = weights[named ?? usual ?? 0]
+    let .Some(stem) = modelcmp.names.split_stem(first.path) else { return .Some(first.size) }
+    let all: u64 = 0
+    for w in weights { if modelcmp.names.split_stem(w.path) == .Some(stem.clone()) { all += w.size } }
+    .Some(all)
+}
+
+/// The model `key` is downloaded from `repo`: kept, so that the copy is that model here.
+pub fn keep_repo(key: str, repo: str) needs { std.sys.Fs, std.sys.Env } {
+    let p = modelcmp.files.cached("repos.json")
+    // Held from the read to the write, so two downloads started at once both stay.
+    match try modelcmp.files.lock(p) {
+        .Ok(fd) => {
+            let all = modelcmp.refresh.repos()
+            all.insert(key.clone(), modelcmp.names.lower_ascii(repo))
+            modelcmp.files.keep("repos.json", std.json.encode(all))
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .Err(_) => {}
+    }
+}
+
+/// The memory a model runs in on this machine, in bytes: the NVIDIA GPUs' together
+/// (`nvidia-smi`), else the RAM, which on a Mac the GPU shares. Kept for a week, as
+/// `nvidia-smi` takes half a second.
+// ponytail: other GPUs (AMD, Intel) count as RAM, and a model split between GPU and RAM runs
+// slower than one that fits: `modelcmp memory` sets it by hand.
+pub fn memory() -> Option<u64> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let kept = modelcmp.files.kept("memory.json")
+    let now = modelcmp.files.now()
+    if number(kept, "bytes") is .Some(b) && number(kept, "at") is .Some(at) { if now.saturating_sub(at) < 604800 { return .Some(b) } }
+    if std.os.target() is .MacOs {
+        let ram = std.num.parse_u64((modelcmp.probe.run(["sysctl", "-n", "hw.memsize"], 5) ?? "").trim()) ?? 0
+        return found(ram, true, now)
+    }
+    // A wedged GPU driver can hang `nvidia-smi`, which the TUI's first frame waits on, so it is
+    // given up on and the RAM counted, not kept: a driver slow to start after a boot answers the
+    // next time.
+    let asked = std.sys.Clock.now()
+    let gpus: u64 = 0
+    for l in (modelcmp.probe.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"], 5) ?? "").lines() { gpus += std.num.parse_u64(l.trim()) ?? 0 }
+    if gpus > 0 { return found(gpus * 1048576, true, now) }
+    let ram: u64 = 0
+    for l in (std.sys.Fs.read_text("/proc/meminfo") ?? "").lines() {
+        if !l.starts_with("MemTotal:") { continue }
+        ram = std.num.parse_u64(std.text.split_whitespace(l)[1]) ?? 0
+        break
+    }
+    found(ram * 1024, std.sys.Clock.now() - asked < 5000000000, now)
+}
+
+fn found(bytes: u64, sure: bool, now: u64) -> Option<u64> needs { std.sys.Fs, std.sys.Env } {
+    if bytes == 0 { return .None }
+    if sure { modelcmp.files.keep("memory.json", "{\"bytes\":$bytes,\"at\":$now}") }
+    .Some(bytes)
+}

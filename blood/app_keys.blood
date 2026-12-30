@@ -1,0 +1,991 @@
+/// What each key does in the TUI.
+namespace modelcmp.app
+
+pub fn plain(code: Code) -> Key { Key { code } }
+
+// ---------- the keys you set ----------
+
+/// The key the action with the default key `d` is on.
+pub fn App.key_for(a: App, d: u32) -> u32 { if a.v.store.keys.get_cloned(d.to_u8()) is .Some(k) { k.to_u32() } else { d } }
+
+/// The same, to say it.
+pub fn App.key_of(a: App, d: u32) -> str { std.text.from_scalar(a.key_for(d)) }
+
+/// The default key of the action on `c`: none when its own went to another key.
+fn App.unbound(a: App, c: u32) -> Option<u32> {
+    if c > 127 { return .Some(c) }
+    let k = c.to_u8()
+    let from: Option<u32> = .None
+    a.v.store.keys.for_each({ d, to => if to == k && from.is_none() { from = .Some(d.to_u32()) } })
+    if from.is_some() { from } else if a.v.store.keys.contains(k) { .None } else { .Some(c) }
+}
+
+/// The keys of a row of `HELP` as you have them.
+pub fn App.help_keys(a: App, keys: str) -> str {
+    if modelcmp.keys.bindable(keys) is .Some(d) { a.key_of(d.to_u32()) } else { modelcmp.keys.bound_keys(keys, a.v.store.keys) }
+}
+
+/// The width of the column of keys in `?`.
+pub fn App.help_key_w(a: App) -> u64 {
+    let w: u64 = 0
+    for r in modelcmp.keys.HELP { w = std.num.max(w, std.text.char_count(a.help_keys(r.keys))) }
+    w
+}
+
+/// What follows what a key does in `?`: that it waits for its new key, or its default.
+pub fn App.help_after(a: App, keys: str) -> str {
+    let .Some(k) = modelcmp.keys.bindable(keys) else { return "" }
+    let d = k.to_u32()
+    if a.input.mode == .Bind && a.input.bind == d { return if a.input.wrong { "  press a letter or a symbol, esc cancels" } else { "  press its new key" } }
+    if a.key_for(d) != d { " (default ${std.text.from_scalar(d)})" } else { "" }
+}
+
+/// Row `i` of `HELP` as `?` draws it, its keys in a column `w` wide, which a search is in.
+pub fn App.help_text(a: App, i: u64, w: u64) -> str {
+    let r = modelcmp.keys.HELP[i]
+    let waits = a.input.mode == .Bind && modelcmp.keys.bindable(r.keys) is .Some(d) && d.to_u32() == a.input.bind
+    let out = "${modelcmp.view.left(if waits { "…" } else { a.help_keys(r.keys) }, w)}  "
+    let parts = r.does.split("`")
+    for k in 0..parts.len() { out.push(if k % 2 == 0 { parts[k].clone() } else { modelcmp.keys.bound_keys(parts[k], a.v.store.keys) }) }
+    out.push(a.help_after(r.keys))
+    out
+}
+
+/// Enter on the row of `?` under the cursor: a key waits for its new one, and one that keeps
+/// its key says so.
+fn App.help_enter(mut a: App) {
+    let keys = modelcmp.keys.HELP[std.num.min(a.help_sel, modelcmp.keys.HELP.len() - 1)].keys.clone()
+    if modelcmp.keys.bindable(keys) is .Some(d) {
+        a.input = Input { mode: .Bind, bind: d.to_u32() }
+        return
+    }
+    if std.text.char_count(keys) == 1 { return a.refuse("$keys is a symbol the table shows, not a key") }
+    for w in keys.split(" ") {
+        if modelcmp.keys.bindable(w.replace(":", "")).is_some() { return a.refuse("to change $keys, change each key on its own row") }
+    }
+    a.refuse("$keys cannot be changed, only a letter or symbol key can")
+}
+
+/// Key `k` pressed for the action with the default key `d`: the action takes it, and the
+/// one that was on it takes the key `d`'s had, as in a game's menu.
+fn App.bind(mut a: App, d: u32, k: Key) -> Option<Effect> {
+    if k.code == .Esc {
+        a.input = Input {}
+        return .None
+    }
+    let c: u32 = 0
+    if k.code is .Char(x) { if !k.ctrl && !k.alt && x < 128 { if modelcmp.keys.bindable_byte(x.to_u8()) { c = x } } }
+    if c == 0 {
+        a.input.wrong = true
+        return .None
+    }
+    a.input = Input {}
+    let old = a.key_for(d)
+    let other: u32 = 0
+    for o in modelcmp.keys.actions() { if other == 0 && o.to_u32() != d && a.key_for(o.to_u32()) == c { other = o.to_u32() } }
+    if other != 0 { a.set_key(other, old) }
+    a.set_key(d, c)
+    let said = "${std.text.from_scalar(c)}: ${modelcmp.keys.action(d.to_u8())}"
+    if other != 0 { said.push(", and ${std.text.from_scalar(old)}: ${modelcmp.keys.action(other.to_u8())}") }
+    a.status = said
+    .Some(.Save)
+}
+
+fn App.set_key(mut a: App, d: u32, k: u32) {
+    if d == k { let _ = a.v.store.keys.remove(d.to_u8()) } else { a.v.store.keys.insert(d.to_u8(), k.to_u8()) }
+}
+
+/// Whether `K` lists the status bar's keys: where nothing is typed or asked, as a question
+/// takes any key for its answer, and not in that list itself.
+pub fn App.lists_keys(a: App) -> bool { a.input.mode == .None || (a.input.idle_list() && !a.listing_keys()) }
+
+/// Whether `K`'s list is open.
+pub fn App.listing_keys(a: App) -> bool { a.input.mode == .Choose && a.input.kind == .Keys }
+
+/// Open `K`'s list of the status bar's keys, each as the bar has it and the key it presses, in
+/// place of what is open, which picking one or esc goes back to.
+pub fn App.list_keys(mut a: App, move items: Vec<Item>) {
+    a.keys_from = std.mem.replace(mut a.input, choose("all keys", .Keys, move items, 0))
+}
+
+// ---------- panels over panels ----------
+
+/// Swaps what is open with what help, or the issues when they are open, were opened over: to
+/// draw it behind them, and again to go back. False when nothing is under.
+pub fn App.swap_under(mut a: App, issues: bool) -> bool {
+    let u = (if issues { a.issues_back.clone() } else { a.help_back.clone() }) ?? return false
+    let now = Under { panel: a.panel, scroll: a.scroll, query: a.overlay_query.clone(), hit: a.hit }
+    a.panel = u.panel
+    a.scroll = u.scroll
+    a.overlay_query = u.query.clone()
+    a.hit = u.hit
+    if issues { a.issues_back = .Some(now) } else { a.help_back = .Some(now) }
+    true
+}
+
+/// Close help or the issues for what they were opened over, at its scroll and search.
+fn App.close_help(mut a: App) {
+    let issues = a.panel == .Issues
+    let u = (if issues { a.issues_back.clone() } else { a.help_back.clone() }) ?? Under {}
+    if issues { a.issues_back = .None } else { a.help_back = .None }
+    a.panel = u.panel
+    a.scroll = u.scroll
+    a.overlay_query = u.query.clone()
+    a.hit = u.hit
+}
+
+fn App.open_over(mut a: App, p: Panel) {
+    let u = Under { panel: a.panel, scroll: a.scroll, query: a.overlay_query.clone(), hit: a.hit }
+    if p == .Help { a.help_back = .Some(u) } else { a.issues_back = .Some(u) }
+    a.panel = p
+    a.overlay_query = ""
+    a.scroll = 0
+}
+
+/// Swaps the question open with the app as it was when it was asked: `q`'s with what it keeps to
+/// go back to, the others with no input. Done again, it is back.
+pub fn App.swap_asked(mut a: App) {
+    let was = std.mem.replace(mut a.input, Input {})
+    a.input = std.mem.replace(mut a.asked_from, was)
+}
+
+/// Ask whether to quit, keeping what was open to go back to.
+fn App.ask_quit(mut a: App) { a.asked_from = std.mem.replace(mut a.input, Input { mode: .Quit }) }
+
+/// Whether `/` searches the open panel instead of filtering the table's models.
+pub fn App.overlay_search(a: App) -> bool { a.panel != .Table }
+
+/// The theme under the cursor of the open `t` list, which the screen previews.
+pub fn App.theme_preview(a: App) -> Option<str> {
+    // Under `K`'s list, the theme list it is open over.
+    if a.listing_keys() { theme_on(a.keys_from) } else { theme_on(a.input) }
+}
+
+fn theme_on(i: Input) -> Option<str> {
+    if i.mode != .Choose || i.list.sel >= i.items.len() { return .None }
+    if i.items[i.list.sel].effect is .Theme(t) { .Some(t.clone()) } else { .None }
+}
+
+// ---------- the tabs ----------
+
+/// `tab`: the next tab with something to show, past the last back to the first.
+fn App.step_tab(mut a: App, back: bool) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    let len = TABS.len()
+    let cur: u64 = 0
+    for i in 0..len { if a.tab_on(i) { cur = i } }
+    let by: u64 = if back { len - 1 } else { 1 }
+    let from = a.panel == .Recommend
+    for k in 1..len {
+        let i = (cur + k * by) % len
+        if a.tab_has(i) && !(from && i < FAV) {
+            a.input = Input {}
+            return a.set_tab(i)
+        }
+    }
+    .None
+}
+
+/// Show tab `i` alone, leaving a panel or the details for the table; one with nothing to
+/// show says so, as its key does.
+fn App.set_tab(mut a: App, i: u64) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    if a.tab_on(i) && i >= RECOMMEND { return .None }
+    // With access to none mine has nothing, and all shows every model already.
+    if i < MARKED && a.no_access() && (i == MINE || a.only.is_none()) {
+        a.refuse(modelcmp.view.NO_ACCESS)
+        return .None
+    }
+    // Mine, all and ✓ selected are recommend's `from` line too, so there they pick it and
+    // the panel stays open.
+    if a.panel == .Recommend && i < FAV { return a.pick_among(i) }
+    let panel = a.panel
+    a.panel = .Table
+    let key: Code = .Char(TABS[i].key)
+    // A panel's key opens it from the table; compare with fewer than 2 selected says how to
+    // select them, as `C` does.
+    if i >= RECOMMEND {
+        if panel == .Table { return a.table_key(key, 1) }
+        // From a panel the highlight is set aside: it is not what gets compared there, as
+        // `C` from the panel leaves the selected models alone.
+        let visual = a.visual
+        let picked = a.picked.clone()
+        a.deselect()
+        let effect = a.table_key(key, 1)
+        a.visual = visual
+        a.picked = picked
+        return effect
+    }
+    // An empty one's key says why as it does in the table, and the panel stays open.
+    if !a.tab_has(i) {
+        let effect = a.table_key(key, 1)
+        a.panel = panel
+        return effect
+    }
+    // Only a real move between mine and all can show that the other has the same models.
+    let moved = i < MARKED && a.only.is_none() && a.all != (i == ALL)
+    let was = a.rows.clone()
+    // With access to none `a` stays off, as its key leaves it: all is every model already.
+    if i < MARKED { a.all = i == ALL && !a.no_access() }
+    a.only = if i >= MARKED { .Some(i) } else { .None }
+    a.rebuild()
+    // A harness picked in Via keeps its models alone, all of them yours: say why nothing moved.
+    if moved && was == a.rows && !a.v.store.via_pick.is_empty() {
+        a.status = "mine and all show the same models while Via picks ${std.text.join(a.v.store.via_pick, ", ")}, c clears it"
+    }
+    .None
+}
+
+/// Recommend's `from` line on tab `i`, its cursor going along when it is on that line.
+fn App.pick_among(mut a: App, i: u64) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    if a.tab_has(i) && a.among is .Some(x) { if x < FAV { a.among = .Some(i) } }
+    a.panel = .Table
+    let effect = a.set_tab(i)
+    a.panel = .Recommend
+    effect
+}
+
+/// The `from` line's cursor `n` tabs along, round its ends, past the ones with nothing to show.
+fn App.among_by(mut a: App, from: u64, n: i64) {
+    let i = from
+    for _ in 0..n.abs().to_u64() {
+        loop {
+            i = step(i, if n < 0 { -1 } else { 1 }, FAV)
+            if a.tab_has(i) { break }
+        }
+    }
+    a.among = .Some(i)
+}
+
+// ---------- moves ----------
+
+/// `]` `[` and `}` `{`: the cursor to the `n`th next row that `hit` says of, up for a negative `n`.
+fn App.jump(mut a: App, n: i64, what: str, hit: Vec<bool>) {
+    let cur = a.selected()
+    if nth_hit(cur, n, hit) is .Some(r) { return a.select(r) }
+    a.refuse("no ${if cur < hit.len() && hit[cur] { "other " } else { "" }}$what model is shown")
+}
+
+/// `wrap`: a step from an end goes round to the other, as `j k` do; the wheel and a page
+/// stop there.
+fn App.move_by(mut a: App, n: i64, wrap: bool) {
+    let go: fn(u64, i64, u64) -> u64 = if wrap { step } else { moved }
+    if a.input.is_list() {
+        a.input.list.sel = go(a.input.list.sel, n, a.input.items.len())
+        return
+    }
+    match a.panel {
+        .Table => {
+            let to = go(a.selected(), n, a.rows.len())
+            a.select(to)
+        },
+        .Help => { a.help_sel = go(a.help_sel, n, modelcmp.keys.HELP.len()) },
+        .Compare => { a.compare_sel = go(a.compare_sel, n, a.marked_shown) },
+        .Recommend => {
+            // The `from` line comes before your preferred harness, that before the first task's
+            // name, then its tiers, each a line, and so on to `+ new task` after the last.
+            let lines = 1 + modelcmp.tiers.TIERS.len()
+            let at = 2 + a.task_cur * lines + a.task_sel
+            if a.among is .Some(x) { at = if x == PREFERRED { 1 } else { 0 } }
+            let t = go(at, n, 3 + a.task_count() * lines)
+            if t == 0 { a.among = .Some(a.among_on()) }
+            else if t == 1 { a.among = .Some(PREFERRED) }
+            else {
+                a.task_to((t - 2) / lines)
+                a.task_sel = (t - 2) % lines
+            }
+        },
+        _ => { a.scroll = if n < 0 { a.scroll.saturating_sub(n.abs().to_u64()) } else { std.num.min(a.scroll + n.to_u64(), 65535) } },
+    }
+}
+
+/// `gg` `G` and a counted `gg`: to a row, a task or a line.
+fn App.go_to(mut a: App, row: u64) {
+    if a.input.is_list() {
+        a.input.list.sel = std.num.min(row, a.input.items.len().saturating_sub(1))
+        return
+    }
+    match a.panel {
+        .Table => a.select(row),
+        .Help => { a.help_sel = std.num.min(row, modelcmp.keys.HELP.len() - 1) },
+        .Compare => { a.compare_sel = std.num.min(row, a.marked_shown.saturating_sub(1)) },
+        .Recommend => a.task_to(std.num.min(row, a.task_count())),
+        _ => { a.scroll = std.num.min(row, 65535) },
+    }
+}
+
+/// The match of `len` that `n` goes to: 0 the first, else from `next`, the first past the cursor,
+/// or `prev`, the last before it.
+fn hit_at(n: i64, next: Option<u64>, prev: Option<u64>, len: u64) -> u64 {
+    round(if n == 0 { 0 } else if n > 0 { next ?? 0 } else { prev ?? len - 1 }, n, len)
+}
+
+/// `n` `N`: the cursor to the `n`th next match of the panel's search, the `n`th previous
+/// for a negative `n`, round again past either end, and 0 to the first.
+fn App.next_hit(mut a: App, n: i64) {
+    if !a.overlay_search() { return a.refuse("n and N move between matches in a panel, the table's / filter shows only matches") }
+    if a.overlay_query.is_empty() { return a.refuse("no search yet, / searches first") }
+    if a.panel != .Recommend && a.panel != .Help {
+        a.hit = if n == 0 { 0 } else { a.hit + n }
+        a.hit_jump = true
+        return
+    }
+    let q = a.overlay_query.clone()
+    // `?`'s are its rows, as drawn, which are what is underlined. Recommend's are its tasks'
+    // names and the models on their tiers' lines, in order, each a line of `lines` a task.
+    let lines = 1 + modelcmp.tiers.TIERS.len()
+    let stops: Vec<u64> = []
+    let cur: Option<u64> = .Some(a.help_sel)
+    if a.panel == .Help {
+        let w = a.help_key_w()
+        for i in 0..modelcmp.keys.HELP.len() { if modelcmp.search.has(a.help_text(i, w), q) { stops.push(i) } }
+        if stops.is_empty() { return a.refuse("no key matches $q") }
+    } else {
+        for t in 0..a.task_count() {
+            if modelcmp.search.has(a.task_named(t) ?? "", q) { stops.push(t * lines) }
+            let picks = a.tier_picks(t)
+            for b in 0..picks.len() { if modelcmp.view.of(picks[b].pick) is .Some(i) { if modelcmp.search.has(a.name_at(i), q) { stops.push(t * lines + b + 1) } } }
+        }
+        if stops.is_empty() { return a.refuse("no task or model matches $q") }
+        // On the `from` line, before the first task, `n` goes to the first and `N` the last.
+        cur = if a.among.is_none() { .Some(a.task_cur * lines + a.task_sel) } else { .None }
+    }
+    let next: Option<u64> = .None
+    let prev: Option<u64> = .None
+    if cur is .Some(c) {
+        for k in 0..stops.len() {
+            if stops[k] > c && next.is_none() { next = .Some(k) }
+            if stops[k] < c { prev = .Some(k) }
+        }
+    }
+    let at = hit_at(n, next, prev, stops.len())
+    if a.panel == .Help { a.help_sel = stops[at] } else {
+        a.task_to(stops[at] / lines)
+        a.task_sel = stops[at] % lines
+        a.rec_col = if a.task_sel == 0 { NAME_CELL } else { MODEL_CELL }
+    }
+    a.status = "match ${at + 1} of ${stops.len()}"
+}
+
+/// The table's cursor follows the model picked in compare and recommend, so after esc you are
+/// on it. A selection in progress keeps the cursor, which is its end.
+fn App.follow(mut a: App) {
+    if (a.panel != .Compare && a.panel != .Recommend) || a.selecting() { return }
+    let .Some(i) = a.current() else { return }
+    for n in 0..a.rows.len() { if a.rows[n] == i { return a.select(n) } }
+}
+
+// ---------- a key ----------
+
+/// Whether letters run as keys, and are not typed into a search, a note, a bound or an entry.
+fn App.keys_run(a: App) -> bool {
+    match a.input.mode {
+        .None | .Quit | .Upgrade | .Unfavorite | .Unexclude | .Reset | .DeleteTask => true,
+        _ => a.input.idle_list(),
+    }
+}
+
+pub fn App.key(mut a: App, pressed: Key) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    if std.mem.replace(mut a.ended, false) { return .None }
+    let k = pressed
+    // Where letters run as keys, the one pressed is the default key of the action you put on
+    // it, and one whose action you moved is no key.
+    if k.code is .Char(c) && !k.ctrl && !k.alt && a.keys_run() {
+        k.code = if a.unbound(c) is .Some(d) { .Char(d) } else { .Null }
+    }
+    let effect = a.on_key(k)
+    a.snap_fav_col()
+    a.follow()
+    effect
+}
+
+/// Text pasted in the terminal: typed into the search, note or bound being written, and
+/// nothing anywhere else, where its letters would run as keys.
+pub fn App.paste(mut a: App, pasted: str) needs { std.sys.Fs, std.sys.Env } {
+    if a.keys_run() || a.input.mode == .Bind { return a.refuse("nothing to paste into: / searches, i writes a note") }
+    // No line breaks, which would be enter.
+    let text = ""
+    for ch in pasted.chars() {
+        let c: u32 = ch
+        if c >= 32 && !(c >= 127 && c < 160) { std.text.push_scalar(mut text, c) }
+    }
+    // A search takes it in one go, so the table is filtered once and not at every letter.
+    if a.input.mode == .Search {
+        let at = a.input.cur
+        a.input.cur += text.len()
+        if a.overlay_search() {
+            let q = a.overlay_query.clone()
+            a.overlay_query = "${q[0..at]}$text${q[at..q.len()]}"
+            // As typed: a panel to its first match.
+            if !text.is_empty() { a.next_hit(0) }
+        } else {
+            let q = a.query.clone()
+            a.query = "${q[0..at]}$text${q[at..q.len()]}"
+            a.rebuild()
+        }
+        return
+    }
+    for ch in text.chars() {
+        let c: u32 = ch
+        let _ = a.input_key(plain(.Char(c)))
+    }
+}
+
+fn App.on_key(mut a: App, k: Key) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    if k.ctrl && k.code == .Char('c') { return .Some(.Quit) }
+    // A dropdown not being searched and a choice list take counts and motions too.
+    let list = a.input.idle_list()
+    if a.input.mode != .None && !list { return a.input_key(k) }
+    // Alt with a letter is no key: it would run the action the letter had before you moved it.
+    if k.alt && k.code is .Char(_) { return .None }
+    a.status = ""
+    a.failed = false
+    let count = std.mem.replace(mut a.count, 0)
+    let pending = a.g_pending
+    a.g_pending = .None
+    // Digits are a count, except a leading 0, as in vim.
+    if k.code is .Char(c) && !k.ctrl && c >= '0' && c <= '9' && (c != '0' || count > 0) {
+        a.count = std.num.min(count * 10 + (c - '0').to_u64(), 99999)
+        return .None
+    }
+    // `g` waits for a second one: `gg` goes to the top, `3gg` to row 3.
+    if k.code == .Char('g') && !k.ctrl {
+        if pending is .Some(p) { count = p } else {
+            a.g_pending = .Some(count)
+            return .None
+        }
+    }
+    let n = std.num.max(count, 1).to_i64()
+    let half = std.num.max(a.page / 2, 1).to_i64()
+    match k.code {
+        .Down | .Char('j') if !k.ctrl => a.move_by(n, true),
+        .Up | .Char('k') if !k.ctrl => a.move_by(-n, true),
+        .PageDown => a.move_by(n * half * 2, false),
+        .PageUp => a.move_by(-n * half * 2, false),
+        .Char(')') => a.move_by(n * half, false),
+        .Char('(') => a.move_by(-n * half, false),
+        .Char('d') if k.ctrl => a.move_by(n * half, false),
+        .Char('u') if k.ctrl => a.move_by(-n * half, false),
+        .Char('g') if count > 0 => a.go_to(count - 1),
+        // Recommend's top is its `from` line, as `k` from the first task; `1gg` is that task.
+        .Home | .Char('g') => { if a.panel == .Recommend && !list { a.among = .Some(a.among_on()) } else { a.go_to(0) } },
+        .End | .Char('G') => a.go_to(std.u64.MAX),
+        _ => return a.other_key(k, n, list),
+    }
+    .None
+}
+
+/// The keys that are no motion of every list and panel.
+fn App.other_key(mut a: App, k: Key, n: i64, list: bool) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    // ^e is not `e`: only the motions take ctrl.
+    if k.ctrl && k.code is .Char(_) { return .None }
+    if a.choosing_favs() && a.fav_move(k.code, n) { return .None }
+    let ticks = a.input.mode == .Menu || (a.input.mode == .Choose && (a.input.kind == .Fav || a.input.kind == .Cols || a.input.kind == .Bench))
+    match k.code {
+        .Char(c) if ticks && (c == ']' || c == '[') => {
+            a.jump_ticked(if c == ']' { n } else { -n })
+            .None
+        },
+        .Char(c) if list && (c == 'n' || c == 'N') => {
+            a.list_hit(if c == 'n' { n } else { -n })
+            .None
+        },
+        .Char('K') if a.lists_keys() => .Some(.Keys),
+        _ => if list { a.input_key(k) } else { a.table_key(k.code, n) },
+    }
+}
+
+/// The keys along a row of `f`'s grid: `0 _ $` go to the first and the last box that can be
+/// ticked, `h l` along them and round from the ends, as along recommend's line.
+fn App.fav_move(mut a: App, code: Code, n: i64) -> bool {
+    let open = a.fav_open()
+    let back = code == .Char('h') || code == .Left
+    if back || code == .Char('l') || code == .Right {
+        // The boxes ahead, round to the ones behind.
+        let left = n.abs().to_u64()
+        let at = a.input.list.col
+        for k in 1..BOXES {
+            let c = (a.input.list.col + (if back { BOXES - k } else { k })) % BOXES
+            if open[c] && left > 0 {
+                at = c
+                left -= 1
+            }
+        }
+        a.input.list.col = at
+        return true
+    }
+    if code != .Char('0') && code != .Char('_') && code != .Char('$') { return false }
+    let first: Option<u64> = .None
+    let last: Option<u64> = .None
+    for c in 0..BOXES { if open[c] {
+        if first.is_none() { first = .Some(c) }
+        last = .Some(c)
+    } }
+    if (if code == .Char('$') { last } else { first }) is .Some(c) { a.input.list.col = c }
+    true
+}
+
+// ---------- the table's and the panels' keys ----------
+
+fn acts_on_model(code: Code) -> bool {
+    match code {
+        .Char(c) => c == 'e' || c == 'f' || c == 'i' || c == 'o' || c == 'x' || c == 'y' || c == 'Y' || c == 'H',
+        _ => false,
+    }
+}
+
+/// The keys of recommend that depend on the line and the cell its cursor is on. None when it is
+/// none of them.
+fn App.recommend_key(mut a: App, code: Code, n: i64) -> Option<Option<Effect>> needs { std.sys.Fs, std.sys.Env } {
+    if code == .Char('<') {
+        a.ask_cap()
+        return .Some(.None)
+    }
+    let left = code == .Char('h') || code == .Left
+    let right = code == .Char('l') || code == .Right
+    let start = code == .Char('0') || code == .Char('_')
+    let end = code == .Char('$')
+    if a.among is .Some(i) {
+        if i == PREFERRED {
+            // On your preferred harness enter, space and `d` open its dropdown, and `h` `l` have
+            // nothing to move over.
+            if code == .Char('d') || code == .Enter { a.ask_harness() }
+            else if acts_on_model(code) { a.refuse("the cursor is on your preferred harness, not a model, j moves down to a task") }
+            else if !(left || right || start || end) { return .None }
+            return .Some(.None)
+        }
+        if code == .Enter { return .Some(a.pick_among(i)) }
+        if left { a.among_by(i, -n) }
+        else if right { a.among_by(i, n) }
+        else if start { a.among_by(FAV - 1, 1) }
+        else if end { a.among_by(0, -1) }
+        else if acts_on_model(code) { a.refuse("the cursor is on the from line, not a model, j moves down to a task") }
+        else if code == .Char('d') { a.recommend_menu() }
+        else { return .None }
+        return .Some(.None)
+    }
+    if code == .Char('d') {
+        a.recommend_menu()
+        return .Some(.None)
+    }
+    if left || right {
+        let cells = a.rec_cells()
+        // A line of one cell keeps the column for the next.
+        if cells.len() > 1 {
+            let cell = a.rec_cell()
+            let at: u64 = 0
+            for k in 0..cells.len() { if cells[k] == cell { at = k } }
+            a.rec_col = cells[step(at, if left { -n } else { n }, cells.len())]
+        }
+        return .Some(.None)
+    }
+    if start || end {
+        a.rec_col = if start { NAME_CELL } else { HARNESS_CELL }
+        return .Some(.None)
+    }
+    if code != .Enter { return .None }
+    // Enter on `+ new task` writes the name there, and then what the task is about.
+    if a.on_new_task() {
+        a.input = Input { mode: .Task }
+        return .Some(.None)
+    }
+    // Along a tier's line enter writes its cap or opens its model's dropdown or its harness's
+    // list, and on what a task of your own is about it writes that, as a click there does.
+    let cell = a.rec_cell()
+    if a.task_sel > 0 {
+        if cell == NAME_CELL { a.ask_cap() } else if cell == MODEL_CELL { a.ask_pick() } else { a.ask_tier_via() }
+    } else if cell == MODEL_CELL { a.edit_task() } else { a.use_task() }
+    .Some(.None)
+}
+
+/// Enter on a task's name in recommend: the table on its line, or for a task of your own on the
+/// model it has.
+fn App.use_task(mut a: App) {
+    let .Some(t) = a.cur_task() else {
+        if a.custom_at() is .Some(own) { a.use_own(own) }
+        return
+    }
+    a.task = .Some(t)
+    // On the frontier the priciest is the best: each row down is cheaper and scores lower.
+    a.sort_col = modelcmp.cols.PRICE
+    a.descending = true
+    a.panel = .Table
+    a.rebuild()
+    a.select(0)
+    let name = modelcmp.fit.TASKS[t].name.clone()
+    // A favorite on the line only for being one is neither best nor cheapest,
+    // though one on the frontier may cost more than the best.
+    let line = a.line(name)
+    let best: Option<modelcmp.view.Entry> = .None
+    let cheapest: Option<modelcmp.view.Entry> = .None
+    for e in line.front {
+        if line.off.contains(e.i) { continue }
+        if cheapest.is_none() { cheapest = .Some(e) }
+        if best is .Some(b) { if e.score >= b.score { best = .Some(e) } } else { best = .Some(e) }
+    }
+    if best is .Some(b) && cheapest is .Some(c) {
+        a.status = "${a.name_at(b.i)} best, ${a.name_at(c.i)} cheapest"
+        return
+    }
+    let c = a.key_of('c')
+    if a.task_bench(t) is .Some(b) { return a.refuse("no model has data for $name on $b, the benchmark picked in its column, $c clears it") }
+    // The models are there, the search, a dropdown, a bound or `S` hides them.
+    if a.filtered_too() || a.only == .Some(MARKED) { return a.refuse("no model shown has data for $name, $c clears the filters") }
+    a.refuse("no model has data for $name")
+}
+
+/// A task of your own keeps no line in the table: it goes to the cheapest model of its line,
+/// with a benchmark one it recommends, not a cheap favorite on the line only for being one.
+fn App.use_own(mut a: App, task: str) {
+    let line = a.line(task)
+    let ranked = modelcmp.view.ranking(a.v.store, task).ranks()
+    let first: Option<u64> = .None
+    for e in line.front { if first.is_none() && (!ranked || !line.off.contains(e.i)) { first = .Some(e.i) } }
+    let .Some(i) = first else {
+        // With no model to go to, recommend stays on the task, where d on a tier gives it one.
+        for s in modelcmp.store.task_slots(task) { if a.v.store.favorite.contains(s) { return a.fail_with("$task has no model you can use") } }
+        return a.fail_with("$task has no model yet, press d on a tier to choose one")
+    }
+    // A built-in task picked before would keep the table to its line, as esc undoes.
+    if a.drop_task() { a.rebuild() }
+    a.panel = .Table
+    let said = "${a.name_at(i)}, ${if a.v.store.task_bench(task).is_some() { "the cheapest pick" } else { "your model" }} for $task"
+    for n in 0..a.rows.len() {
+        if a.rows[n] == i {
+            a.deselect()
+            a.select(n)
+            return a.say(said)
+        }
+    }
+    a.fail_with("$said, is hidden by a filter, c clears the filters")
+}
+
+/// Compare's own keys: its cursor sideways, along its columns, and its sort.
+fn App.compare_key(mut a: App, code: Code, n: i64) -> bool {
+    let len = a.compare_cols(a.marked_models()).len()
+    match code {
+        .Char('h') | .Left => { a.compare_col = step(std.num.min(a.compare_col, len.saturating_sub(1)), -n, len) },
+        .Char('l') | .Right => { a.compare_col = step(std.num.min(a.compare_col, len.saturating_sub(1)), n, len) },
+        .Char('0') | .Char('_') => { a.compare_col = 0 },
+        .Char('$') => { a.compare_col = len.saturating_sub(1) },
+        .Char('s') if a.marked_shown >= 2 => a.sort_compare(),
+        .Char('C') => { a.panel = .Table },
+        _ => return false,
+    }
+    true
+}
+
+fn App.table_key(mut a: App, pressed: Code, n: i64) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    // In recommend space does what enter does where no model is under the cursor: the `from`
+    // line, a task's name, a tier with no model and `+ new task`.
+    let code = pressed
+    if code == .Char(' ') && a.panel == .Recommend && a.current().is_none() { code = .Enter }
+    // Recommend, compare and a model's details: a tab's key leaves each for the tab, theme's too,
+    // but for recommend's `from` line (`set_tab`).
+    if a.panel == .Recommend || a.panel == .Compare || a.panel == .Detail {
+        for i in 0..TABS.len() { if (i < RECOMMEND || i == THEME) && code == .Char(TABS[i].key) { return a.set_tab(i) } }
+    }
+    if a.panel == .Recommend { if a.recommend_key(code, n) is .Some(e) { return e.clone() } }
+    if a.panel == .Compare && a.compare_key(code, n) { return .None }
+    if a.panel == .Table { if a.rows_key(code, n) is .Some(e) { return e.clone() } }
+    // Keys that act on the current model, which only help hides.
+    // Compare shows none with fewer than 2 selected, and then has no current model to act on.
+    // Recommend has one on a tier with a model, not on a task's name.
+    let row = a.panel == .Table || a.panel == .Detail || (a.panel == .Recommend && a.current().is_some()) || (a.panel == .Compare && a.marked_shown >= 2)
+    if row { if a.row_key(code) is .Some(e) { return e.clone() } }
+    if a.panel == .Recommend && !row && acts_on_model(code) {
+        a.refuse(if a.on_new_task() { "no model under the cursor, enter or space adds a task" } else if a.task_sel == 0 { "no model under the cursor, j moves to a tier" } else { "this tier has no model" })
+        return .None
+    }
+    a.app_key(code, n)
+}
+
+fn App.toggle_only(mut a: App, tab: u64, has: bool, why: str) {
+    if a.only != .Some(tab) && !has { return a.refuse(why) }
+    a.only = if a.only == .Some(tab) { .None } else { .Some(tab) }
+    a.rebuild()
+}
+
+/// The keys of the table alone, but for the ones that act on the row. None when it is none.
+fn App.rows_key(mut a: App, code: Code, n: i64) -> Option<Option<Effect>> needs { std.sys.Fs, std.sys.Env } {
+    let last = a.step_col(0, -1)
+    match code {
+        .Char('h') | .Left => { a.col = a.step_col(a.col, -n) },
+        .Char('l') | .Right => { a.col = a.step_col(a.col, n) },
+        .Char('0') | .Char('_') => { a.col = 0 },
+        .Char('$') => { a.col = last },
+        .Char('w') => {
+            let starts = modelcmp.cols.group_starts(a.v.store.hide)
+            for _ in 0..n {
+                let to = if a.col == last { 0 } else { last }
+                for g in starts { if g > a.col { to = g; break } }
+                a.col = to
+            }
+        },
+        .Char('b') => {
+            let starts = modelcmp.cols.group_starts(a.v.store.hide)
+            for _ in 0..n {
+                let to = starts[starts.len() - 1]
+                for g in starts { if g < a.col { to = g } }
+                a.col = to
+            }
+        },
+        .Char('s') => {
+            if a.sort_col == a.col { a.descending = !a.descending } else {
+                // Best first: text A-Z, prices cheapest first, other numbers highest first.
+                a.sort_col = a.col
+                a.descending = if modelcmp.cols.numeric(a.col) is .Some(c) { !modelcmp.cols.COLS[c].lower_better } else { false }
+            }
+            a.sort_rows(a.rows.clone())
+        },
+        .Char(c) if c == '>' || c == '<' => {
+            if modelcmp.cols.numeric(a.col).is_some() || a.col == modelcmp.cols.VIA { a.input = Input { mode: .Bound, col: a.col, min: c == '>' } }
+            else { a.refuse("> and < work on a column of numbers, and on Via by download size") }
+        },
+        .Char('d') => { if modelcmp.cols.has_menu(a.col) { a.open_menu() } else { a.refuse("d opens a dropdown on the columns marked ▾") } },
+        .Char('S') => a.toggle_only(MARKED, a.marked_shown > 0, modelcmp.view.NO_SELECTED),
+        .Char('F') => a.toggle_only(FAV, a.fav_shown, "no favorites: f favorites the one under the cursor"),
+        .Char('E') => a.toggle_only(EXCLUDED, a.excluded_shown, "no excluded models: e excludes the one under the cursor"),
+        .Char(c) if c == ']' || c == '[' => {
+            if a.marked_shown == 0 { a.refuse(modelcmp.view.NO_SELECTED) }
+            else { a.jump(if c == ']' { n } else { -n }, "selected", a.rows.map({ i => a.v.store.marked.contains(a.v.data.models[i].key) })) }
+        },
+        .Char(c) if c == '}' || c == '{' => {
+            if a.no_access() { a.refuse(modelcmp.view.NO_ACCESS) }
+            else { a.jump(if c == '}' { n } else { -n }, "available", a.rows.map({ i => a.accessible(i) })) }
+        },
+        .Char('u') => {
+            if a.marked_shown == 0 { a.refuse(modelcmp.view.NO_SELECTED) } else {
+                // A mark of a model the data no longer has goes too, else nothing in the TUI clears it.
+                let shown = a.marked_shown
+                let gone = a.v.store.marked.len() - shown
+                a.v.store.marked.clear()
+                a.rebuild_in_place()
+                a.status = if gone == 0 { "deselected $shown" } else { "deselected $shown, and $gone no longer listed" }
+                return .Some(.Some(.Save))
+            }
+        },
+        .Char('D') => {
+            if a.v.store.favorite.is_empty() { a.refuse("no favorites: f favorites the one under the cursor") } else { a.input = Input { mode: .Unfavorite } }
+        },
+        .Char('X') => {
+            // `E`'s models, the ones a filter hides out of reach too, and keys excluded no longer listed.
+            let some = !a.v.store.excluded.is_empty()
+            for i in 0..a.v.data.models.len() { if !some && a.hidden_out(i) { some = true } }
+            if some { a.input = Input { mode: .Unexclude } } else { a.refuse("no excluded models: e excludes the one under the cursor") }
+        },
+        .Char('c') => return .Some(a.clear_filters()),
+        .Char('V') => {
+            if a.marked_shown == 0 { a.refuse(modelcmp.view.NO_SELECTED) } else {
+                // The marked rows shown, for `e` or `space` to act on them all.
+                a.visual = .None
+                a.picked.clear()
+                for k in 0..a.rows.len() { if a.v.store.marked.contains(a.v.data.models[a.rows[k]].key) { a.picked.push(k) } }
+                // A search or a dropdown hides them all.
+                if a.picked.is_empty() { a.refuse("no selected model is shown") }
+            }
+        },
+        // Not on an empty table: a range of no rows would have `C` keep none of the selected.
+        .Char('v') => { if a.selecting() { a.deselect() } else if !a.rows.is_empty() { a.visual = .Some(a.selected()) } },
+        // To the all tab, and `m` to mine, out of `S` `F` `E` too.
+        .Char('a') => return .Some(a.set_tab(ALL)),
+        .Char('m') => return .Some(a.set_tab(MINE)),
+        .Char('%') => {
+            let off = a.v.cached > 0.0
+            a.v.cached = if off { 0.0 } else { a.cache_on }
+            a.reprice()
+            a.status = if off { "Price now has no input cached, as for a one-off prompt" } else { "Price now has ${modelcmp.fmt.fixed(a.cache_on * 100.0, 0)}% of the input cached" }
+        },
+        _ => return .None,
+    }
+    .Some(.None)
+}
+
+/// The keys that act on the model under the cursor. None when it is none of them.
+fn App.row_key(mut a: App, code: Code) -> Option<Option<Effect>> {
+    let table = a.panel == .Table
+    match code {
+        .Char('e') => return .Some(a.flag(false)),
+        .Char('f') => {
+            // A task has one favorite, so f says so rather than quietly take the cursor's model.
+            let keys = a.targets()
+            if keys.len() == 1 { a.ask_fav(keys[0].clone()) }
+            else if keys.len() > 1 { a.refuse("a tier has one favorite, so f takes one model, not the ${keys.len()} highlighted") }
+            return .Some(.None)
+        },
+        .Char(' ') => {
+            if table && a.selecting() { return .Some(a.flag(true)) }
+            if a.panel == .Compare { return .None }
+            a.toggle_mark()
+            return .Some(.Some(.Save))
+        },
+        .Enter => {},
+        _ => if !acts_on_model(code) { return .None },
+    }
+    let .Some(i) = a.current() else { return .Some(.None) }
+    match code {
+        .Char('i') => {
+            let text = a.note(a.key_at(i))
+            a.input = Input { mode: .Note, key: a.key_at(i), cur: text.len(), text, back_col: a.col, back_scroll: a.hscroll }
+            // Written in its cell, which the cursor goes to.
+            if table && !a.hidden(modelcmp.cols.NOTES) { a.col = modelcmp.cols.NOTES }
+        },
+        .Char('o') => {
+            let items = a.v.data.models[i].links().map({ l => Item { label: l.site.clone(), effect: .Open(l.url.clone()) } })
+            // Worded as the CLI's `open`.
+            if items.is_empty() { a.refuse("no site has a page for ${a.name_at(i)}") }
+            else { a.input = choose("open ${a.name_at(i)} on which site?", .Open, move items, 0) }
+        },
+        .Char('x') => return .Some(a.ask_launch(i)),
+        // The id the harness `x` starts on takes, as `--id`.
+        .Char('Y') => return .Some(.Some(.Copy(a.id_of(i)))),
+        .Char('y') => return .Some(.Some(.Copy(a.name_at(i)))),
+        .Char('H') => a.ask_via(a.key_at(i), .None),
+        // Recommend's enter is its own (`recommend_key`).
+        _ => {
+            if a.panel == .Detail { return .None }
+            a.detail = a.key_at(i)
+            a.detail_back = if a.panel == .Compare { .Some(a.scroll) } else { .None }
+            a.panel = .Detail
+            a.back_query = std.mem.replace(mut a.overlay_query, "")
+            a.back_hit = a.hit
+            a.scroll = 0
+        },
+    }
+    .Some(.None)
+}
+
+/// The keys that work anywhere.
+fn App.app_key(mut a: App, code: Code, n: i64) -> Option<Effect> needs { std.sys.Fs, std.sys.Env } {
+    match code {
+        .Tab => return a.step_tab(false),
+        .BackTab => return a.step_tab(true),
+        .Char('Z') if a.panel == .Help => {
+            if a.v.store.keys.is_empty() { a.refuse("every key is its default: enter on one sets a new key for it") } else { a.input = Input { mode: .Reset } }
+        },
+        .Char('q') => a.ask_quit(),
+        .Char('U') => {
+            if !a.update().is_empty() { a.input = Input { mode: .Upgrade } }
+            else if a.v.data.latest.is_empty() { a.refuse("could not check for a newer version, r refreshes and checks again") }
+            else { a.status = "no newer version: this is modelcmp v${a.version}" }
+        },
+        .Char('O') => return .Some(.Open(REPO.clone())),
+        .Esc => a.back_out(),
+        .Char('!') => {
+            // Help opened over the issues goes back to them, and so the other way round, as each
+            // keeps one panel under it.
+            if a.panel == .Issues || (a.panel == .Help && a.issues_back.is_some()) { a.close_help() }
+            else if a.v.data.warning.is_none() { a.refuse("no issues to list") }
+            else { a.open_over(.Issues) }
+        },
+        .Char('?') => { if a.panel == .Help || (a.panel == .Issues && a.help_back.is_some()) { a.close_help() } else { a.open_over(.Help) } },
+        // Every issue listed, by its text, so a new one still shows. Again brings them back.
+        .Char('z') => {
+            let .Some(w) = a.v.data.warning.clone() else {
+                a.refuse("no issues to silence")
+                return .None
+            }
+            let loud = a.loud()
+            if loud { for i in w.split(modelcmp.refresh.SEP) { let _ = a.v.store.silenced.insert(i.clone()) } } else { a.v.store.silenced.clear() }
+            a.say(if loud { "issues silenced until a new one" } else { "issues no longer silenced" })
+            return .Some(.Save)
+        },
+        .Char('R') => {
+            a.panel = if a.panel == .Recommend { .Table } else { .Recommend }
+            // It opens on its `from` line, the models it ranks, and then on the models' column.
+            a.task_sel = 0
+            a.among = .Some(a.among_on())
+            a.rec_col = MODEL_CELL
+            a.scroll = 0
+            a.overlay_query = ""
+        },
+        .Char('T') => {
+            if a.panel == .Recommend { a.edit_task() }
+            // Elsewhere it says where it works.
+            else { a.refuse("${a.key_of('T')} edits a task you added, in recommend (${a.key_of('R')}) or the favorites grid (${a.key_of('f')})") }
+        },
+        .Char('D') if a.panel == .Recommend => {
+            if a.own_name() is .Some(t) { a.input = Input { mode: .DeleteTask, key: t.clone() } } else { a.refuse("D deletes a task you added, put the cursor on its name") }
+        },
+        // The next / previous match of a panel's search, as in vim, `3n` the third.
+        .Char('n') => a.next_hit(n),
+        .Char('N') => a.next_hit(-n),
+        .Char('C') => return a.open_compare(),
+        .Char('r') => return a.refresh(),
+        .Char('t') => {
+            let items = modelcmp.themes.names().map({ t => Item { label: t.clone(), effect: .Theme(t.clone()) } })
+            let on: str = if a.v.store.theme.is_empty() { modelcmp.themes.TERMINAL } else { a.v.store.theme.clone() }
+            let sel = index_of(items, .Theme(on))
+            a.input = choose("theme?", .Theme, move items, sel)
+        },
+        .Char('|') => a.ask_cols(),
+        .Char('B') => a.ask_benches(.None),
+        .Char('P') => a.ask_harness(),
+        .Enter if a.panel == .Help => a.help_enter(),
+        // A new search starts empty; esc brings the previous one back.
+        .Char('/') => {
+            let table = a.panel == .Table
+            let was = if table { std.mem.replace(mut a.query, "") } else { std.mem.replace(mut a.overlay_query, "") }
+            // An empty search hides no row, so taking it changes none.
+            let cleared = !was.is_empty()
+            a.input = Input { mode: .Search, was }
+            a.search_from = SearchFrom { hit: a.hit, scroll: a.scroll, among: a.among, task_cur: a.task_cur, task_sel: a.task_sel, rec_col: a.rec_col, help_sel: a.help_sel }
+            if table && cleared { a.rebuild() }
+        },
+        _ => {},
+    }
+    .None
+}
+
+/// `C`: compare the selected, or the highlighted, which are selected in their place.
+fn App.open_compare(mut a: App) -> Option<Effect> {
+    let save = a.panel == .Table && a.selecting()
+    if save {
+        let keys = a.targets()
+        // One row is nothing to compare, and would replace the selection, which is saved.
+        if keys.len() < 2 {
+            a.refuse("compare takes 2 models, 1 is highlighted")
+            return .None
+        }
+        // A selection is what gets compared.
+        a.v.store.marked = keys
+        a.deselect()
+        a.rebuild_in_place()
+    }
+    // With fewer than 2 marked, the overlay says how to mark them.
+    a.panel = .Compare
+    a.overlay_query = ""
+    a.scroll = 0
+    a.compare_sel = 0
+    a.compare_col = 0
+    a.compare_x = 0
+    if save { .Some(.Save) } else { .None }
+}
+
+/// `esc`: back out of the last thing, a panel's search, the panel, the highlight, the filter,
+/// `S` `F` `E`, then the task.
+fn App.back_out(mut a: App) {
+    if a.overlay_search() && !a.overlay_query.is_empty() { a.overlay_query = "" }
+    else if a.panel == .Detail && a.detail_back.is_some() {
+        a.panel = .Compare
+        a.scroll = a.detail_back ?? 0
+        a.overlay_query = std.mem.replace(mut a.back_query, "")
+        a.hit = a.back_hit
+        a.back_hit = 0
+    }
+    else if a.panel == .Help || a.panel == .Issues { a.close_help() }
+    else if a.panel != .Table { a.panel = .Table }
+    else if a.selecting() { a.deselect() }
+    else if !a.query.is_empty() {
+        a.query = ""
+        a.rebuild()
+    }
+    else if a.only.is_some() {
+        // Back out of S, F or E to every model.
+        a.only = .None
+        a.rebuild()
+    }
+    else if a.drop_task() {
+        // Back to recommend, where enter picked the task.
+        a.rebuild()
+        a.panel = .Recommend
+    }
+}

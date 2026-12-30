@@ -1,0 +1,18 @@
+Package {
+    name: "modelcmp"
+    version: "0.8.0"
+    // `modelcmp get` hands its terminal over to the runner (`std.sys.exec_replace`).
+    ffi: .Some { value: Ffi { symbols: ["std.sys.ProcSys"] } }
+    deps: [
+        Dep { name: "zip", source: .Blood },
+        Dep { name: "csv", source: .Blood },
+        // The TUI's screen and keys.
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] },
+        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
+    ]
+}

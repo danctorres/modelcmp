@@ -1,0 +1,336 @@
+/// The boxes of choices: a list, `f`'s grid of tasks, and what is written on an entry of them.
+namespace modelcmp.tui
+
+/// What stays of an entry of a list before the text written on it: the `+` of the one that
+/// names a new task, and the harness before its folder.
+fn edit_prefix(e: modelcmp.app.Edit) -> str { if e.dir { " ${e.dir_cmd[0]} in " } else if e.was.is_none() { " + " } else { " " } }
+
+/// A line being written, and the column of the text cursor in it.
+struct Edited { line: Line, x: u64 }
+
+/// What shows of a field, or what to write there in grey while it is empty, in `cells` cells.
+fn field(text: str, shown: str, cells: u64, empty: str, style: Style) -> Span { if text.is_empty() { styled(fit(empty, cells), fg(MUTED)) } else { styled(shown, style) } }
+
+/// An entry written in place, `prefix` before it, in `room` cells, and the column of the text
+/// cursor in it. A folder is one field. A task is two, its name in the style `name` and then what
+/// it is about. The field the cursor is in scrolls sideways to keep it in view, what is past
+/// `room` is cut, so the entry keeps its box's width, and an empty field says in grey what to
+/// write there. What it is about starts at cell `about_at` where the name leaves room for it.
+fn edit_line(e: modelcmp.app.Edit, prefix: Span, name: Style, given: u64, about_at: u64) -> Edited {
+    // A cell is kept at the end for the text cursor.
+    let lead = width(prefix.text)
+    let room = given.saturating_sub(1)
+    if e.dir {
+        let s = in_view(lead, e.text, e.cur, room)
+        return Edited { line: line([prefix.clone(), field(e.text, s.text, room.saturating_sub(lead), "a folder", Style {})]), x: lead + s.at }
+    }
+    let n = e.name()
+    let said = e.said()
+    // While what it is about is written, the name takes half the room at most, so that has some.
+    let n_room = room.saturating_sub(lead) / (if e.about { 2 } else { 1 })
+    let ns = if e.about { Shown { text: fit(n, n_room), at: 0 } } else { in_view(lead, n, e.cur, room) }
+    let n_span = field(n, ns.text, n_room, "a name", name)
+    let nw = width(n_span.text)
+    // One space between them at least.
+    let before = std.num.max(lead + nw + 1, about_at)
+    let a_room = room.saturating_sub(before)
+    let s = if e.about { in_view(before, said, e.cur, room) } else { Shown { text: fit(said, a_room), at: 0 } }
+    let x = if e.about { before + s.at } else { lead + ns.at }
+    Edited { line: line([prefix.clone(), n_span, spaces(before - lead - nw), field(said, s.text, a_room, "a description", Style {})]), x }
+}
+
+/// The cells a box of `f`'s grid takes along its row: the cursor's bars around the mark, and
+/// the gap to the next.
+const BOX_W: u64 = 6
+
+/// How wide the names of `f`'s grid are: its boxes start two cells after. In `room` cells too
+/// few for the longest name and every box, the names are cut, so the last box stays on screen.
+// ponytail: under 32 columns a name is cut to its `…` alone, and the line under the grid names
+// the box; boxes closer together if that turns out to be used.
+fn fav_name_w(items: Vec<modelcmp.app.Item>, room: u64) -> u64 {
+    let w: u64 = 0
+    for i in items { w = std.num.max(w, width(i.label)) }
+    std.num.max(std.num.min(w, room.saturating_sub(modelcmp.app.BOXES * BOX_W + 1)), 1)
+}
+
+/// The cells the widest of `lines` takes, `room` at most: what a list's lines under its entries
+/// keep to, so the box keeps its width.
+fn fav_room(lines: Vec<Line>, room: u64) -> u64 { std.num.min(widest(lines), room) }
+
+/// The model `f`'s grid is for.
+fn fav_model(a: modelcmp.app.App) -> Option<u64> {
+    for i in a.input.items { if i.effect is .Fav { key, task } { return a.at(key) } }
+    .None
+}
+
+/// What the box of `task` at `col` holds, said under the grid `w` cells wide, and the harness its
+/// favorite runs on after it, in its colour as in recommend.
+fn fav_holds(a: modelcmp.app.App, model: Option<u64>, key: str, task: str, col: u64, w: u64) -> Vec<Line> {
+    let slot = modelcmp.app.box_slot(task, col)
+    let over: Option<str> = .None
+    if model is .Some(i) { over = modelcmp.view.over_cap(a.v.store, slot, a.v.data.models[i], a.v.cached) }
+    let fav = a.v.store.favorite.get_cloned(slot)
+    let mine = fav == .Some(key.clone())
+    let said = "$slot: no favorite"
+    if fav is .Some(k) {
+        let name = if a.at(k) is .Some(i) { a.name_at(i) } else { k.clone() }
+        said = if !mine { "$slot: the favorite is $name" } else if over is .Some(why) { "$slot: unused, $why, space clears it" } else { "$slot: $name" }
+    } else if over is .Some(why) { said = "$slot: $why" }
+    // Wrapped to the grid's width, a word too long for it cut.
+    let items = said.split(" ").map({ s => line([styled(modelcmp.view.truncate(s, w.saturating_sub(2)), fg(MUTED))]) })
+    let runs = if model is .Some(i) { modelcmp.launch.runs_on(a.v.store, a.v.data.models[i], a.v.cached) } else { "" }
+    if mine && over.is_none() && !runs.is_empty() {
+        let last = items.len() - 1
+        items[last].spans.push(styled(",", fg(MUTED)))
+        items.push(line([styled("via", fg(MUTED))]))
+        items.push(line([styled(runs, fg(via_color(a, runs)))]))
+    }
+    wrapped([raw(" ")], items, raw(" "), w)
+}
+
+/// The mark of a box of the grid. `×` is its own glyph, not a grey ✓, so it reads without
+/// colours too. A favorite a later cap left there is bold, as a ✓ is, the cursor stopping on it so
+/// space clears it. Over the cap, another model's favorite there is a `×` too: h l skip it.
+fn fav_mark(a: modelcmp.app.App, model: Option<u64>, key: str, slot: str, color: u32) -> Span {
+    let over = if model is .Some(i) { modelcmp.view.over_cap(a.v.store, slot, a.v.data.models[i], a.v.cached).is_some() } else { false }
+    let fav = a.v.store.favorite.get_cloned(slot)
+    if fav == .Some(key.clone()) { return styled(if over { "×" } else { "✓" }, fg(MARK).with(BOLD)) }
+    if over { return styled("×", fg(MUTED)) }
+    if fav.is_some() { styled("●", fg(MUTED)) } else { styled("☐", fg(color)) }
+}
+
+/// `f`'s grid: the tiers' heading, a row per task with a box for each tier,
+/// `✓` where the model is the favorite, `●` where another is, `☐` where none and `×` on a tier
+/// it is dearer than, which cannot take it (`view.over_cap`), bold where it is the favorite
+/// all the same, a cap lowered after it, the entry that
+/// names a new task, what the box under the cursor holds, and the keys. Read from the store at
+/// each draw, so the boxes follow a change made anywhere.
+fn fav_lines(a: modelcmp.app.App, room: u64) -> Vec<Line> {
+    let list = a.input.list
+    let items = a.input.items
+    let w = fav_name_w(items, room)
+    let head = std.text.repeat(" ", w + 2)
+    for t in modelcmp.tiers.TIERS { head.push(" ${modelcmp.view.left(t.name, BOX_W - 1)}") }
+    let lines: Vec<Line> = [text_in(std.text.trim_end(head), fg(MUTED))]
+    // The grid is for one model: looked up once, not per box.
+    let model = fav_model(a)
+    let edit_at: Option<u64> = .None
+    let edit_style = Style {}
+    for i in 0..items.len() {
+        let at = i == list.sel
+        if items[i].effect is .Fav { key, task } {
+            let color = task_color(task)
+            if list.editing && at {
+                // The row being written, drawn once the others are, in their width.
+                edit_at = .Some(lines.len())
+                edit_style = fg(color)
+                lines.push(Line {})
+                continue
+            }
+            let label = modelcmp.view.truncate(items[i].label, w)
+            let spans: Vec<Span> = [raw(" ")]
+            spans.append_cloned(lit(line([styled(label, fg(color))]), list.query).spans)
+            // Padded by the cells the name takes, so a wide one keeps its boxes under the heading.
+            spans.push(spaces(w.saturating_sub(width(label)) + 1))
+            for c in 0..modelcmp.app.BOXES {
+                spans.append_cloned(cursor(at && c == list.col, [fav_mark(a, model, key, modelcmp.app.box_slot(task, c), color)]))
+                if c + 1 < modelcmp.app.BOXES { spans.push(spaces(BOX_W - 3)) }
+            }
+            // What a task of your own is about, in your words, cut to what the row has left of `room`.
+            let left = std.num.min(room.saturating_sub(w + 2 + modelcmp.app.BOXES * BOX_W), 48)
+            if left > 1 { if a.v.store.about.get_cloned(task) is .Some(about) { spans.push(styled("${std.text.repeat(" ", BOX_W - 3)}${modelcmp.view.truncate(about, left)}", fg(MUTED))) } }
+            lines.push(line(spans))
+            continue
+        }
+        // The entry that names a new task.
+        if list.editing && at { edit_at = .Some(lines.len()) }
+        lines.push(line(cursor(at, [raw(items[i].label)])))
+    }
+    // As wide as the grid at most, so the box keeps its width as the cursor moves.
+    let gw = fav_room(lines, room)
+    // As many lines as the longest any box the cursor stops on has (`App.fav_open`, the last
+    // when none), so the box keeps its height as the cursor moves.
+    let most: u64 = 1
+    for i in items {
+        if i.effect is .Fav { key, task } {
+            for c in 0..modelcmp.app.BOXES {
+                if c + 1 < modelcmp.app.BOXES { if model is .Some(m) { if modelcmp.view.no_fav(a.v.store, modelcmp.app.box_slot(task, c), a.v.data.models[m], a.v.cached).is_some() { continue } } }
+                most = std.num.max(most, fav_holds(a, model, key, task, c, gw).len())
+            }
+        }
+    }
+    let under: Vec<Line> = []
+    if list.sel < items.len() { if items[list.sel].effect is .Fav { key, task } { under = fav_holds(a, model, key, task, std.num.min(list.col, modelcmp.app.BOXES - 1), gw) } }
+    while under.len() < most { under.push(Line {}) }
+    lines.push(Line {})
+    lines.append_cloned(under)
+    if list.editing {
+        // A name enter did not take says why, on as many lines as that needs, as wide as the grid.
+        if a.input.edit.err is .Some(err) { for l in wrapped([raw(" ")], words(err), raw(" "), gw) { lines.push(text_in(modelcmp.view.left(l.to_text(), gw), fg(BAD))) } }
+        // The row being written, the box growing with it, as a folder in `x`'s list.
+        if edit_at is .Some(at) { lines[at] = edit_line(a.input.edit, raw(edit_prefix(a.input.edit)), edit_style, room, 0).line }
+    }
+    lines
+}
+
+/// A list entry's checkbox, `✓` while `is_on`.
+fn tick(is_on: bool) -> Span { if is_on { styled(" ✓", fg(MARK).with(BOLD)) } else { raw(" ☐") } }
+
+/// `label`, whose first word is a harness's name or command, as its harness's colour.
+fn harness_color(a: modelcmp.app.App, label: str) -> u32 { via_color(a, modelcmp.harness.harness_of(modelcmp.text.before_first(label, " "))) }
+
+/// Entry `n` of a choice list, coloured by its first word where that is a harness. What has a
+/// colour in the table keeps it here. A site, a theme and a source have none, so they take the
+/// text's and not one their name gives.
+fn choice_line(a: modelcmp.app.App, n: u64, room: u64, fits: bool, color: u32) -> Line {
+    let label = a.input.items[n].label
+    let effect = a.input.items[n].effect
+    // A harness whose folder is being written, in the harness's colour, the box growing with it.
+    if a.input.list.editing && n == a.input.list.sel { return edit_line(a.input.edit, styled(edit_prefix(a.input.edit), fg(harness_color(a, label))), Style {}, room, 0).line }
+    // What the search found in the label, as the cursor goes by it.
+    let hits = modelcmp.search.found(label, a.input.list.query)
+    let is_col = effect is .Col(_)
+    let harness = effect is .Launch(_)
+    if effect is .Via { key, harness: h, back } { harness = h.is_some() }
+    if effect is .Harness(h) { harness = h.is_some() }
+    if is_col || harness {
+        // A name, then what follows it muted: a harness and the command that opens it.
+        let name = modelcmp.text.before_first(label, " ")
+        let rest = label[name.len()..label.len()].clone()
+        let spans: Vec<Span> = [styled(" $name", if is_col { fg(RESET) } else { fg(harness_color(a, label)) })]
+        // A download's size in the text's colour when it fits in your machine's memory, as in Via.
+        let at = std.text.rfind(rest, " (") catch { _ => rest.len() }
+        if at < rest.len() && fits && modelcmp.app.got(effect).is_some() {
+            spans.push(styled(rest[0..at].clone(), fg(MUTED)))
+            spans.push(raw("${rest[at..rest.len()]} "))
+        } else { spans.push(styled("$rest ", fg(MUTED))) }
+        if !is_col { return lit_at(line(spans), shifted(hits, 1)) }
+        // A column has its checkbox, as an entry of a dropdown: ticked while it shows.
+        let out: Vec<Span> = [tick(a.ticked(effect))]
+        out.append_cloned(spans)
+        return lit_at(line(out), shifted(hits, 3))
+    }
+    // A tier's model in its colour with its dots grey, as in recommend's boxes, its ★ in
+    // the task's colour and "recommended:" bold in the text's.
+    if effect is .Pick { slot, key } {
+        let spans: Vec<Span> = [raw(" ")]
+        let parts = label.split(" · ")
+        for i in 0..parts.len() {
+            if i > 0 { spans.push(styled(" · ", fg(MUTED))) }
+            let p = parts[i]
+            if i == 0 && p.starts_with("★ ") {
+                spans.push(styled("★ ", fg(task_color(slot)).with(BOLD)))
+                spans.push(raw(p["★ ".len()..p.len()].clone()))
+            } else if i == 0 && p.starts_with("recommended: ") {
+                spans.push(styled("recommended: ", fg(RESET).with(BOLD)))
+                spans.push(raw(p["recommended: ".len()..p.len()].clone()))
+            } else { spans.push(raw(p)) }
+        }
+        spans.push(raw(" "))
+        return lit_at(Line { spans, style: fg(color) }, shifted(hits, 1))
+    }
+    // `K`'s keys as the status bar has them, the key bold.
+    if effect is .Press(c) {
+        let s = split_hint(label)
+        return lit_at(line([styled(" ${s.key}", HINT_KEY), raw("${s.what} ")]), shifted(hits, 1))
+    }
+    // A benchmark has its box too, ticked while its column shows it, as in the dropdown.
+    if effect is .Bench { col, bench } { return lit_at(line([tick(a.ticked(effect)), raw(" $label ")]), shifted(hits, 3)) }
+    lit_at(text_in(" $label ", fg(RESET)), shifted(hits, 1))
+}
+
+/// The entries of a choice list, then the folders tab found or why enter did not take the text.
+/// `f`'s grid has lines of its own, `fav_lines`.
+fn choice_lines(a: modelcmp.app.App, room: u64) -> Vec<Line> {
+    let kind = a.input.kind
+    let fits = false
+    if kind == .Launch && a.current() is .Some(i) { fits = a.fits_here(i) == .Some(true) }
+    let lines: Vec<Line> = []
+    for n in 0..a.input.items.len() { lines.push(choice_line(a, n, room, fits, if kind == .Pick { item_color(a, a.input.items[n].effect) } else { RESET })) }
+    if !a.input.list.editing { return lines }
+    // The entries' cells, which what tab found keeps to.
+    let w = fav_room(lines, room)
+    let e = a.input.edit
+    if e.err is .Some(err) { lines.push(text_in(modelcmp.view.left(" $err", w), fg(BAD))) } else if e.dir && !e.more.is_empty() { folders(mut lines, e, w) }
+    lines
+}
+
+/// A line of folders: the first and past the last of them, and the cells they take.
+@derive(Copy)
+struct Folders { from: u64, to: u64, used: u64 }
+
+/// A name in the cells a line has, by what it takes on screen: a wide one takes two a letter.
+fn folder_fit(name: str, w: u64) -> str {
+    let out = modelcmp.view.truncate(name, w.saturating_sub(1))
+    while !out.is_empty() && width(out) >= w { out = modelcmp.view.truncate(out, std.text.char_count(out) - 1) }
+    out
+}
+
+/// The folders tab found, as a shell lists them: on as many lines as they take, a few at
+/// most, the ones around the folder tab is on, which stands out.
+fn folders(mut lines: Vec<Line>, e: modelcmp.app.Edit, w: u64) {
+    let most: u64 = 6
+    let rows: Vec<Folders> = []
+    for i in 0..e.more.len() {
+        let n = width(folder_fit(e.more[i], w))
+        let last = rows.len()
+        if last > 0 && rows[last - 1].used + 2 + n < w {
+            rows[last - 1].to = i + 1
+            rows[last - 1].used += 2 + n
+        } else { rows.push(Folders { from: i, to: i + 1, used: 1 + n }) }
+    }
+    let at: u64 = 0
+    if e.on is .Some(o) { for k in 0..rows.len() { if o >= rows[k].from && o < rows[k].to { at = k } } }
+    let cut = rows.len() > most
+    let shown = if cut { most - 1 } else { rows.len() }
+    let from = at.saturating_sub(shown - 1)
+    let rest = e.more.len()
+    for k in from..from + shown {
+        let r = rows[k]
+        rest -= r.to - r.from
+        let spans: Vec<Span> = [raw(" ")]
+        for i in r.from..r.to {
+            if i > r.from { spans.push(raw("  ")) }
+            spans.push(styled(folder_fit(e.more[i], w), if e.on == .Some(i) { Style { attr: BOLD } } else { fg(MUTED) }))
+        }
+        spans.push(spaces(w.saturating_sub(r.used)))
+        lines.push(line(spans))
+    }
+    if cut { lines.push(text_in(modelcmp.view.left(" … $rest more", w), fg(MUTED))) }
+}
+
+/// The colour of a model `d` lists for a tier: its price level's, the first line's the model the
+/// tier picks with no favorite. By the price the line shows, so the best model your machine runs
+/// is not green there as on its tier's line.
+fn item_color(a: modelcmp.app.App, e: modelcmp.app.Effect) -> u32 {
+    if e is .Pick { slot, key } {
+        let i: Option<u64> = .None
+        if key is .Some(k) { i = a.at(k) } else {
+            i = modelcmp.view.of(a.recommended(modelcmp.text.before_first(slot, ":"), modelcmp.text.after_first(slot, ":")).pick)
+        }
+        if i is .Some(m) { return pick_color(a, m, false) }
+    }
+    MUTED
+}
+
+/// A tier's model's colour in recommend, on its line and in its dropdown: its price level's as in the
+/// Price column, the best your machine runs free's, and grey when out of reach or with only list
+/// prices. A favorite not recommended keeps its colour.
+fn pick_color(a: modelcmp.app.App, i: u64, local: bool) -> u32 {
+    if local { return LEVEL[0] }
+    let m = a.v.data.models[i]
+    let .Some(q) = m.quoted(a.v.cached) else { return MUTED }
+    if q.1 || !a.accessible(i) { MUTED } else { LEVEL[modelcmp.tiers.level(m.offers[q.0].blended(a.v.cached))] }
+}
+
+/// The cells a line has in a box as wide as `w`, between its borders and their margins.
+fn edit_room(w: u64) -> u64 { w.saturating_sub(4) }
+
+/// The area an open chooser's box is centred in, for `draw` and `hit` alike: the frame between
+/// the tabs and the status bar. A terminal too short for a box there has it over the tabs.
+fn chooser_area(w: u64, h: u64) -> modelcmp.app.Rect {
+    let tabs: u64 = if h < 6 { 0 } else { 2 }
+    modelcmp.app.Rect { x: 0, y: tabs, w, h: h - 1 - tabs }
+}
+
+fn chooser(a: modelcmp.app.App, w: u64) -> Vec<Line> { if a.input.kind == .Fav { fav_lines(a, edit_room(w)) } else { choice_lines(a, edit_room(w)) } }

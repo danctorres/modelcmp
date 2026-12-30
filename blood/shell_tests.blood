@@ -1,0 +1,24 @@
+namespace modelcmp.shell
+
+test "an upgrade goes by what installed the program" {
+    assert upgrade_cmds("/opt/homebrew/Cellar/modelcmp/0.8.0/bin/modelcmp", "0.9.0").len() == 2
+    let cargo = upgrade_cmds("/home/x/.cargo/bin/modelcmp", "0.9.0")
+    assert cargo.len() == 1 && cargo[0].contains("v0.9.0")
+    assert upgrade_cmds("/usr/local/bin/modelcmp", "0.9.0").is_empty()
+    assert upgrade_cmds("/home/x/.cargo/bin/modelcmp", "").is_empty()
+}
+
+test "a key reads as the one it is, and one that types nothing as none" {
+    assert code_of(terminal.KEY_TAB, true) == .BackTab
+    assert code_of('A', false) == .Char('A')
+    assert code_of(0x65e5, false) == .Char(0x65e5)
+    assert code_of(terminal.KEY_F1, false) == .Null
+    assert code_of(terminal.KEY_ENTER, false) == .Enter
+}
+
+test "a wheel with a modifier is held, and the middle button is no click" {
+    assert pointer(terminal.MOUSE_SCROLL_DOWN, 0, 3, 4, terminal.MOD_ALT).held
+    assert pointer(terminal.MOUSE_PRESS, 1, 3, 4, 0).did == .Other
+    let p = pointer(terminal.MOUSE_PRESS, 2, 3, 4, 0)
+    assert p.did == .Down && p.right && p.x == 3 && p.y == 4
+}
