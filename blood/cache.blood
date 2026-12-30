@@ -141,94 +141,167 @@ pub fn Data.to_json(d: Data) -> str {
 
 // ---------- reading ----------
 
-fn text(v: std.json.Value, key: str) -> str {
-    let .Some(x) = v.get_view(key) else { return "" }
-    x.as_str() ?? ""
+// Straight from the bytes into the structs: a `std.json.Value` of the 2 MB in between doubles
+// the time and the memory. A value of another kind than asked for reads as none, not as a
+// failure, as in a cache of another format (`parse_any`).
+
+fn maybe(mut p: std.json.Pull) -> Option<str> fails { std.json.Bad } {
+    if p.peek_kind()? is .Str { return .Some(p.read_str()?) }
+    p.skip_value()?
+    .None
 }
 
-fn maybe(v: std.json.Value, key: str) -> Option<str> {
-    let .Some(x) = v.get_view(key) else { return .None }
-    x.as_str()
+fn text(mut p: std.json.Pull) -> str fails { std.json.Bad } { maybe(mut p)? ?? "" }
+
+fn number(mut p: std.json.Pull) -> Option<f64> fails { std.json.Bad } {
+    if p.peek_kind()? is .Number {
+        // One that does not fit is still unread after the failure.
+        if (try p.read_f64()) is .Ok(n) { return .Some(n) }
+    }
+    p.skip_value()?
+    .None
 }
 
-fn number(v: std.json.Value, key: str) -> Option<f64> {
-    let .Some(x) = v.get_view(key) else { return .None }
-    x.as_f64()
+fn whole(mut p: std.json.Pull) -> Option<u64> fails { std.json.Bad } {
+    if p.peek_kind()? is .Number {
+        // One that does not fit is still unread after the failure.
+        if (try p.read_u64()) is .Ok(n) { return .Some(n) }
+    }
+    p.skip_value()?
+    .None
 }
 
-fn whole(v: std.json.Value, key: str) -> Option<u64> {
-    let .Some(x) = v.get_view(key) else { return .None }
-    x.as_u64()
+fn flag(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    if p.peek_kind()? is .Bool { return p.read_bool()? }
+    p.skip_value()?
+    false
 }
 
-fn flag(v: std.json.Value, key: str) -> bool {
-    let .Some(x) = v.get_view(key) else { return false }
-    x.as_bool() ?? false
+/// Whether the value is an object, entered then, else skipped.
+fn object(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    let is_one = p.peek_kind()? is .Object
+    if is_one { p.enter_object()? } else { p.skip_value()? }
+    is_one
 }
 
-fn list(v: std.json.Value) -> Vec<str> {
+/// As `object`, of an array.
+fn array(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    let is_one = p.peek_kind()? is .Array
+    if is_one { p.enter_array()? } else { p.skip_value()? }
+    is_one
+}
+
+fn texts(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
     let out: Vec<str> = []
-    for i in 0..v.len() { if v.at_view(i) is .Some(x) { if x.as_str() is .Some(s) { out.push(s) } } }
+    if !array(mut p)? { return out }
+    while p.next_elem_kind()? is .Some(_) { if maybe(mut p)? is .Some(s) { out.push(s) } }
     out
 }
 
-fn texts(v: std.json.Value, key: str) -> Vec<str> {
-    let .Some(x) = v.get_view(key) else { return [] }
-    list(x)
-}
-
-fn scores(v: std.json.Value, key: str) -> std.BTreeMap<str, f64> {
+fn scores(mut p: std.json.Pull) -> std.BTreeMap<str, f64> fails { std.json.Bad } {
     let out: std.BTreeMap<str, f64> = std.BTreeMap.new()
-    let .Some(x) = v.get_view(key) else { return out }
-    match x {
-        .Object { keys, values } => { for i in 0..keys.len() { if values[i].as_f64() is .Some(n) { out.insert(keys[i].clone(), n) } } }
-        _ => {}
+    if !object(mut p)? { return out }
+    while p.next_field_key()? is .Some(k) {
+        let key = std.json.key_str(k)?
+        if number(mut p)? is .Some(n) { out.insert(key, n) }
     }
     out
 }
 
-fn read_model(v: std.json.Value) -> modelcmp.model.Model {
-    let offers: Vec<modelcmp.model.Offer> = []
-    if v.get_view("offers") is .Some(all) {
-        for i in 0..all.len() {
-            let .Some(o) = all.at_view(i) else { continue }
-            offers.push(modelcmp.model.Offer {
-                provider: text(o, "provider"),
-                provider_name: text(o, "provider_name"),
-                id: text(o, "id"),
-                input: number(o, "input") ?? 0.0,
-                output: number(o, "output") ?? 0.0,
-                cache_read: number(o, "cache_read"),
-                unpriced: flag(o, "unpriced"),
-            })
+fn read_offer(mut p: std.json.Pull) -> modelcmp.model.Offer fails { std.json.Bad } {
+    let o = modelcmp.model.Offer {}
+    if !object(mut p)? { return o }
+    while p.next_field_key()? is .Some(k) {
+        match std.json.key_str(k)? {
+            "provider" => o.provider = text(mut p)?,
+            "provider_name" => o.provider_name = text(mut p)?,
+            "id" => o.id = text(mut p)?,
+            "input" => o.input = number(mut p)? ?? 0.0,
+            "output" => o.output = number(mut p)? ?? 0.0,
+            "cache_read" => o.cache_read = number(mut p)?,
+            "unpriced" => o.unpriced = flag(mut p)?,
+            _ => p.skip_value()?,
         }
     }
-    modelcmp.model.Model {
-        key: text(v, "key"),
-        name: text(v, "name"),
-        developer: text(v, "developer"),
-        country: text(v, "country"),
-        context: whole(v, "context") ?? 0,
-        max_output: whole(v, "max_output") ?? 0,
-        tool_call: flag(v, "tool_call"),
-        reasoning: flag(v, "reasoning"),
-        vision: flag(v, "vision"),
-        open_weights: flag(v, "open_weights"),
-        release: text(v, "release"),
-        knowledge: text(v, "knowledge"),
-        md: maybe(v, "md"),
-        openrouter: maybe(v, "openrouter"),
-        hf: maybe(v, "hf"),
-        offers,
-        eci: number(v, "eci"),
-        scores: scores(v, "scores"),
-        aa: maybe(v, "aa"),
-        epoch: maybe(v, "epoch"),
-        tps: number(v, "tps"),
-        arena: number(v, "arena"),
-        arena_more: scores(v, "arena_more"),
-        aka: texts(v, "aka"),
+    o
+}
+
+fn read_model(mut p: std.json.Pull) -> modelcmp.model.Model fails { std.json.Bad } {
+    let m = modelcmp.model.Model {}
+    if !object(mut p)? { return m }
+    while p.next_field_key()? is .Some(k) {
+        match std.json.key_str(k)? {
+            "key" => m.key = text(mut p)?,
+            "name" => m.name = text(mut p)?,
+            "developer" => m.developer = text(mut p)?,
+            "country" => m.country = text(mut p)?,
+            "context" => m.context = whole(mut p)? ?? 0,
+            "max_output" => m.max_output = whole(mut p)? ?? 0,
+            "tool_call" => m.tool_call = flag(mut p)?,
+            "reasoning" => m.reasoning = flag(mut p)?,
+            "vision" => m.vision = flag(mut p)?,
+            "open_weights" => m.open_weights = flag(mut p)?,
+            "release" => m.release = text(mut p)?,
+            "knowledge" => m.knowledge = text(mut p)?,
+            "md" => m.md = maybe(mut p)?,
+            "openrouter" => m.openrouter = maybe(mut p)?,
+            "hf" => m.hf = maybe(mut p)?,
+            "offers" => if array(mut p)? { while p.next_elem_kind()? is .Some(_) { m.offers.push(read_offer(mut p)?) } },
+            "eci" => m.eci = number(mut p)?,
+            "scores" => m.scores = scores(mut p)?,
+            "aa" => m.aa = maybe(mut p)?,
+            "epoch" => m.epoch = maybe(mut p)?,
+            "tps" => m.tps = number(mut p)?,
+            "arena" => m.arena = number(mut p)?,
+            "arena_more" => m.arena_more = scores(mut p)?,
+            "aka" => m.aka = texts(mut p)?,
+            _ => p.skip_value()?,
+        }
     }
+    m
+}
+
+/// None when it lacks what every cache has.
+fn read_data(mut p: std.json.Pull) -> Option<Data> fails { std.json.Bad } {
+    let d = Data {}
+    let dated = false
+    let listed = false
+    if !object(mut p)? { return .None }
+    while p.next_field_key()? is .Some(k) {
+        match std.json.key_str(k)? {
+            "format" => d.format = whole(mut p)? ?? 0,
+            "fetched" => if whole(mut p)? is .Some(at) {
+                d.fetched = at
+                dated = true
+            },
+            "harness" => if object(mut p)? {
+                while p.next_field_key()? is .Some(h) {
+                    let name = std.json.key_str(h)?
+                    d.harness.insert(name, texts(mut p)?)
+                }
+            },
+            "kept" => d.kept = texts(mut p)?,
+            "benches" => d.benches = texts(mut p)?,
+            "latest" => d.latest = text(mut p)?,
+            "arena_date" => d.arena_date = text(mut p)?,
+            "arena_dates" => if object(mut p)? {
+                while p.next_field_key()? is .Some(b) {
+                    let name = std.json.key_str(b)?
+                    if maybe(mut p)? is .Some(day) { d.arena_dates.insert(name, day) }
+                }
+            },
+            "arena_missed" => d.arena_missed = flag(mut p)?,
+            "missed" => d.missed = texts(mut p)?,
+            "coding_kept" => d.coding_kept = whole(mut p)?,
+            "models" => if array(mut p)? {
+                listed = true
+                while p.next_elem_kind()? is .Some(_) { d.models.push(read_model(mut p)?) }
+            },
+            "warning" => d.warning = maybe(mut p)?,
+            _ => p.skip_value()?,
+        }
+    }
+    if dated && listed && p.at_end() { .Some(d) } else { .None }
 }
 
 /// The data in a cache file. None when it is none, or of another format, which would read wrong
@@ -240,34 +313,7 @@ pub fn parse(bytes: [u8]) -> Option<Data> {
 
 /// `parse`, whatever the format: what the harnesses listed reads the same in all.
 pub fn parse_any(bytes: [u8]) -> Option<Data> {
-    let .Ok(v) = try std.json.Value.parse_bytes(bytes) else { return .None }
-    let .Some(fetched) = whole(v, "fetched") else { return .None }
-    let .Some(models) = v.get_view("models") else { return .None }
-    if !models.is_array() { return .None }
-    let d = Data {
-        format: whole(v, "format") ?? 0,
-        fetched,
-        kept: texts(v, "kept"),
-        benches: texts(v, "benches"),
-        latest: text(v, "latest"),
-        arena_date: text(v, "arena_date"),
-        arena_missed: flag(v, "arena_missed"),
-        missed: texts(v, "missed"),
-        coding_kept: whole(v, "coding_kept"),
-        warning: maybe(v, "warning"),
-    }
-    if v.get_view("harness") is .Some(h) {
-        match h {
-            .Object { keys, values } => { for i in 0..keys.len() { d.harness.insert(keys[i].clone(), list(values[i])) } }
-            _ => {}
-        }
-    }
-    if v.get_view("arena_dates") is .Some(a) {
-        match a {
-            .Object { keys, values } => { for i in 0..keys.len() { if values[i].as_str() is .Some(s) { d.arena_dates.insert(keys[i].clone(), s) } } }
-            _ => {}
-        }
-    }
-    for i in 0..models.len() { if models.at_view(i) is .Some(m) { d.models.push(read_model(m)) } }
-    .Some(d)
+    let p = std.json.Pull.new(bytes)
+    let .Ok(d) = try read_data(mut p) else { return .None }
+    d
 }

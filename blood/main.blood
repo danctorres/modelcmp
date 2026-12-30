@@ -370,10 +370,10 @@ fn run(a: Asked)
     }
     let data = modelcmp.cache.Data {}
     if !bare(a.cmd) {
-        match modelcmp.refresh.load(a.all.refresh) {
+        match move modelcmp.refresh.load(a.all.refresh) {
             .Ok(l) => {
                 if l.warning is .Some(w) { warn(w, at_start.silenced) }
-                data = l.data.clone()
+                data = std.mem.replace(mut l.data, modelcmp.cache.Data {})
             }
             .Err(e) => fail modelcmp.commands.Exit { msg: e.clone() },
         }

@@ -667,12 +667,18 @@ pub fn load(force: bool) -> Result<Loaded, str>
     // Before the read, so that a refresh another run makes after it is read below.
     let read = written()
     let cached = load_cache()
+    let enough = false
     if !force { if cached is .Some(d) {
-        if !stale(d) { return .Ok(Loaded { data: d.clone(), warning: said(d) }) }
-        if answers_stale(d) && failed().is_none() && refresh_behind() {
+        enough = !stale(d)
+        if !enough && answers_stale(d) && failed().is_none() && refresh_behind() {
             std.sys.Stdio.eprintln("note: the model data is ${modelcmp.fmt.age(age(d))} old, refreshing it in the background")
-            return .Ok(Loaded { data: d.clone(), warning: said(d) })
+            enough = true
         }
+    } }
+    // Moved out, not copied: it holds every model and offer.
+    if enough { if std.mem.take(mut cached) is .Some(d) {
+        let warning = said(d)
+        return .Ok(Loaded { data: d, warning })
     } }
     // One refresh at a time: agents that find the cache stale together wait for the first and
     // read what it wrote.

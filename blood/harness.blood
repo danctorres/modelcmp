@@ -265,6 +265,9 @@ pub fn local_tags(listed: Vec<str>, keys: std.Set<str>, repos: std.Map<str, str>
     by_key
 }
 
+/// Whether the entry `at` of `listing` names the harness `h`.
+fn lists(listing: std.Map<str, Vec<str>>, at: Option<u64>, h: str) -> bool { if at is .Some(i) { listing.values_view()[i].contains(h) } else { false } }
+
 /// Mark offers the user can use, and where: listed by an installed harness. A model ollama
 /// or llama.cpp runs here gets an offer of its own from each, free, for the tag that names it
 /// (`local_key`). `repos` has the ones `modelcmp get` downloaded, model key -> repo.
@@ -284,20 +287,29 @@ pub fn apply_available(mut d: modelcmp.cache.Data, repos: std.Map<str, str>) {
             if !on.contains(h) { listing.push_entry(id, h.clone()) }
         }
     }
+    let id = ""
     for i in 0..d.models.len() {
         // Made anew each time, as the cache does not hold it.
-        let offers = d.models[i].offers.filter({ o => !o.local })
+        let offers = std.mem.take(mut d.models[i].offers)
+        if offers.any({ o => o.local }) { offers = offers.filter({ o => !o.local }) }
         let key = d.models[i].key.clone()
         // The scores are the full weights', which a quantized copy falls short of.
-        if ollama.get_cloned(key) is .Some(id) { offers.push(modelcmp.model.Offer { provider: "ollama", provider_name: "Ollama (local quant)", id, local: true }) }
-        if llama.get_cloned(key) is .Some(id) { offers.push(modelcmp.model.Offer { provider: "llama-cli", provider_name: "llama.cpp (local quant)", id, local: true }) }
+        if ollama.get_cloned(key) is .Some(tag) { offers.push(modelcmp.model.Offer { provider: "ollama", provider_name: "Ollama (local quant)", id: tag, local: true }) }
+        if llama.get_cloned(key) is .Some(tag) { offers.push(modelcmp.model.Offer { provider: "llama-cli", provider_name: "llama.cpp (local quant)", id: tag, local: true }) }
         let via: Vec<str> = []
         for j in 0..offers.len() {
-            let named = listing.get_cloned("${offers[j].provider}/${offers[j].id}") ?? []
-            let all = listing.get_cloned("${offers[j].provider}/*") ?? []
+            id.clear()
+            id.push(offers[j].provider)
+            id.push("/")
+            id.push(offers[j].id)
+            let named = listing.index_of_opt(id)
+            id.clear()
+            id.push(offers[j].provider)
+            id.push("/*")
+            let all = listing.index_of_opt(id)
             offers[j].via = []
             // In the harnesses' order, as one listing it both ways counts once.
-            if !named.is_empty() || !all.is_empty() { for h in names { if named.contains(h) || all.contains(h) { offers[j].via.push(h.clone()) } } }
+            if named.is_some() || all.is_some() { for h in names { if lists(listing, named, h) || lists(listing, all, h) { offers[j].via.push(h.clone()) } } }
             offers[j].available = !offers[j].via.is_empty()
             for v in offers[j].via { if !via.contains(v) { via.push(v.clone()) } }
         }
